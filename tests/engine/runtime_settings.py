@@ -120,7 +120,7 @@ UUID = re.compile(rb'[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{1
 
 
 def listen_mdns():
-    """When packets naming a UUID came to mDNS's group: a list the thread fills, or
+    """When responses or probes naming a UUID came to mDNS's group: a list the thread fills, or
     None when the group cannot be joined here (5353 held without SO_REUSEADDR)."""
     try:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
@@ -140,7 +140,12 @@ def listen_mdns():
                 data, _ = sock.recvfrom(9000)
             except OSError:
                 return
-            if UUID.search(data):
+            if len(data) < 12:
+                continue
+            _, flags, _, _, authorities, _ = struct.unpack_from('!6H', data)
+            # Responses announce names, and probes propose them in the authority
+            # section. Ordinary queries can look up names from earlier tests.
+            if (flags & 0x8000 or authorities) and UUID.search(data):
                 heard.append(time.time() * 1000)
     threading.Thread(target=run, daemon=True).start()
     return heard
