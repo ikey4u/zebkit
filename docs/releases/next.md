@@ -1,9 +1,16 @@
-# Unreleased: on `main` since 0.7.0
+# zebkit 0.7.1 (draft)
 
-What `main` has that the 0.7.0 release does not (`git log v0.7.0..main`).
-It goes into the next release's notes; until then nothing here is in a
-release archive, on crates.io or on PyPI.
+**A draft.** Archive sizes are filled in by the release build.
 
-## Changes
+This patch fixes a crash when an iOS app displays a PDF containing images
+that PDFium downsamples. On iOS, Skia now uses its byte-limited image cache
+when generating mipmaps. The standalone framework can render these pages
+without a Chromium process to supply a discardable-memory allocator.
 
-Nothing yet.
+The original 313-page PDF was opened twice on an iPhone 15 Pro running
+iOS 26.6.2. The first three pages rendered on each open, and manual
+scrolling also completed without a crash.
+
+| Archive | System | Unpacked | `.tar.xz` |
+|---|---|---:|---:|
+| **To fill at release** | | | |
