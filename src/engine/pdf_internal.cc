@@ -17,6 +17,7 @@
 #include "core/fpdfapi/parser/cpdf_null.h"
 #include "core/fpdfapi/parser/cpdf_number.h"
 #include "core/fpdfapi/parser/cpdf_reference.h"
+#include "core/fpdfapi/parser/cpdf_stream.h"
 #include "core/fpdfapi/parser/cpdf_string.h"
 #include "core/fpdfdoc/cpdf_annot.h"
 #include "core/fpdfdoc/cpdf_formcontrol.h"
@@ -46,6 +47,106 @@ bool SetInfo(FPDF_DOCUMENT document, const char* tag, const char* value) {
   }
   info->SetNewFor<CPDF_String>(tag, WideString::FromUTF8(value).AsStringView());
   return true;
+}
+
+std::string GetTrapped(FPDF_DOCUMENT document) {
+  CPDF_Document* pdf = CPDFDocumentFromFPDFDocument(document);
+  RetainPtr<const CPDF_Dictionary> info = pdf ? pdf->GetInfo() : nullptr;
+  if (!info || !info->KeyExist("Trapped"))
+    return std::string();
+  const ByteString name = info->GetNameFor("Trapped");
+  if (!name.IsEmpty())
+    return std::string(name.c_str());
+  const WideString text = info->GetUnicodeTextFor("Trapped");
+  return text.IsEmpty() ? std::string() : std::string(text.ToUTF8().c_str());
+}
+
+bool SetTrapped(FPDF_DOCUMENT document, const char* value) {
+  CPDF_Document* pdf = CPDFDocumentFromFPDFDocument(document);
+  if (!pdf)
+    return false;
+  RetainPtr<CPDF_Dictionary> info = pdf->GetOrCreateInfo();
+  if (!info)
+    return false;
+  if (!value || !*value) {
+    info->RemoveFor("Trapped");
+    return true;
+  }
+  info->SetNewFor<CPDF_Name>("Trapped", value);
+  return true;
+}
+
+std::vector<std::pair<std::string, std::string>> CustomInfoEntries(
+    FPDF_DOCUMENT document) {
+  std::vector<std::pair<std::string, std::string>> out;
+  CPDF_Document* pdf = CPDFDocumentFromFPDFDocument(document);
+  RetainPtr<const CPDF_Dictionary> info = pdf ? pdf->GetInfo() : nullptr;
+  if (!info)
+    return out;
+  auto is_standard = [](const ByteString& key) {
+    return key == "Title" || key == "Author" || key == "Subject" ||
+           key == "Keywords" || key == "Creator" || key == "Producer" ||
+           key == "CreationDate" || key == "ModDate" || key == "Trapped";
+  };
+  CPDF_DictionaryLocker locker(info);
+  for (const auto& [key, item] : locker) {
+    if (is_standard(key))
+      continue;
+    RetainPtr<const CPDF_Object> direct = item ? item->GetDirect() : nullptr;
+    if (const CPDF_String* str = direct ? direct->AsString() : nullptr)
+      out.emplace_back(key.c_str(), str->GetUnicodeText().ToUTF8().c_str());
+  }
+  return out;
+}
+
+std::string AnnotationBlendMode(FPDF_ANNOTATION annot) {
+  CPDF_AnnotContext* context = CPDFAnnotContextFromFPDFAnnotation(annot);
+  const CPDF_Dictionary* dict = context ? context->GetAnnotDict() : nullptr;
+  if (!dict)
+    return std::string();
+  const ByteString direct = dict->GetNameFor("BM");
+  if (!direct.IsEmpty())
+    return std::string(direct.c_str());
+  RetainPtr<const CPDF_Dictionary> ap = dict->GetDictFor("AP");
+  if (!ap)
+    return std::string();
+  RetainPtr<const CPDF_Stream> stream = ap->GetStreamFor("N");
+  if (!stream) {
+    RetainPtr<const CPDF_Dictionary> states = ap->GetDictFor("N");
+    const ByteString state = dict->GetNameFor("AS");
+    if (states && !state.IsEmpty())
+      stream = states->GetStreamFor(state.AsStringView());
+  }
+  RetainPtr<const CPDF_Dictionary> stream_dict =
+      stream ? stream->GetDict() : nullptr;
+  RetainPtr<const CPDF_Dictionary> resources =
+      stream_dict ? stream_dict->GetDictFor("Resources") : nullptr;
+  RetainPtr<const CPDF_Dictionary> states =
+      resources ? resources->GetDictFor("ExtGState") : nullptr;
+  if (!states)
+    return std::string();
+  std::string fallback;
+  CPDF_DictionaryLocker locker(states);
+  for (const auto& [key, item] : locker) {
+    RetainPtr<const CPDF_Object> obj = item ? item->GetDirect() : nullptr;
+    const CPDF_Dictionary* gs = obj ? obj->AsDictionary() : nullptr;
+    if (!gs)
+      continue;
+    ByteString bm = gs->GetNameFor("BM");
+    if (bm.IsEmpty()) {
+      if (RetainPtr<const CPDF_Array> arr = gs->GetArrayFor("BM");
+          arr && !arr->IsEmpty()) {
+        bm = arr->GetByteStringAt(0);
+      }
+    }
+    if (bm.IsEmpty())
+      continue;
+    if (bm != "Normal")
+      return std::string(bm.c_str());
+    if (fallback.empty())
+      fallback = bm.c_str();
+  }
+  return fallback;
 }
 
 namespace {

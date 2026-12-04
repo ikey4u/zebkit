@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "public/fpdf_formfill.h"
+#include "public/fpdf_text.h"
 #include "public/fpdfview.h"
 #include "zebkit/engine/pdf_appearance.h"
 
@@ -26,6 +27,17 @@ struct zebkit_pdf {
   FPDF_FORMHANDLE form = nullptr;
   // Fonts for generated appearances.
   zebkit::pdf::AppearanceFonts fonts;
+  // LRU cache of parsed pages (and their text pages) to avoid re-parsing
+  // content streams and image caches across tile renders and text queries.
+  struct CachedPage {
+    FPDF_PAGE page = nullptr;
+    FPDF_TEXTPAGE text = nullptr;
+    uint64_t last_used = 0;
+    int pins = 0;
+    bool stale = false;
+  };
+  std::map<int, CachedPage> page_cache;
+  uint64_t page_cache_tick = 0;
   // How many calls with hooks are running; a hook that closes the document
   // only marks it, and the outermost call ends it.
   int depth = 0;
@@ -44,6 +56,10 @@ namespace zebkit::pdf {
 
 // Ends the document, now.
 void DestroyDocument(zebkit_pdf* pdf);
+
+// Evicts one cached page (@page_index >= 0) or all cached pages (-1).
+// Must be called while holding PdfiumLock().
+void ClearPageCache(zebkit_pdf* pdf, int page_index = -1);
 
 // Around a call that runs hooks: a hook may close the document, which then
 // goes when the outermost call is done with it. Declared before any lock.

@@ -713,12 +713,60 @@ int main(void) {
     check_text(file && size == 8 && memcmp(file, "a,b\n1,2\n", 8) == 0, "zebkit_pdf_attachment", NULL);
     zebkit_free(file);
 
-    check_text(zebkit_pdf_set_metadata(pdf, "{\"title\": \"Résumé 履历\", \"author\": \"zebkit\"}", &error),
+    check_text(zebkit_pdf_set_metadata(
+                   pdf,
+                   "{\"title\": \"Résumé 履历\", \"author\": \"zebkit\", \"trapped\": \"False\", "
+                   "\"custom\": {\"AppVersion\": \"1.0\"}}",
+                   &error),
           "zebkit_pdf_set_metadata", error);
     check_text(!zebkit_pdf_set_metadata(pdf, "{\"colour\": \"red\"}", &error) && contains(error, "colour"),
           "zebkit_pdf_set_metadata refuses an unknown entry", error);
     zebkit_free(error);
     error = NULL;
+
+    /* Blend mode readback from /AP /N /Resources /ExtGState even when /BM is removed from the annot dict. */
+    int blend_idx = zebkit_pdf_annotation_add(
+        pdf, 0, "{\"type\":\"square\",\"rect\":[10,10,60,40],\"color\":[255,0,0],\"blend\":\"Multiply\"}", &error);
+    check_text(blend_idx >= 0, "blend mode square annotation added", error);
+    check_text(zebkit_pdf_annotation_update(
+                   pdf, 0, blend_idx, "{\"entries\":{\"BM\":null},\"regenerate\":false}", &error),
+          "remove direct /BM keeping appearance ExtGState", error);
+    annotations = zebkit_pdf_annotations(pdf, 0, &error);
+    check_text(contains(annotations, "\"blend\":\"Multiply\""),
+          "blend mode is read back from appearance ExtGState", annotations);
+    zebkit_free(annotations);
+
+    /* Redaction mark generates a preview appearance stream. */
+    int redact_mark = zebkit_pdf_annotation_add(
+        pdf, 0, "{\"type\":\"redact\",\"rect\":[70,10,120,40],\"color\":[255,0,0],\"interiorColor\":[0,128,255]}",
+        &error);
+    check_text(redact_mark >= 0, "redaction mark added", error);
+    annotations = zebkit_pdf_annotations(pdf, 0, &error);
+    check_text(contains(annotations, "\"type\":\"redact\"") && contains(annotations, "\"appearances\":[\"normal\"]"),
+          "redaction mark has generated preview appearance", annotations);
+    zebkit_free(annotations);
+    check_text(zebkit_pdf_annotation_remove(pdf, 0, redact_mark, &error), "remove test redaction mark", error);
+    check_text(zebkit_pdf_annotation_remove(pdf, 0, blend_idx, &error), "remove test blend square", error);
+
+    /* Repeated tile renders hit the parsed-page cache and produce identical dimensions. */
+    {
+        zebkit_pdf_render_options tile = {0};
+        tile.scale = 1.5f;
+        tile.flags = ZEBKIT_PDF_RENDER_ANNOTATIONS;
+        tile.background = 0xffffffff;
+        tile.x = 10;
+        tile.y = 10;
+        tile.width = 64;
+        tile.height = 64;
+        int w1 = 0, h1 = 0, w2 = 0, h2 = 0;
+        uint8_t *p1 = zebkit_pdf_render(pdf, 0, &tile, &w1, &h1, &error);
+        uint8_t *p2 = zebkit_pdf_render(pdf, 0, &tile, &w2, &h2, &error);
+        check_text(p1 && p2 && w1 == 64 && h1 == 64 && w2 == 64 && h2 == 64 &&
+                       memcmp(p1, p2, 64 * 64 * 4) == 0,
+              "cached tile renders produce identical RGBA pixels", error);
+        zebkit_free(p1);
+        zebkit_free(p2);
+    }
 
     uint8_t *saved = zebkit_pdf_save(pdf, 0, &size, &error);
     check_text(saved && size > 100, "zebkit_pdf_save", error);
@@ -726,7 +774,8 @@ int main(void) {
 
     zebkit_pdf *again = saved ? zebkit_pdf_open(saved, size, NULL, &error) : NULL;
     info = again ? zebkit_pdf_info(again) : NULL;
-    check_text(contains(info, "\"title\":\"Résumé 履历\"") && contains(info, "\"author\":\"zebkit\""),
+    check_text(contains(info, "\"title\":\"Résumé 履历\"") && contains(info, "\"author\":\"zebkit\"") &&
+                   contains(info, "\"trapped\":\"False\"") && contains(info, "\"AppVersion\":\"1.0\""),
           "the saved document has its new metadata", info);
     zebkit_free(info);
     attachments = again ? zebkit_pdf_attachments(again, &error) : NULL;
