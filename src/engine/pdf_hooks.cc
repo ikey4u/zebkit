@@ -100,6 +100,20 @@ bool HasEventHooks(zebkit_pdf* pdf, const char* event, bool before) {
          !HooksFor(before ? HookType::kBefore : HookType::kAfter, pdf, event).empty();
 }
 
+bool HasOpenHook() {
+  if (!AnyHooks())
+    return false;
+  Registry& registry = TheRegistry();
+  base::AutoLock lock(registry.lock);
+  for (const auto& hook : registry.hooks) {
+    if (hook->type == HookType::kBefore && !hook->pdf && hook->key == "open" &&
+        !hook->removed.load()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool RunBefore(zebkit_pdf* pdf, const char* event, base::DictValue& operation, char** error) {
   const Hooks hooks = HooksFor(HookType::kBefore, pdf, event);
   if (hooks.empty())

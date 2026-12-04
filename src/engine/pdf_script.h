@@ -534,6 +534,17 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
       }
       return started(await send('pdf', 'open', [source, current.password ?? null]), plugins);
     },
+    // On-demand disk streaming via zebkit_pdf_open_file(); from a page, gated
+    // by the host's global "open" before-hook so only authorized paths open.
+    openFile: async (path, {password = null} = {}) => {
+      const plugins = [...allPlugins];
+      let current = {event: 'open', path: String(path), password};
+      for (const plugin of plugins) {
+        const hook = eventHook(plugin, 'before', 'open');
+        if (hook) current = decided(await hook(current), current, 'open');
+      }
+      return started(await send('pdf', 'openFile', [current.path, current.password ?? null]), plugins);
+    },
     // An empty document, to build from others' pages.
     create: async () => started(await send('pdf', 'create', []), [...allPlugins]),
     // A plugin for every document opened from now on (a document's own

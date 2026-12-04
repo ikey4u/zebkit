@@ -32,6 +32,10 @@
 
 namespace zebkit {
 
+namespace pdf {
+bool HasOpenHook();
+}
+
 namespace {
 
 struct Document {
@@ -235,13 +239,29 @@ void CloseOnSequence(zebkit_pdf* pdf) {
 
 void CallPdf(PageCall call) {
   DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (call.method == "open" || call.method == "create") {
+  if (call.method == "open" || call.method == "openFile" ||
+      call.method == "create") {
     const bool create = call.method == "create";
+    const bool open_file = call.method == "openFile";
     const base::Value* source = call.args.empty() ? nullptr : &call.args[0];
     std::optional<std::string> bytes;
     std::string path;
     if (create) {
       // Nothing to read.
+    } else if (open_file) {
+      if (!source || !source->is_string() || source->GetString().empty()) {
+        std::move(call.reply).Run(false,
+                                  base::Value("openFile() takes a file path"));
+        return;
+      }
+      // A page may open a local file on demand only when the host explicitly
+      // installed a global "open" before-hook to authorize the path.
+      if (call.view && !pdf::HasOpenHook()) {
+        std::move(call.reply).Run(
+            false, base::Value("openFile() is not allowed for this page"));
+        return;
+      }
+      path = source->GetString();
     } else if (source && source->is_string() && !call.view) {
       path = source->GetString();
     } else {
