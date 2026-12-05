@@ -167,8 +167,20 @@ class Window : public content::WebContentsDelegate,
   };
   static void SetEmbedderHooks(EmbedderHooks* hooks);
 
-    content::WebContents* web_contents() const { return web_contents_.get(); }
+  content::WebContents* web_contents() const {
+    return web_contents_ ? web_contents_.get() : inner_web_contents_.get();
+  }
   gfx::NativeWindow native_window();
+
+  // Transfers ownership of this window's WebContents to an outer WebContents
+  // (ZEBKIT_EMBED_FRAME / AttachInnerWebContents) while keeping this Window
+  // alive as delegate & observer until the inner WebContents is destroyed.
+  std::unique_ptr<content::WebContents> TakeWebContentsForInnerAttach(
+      std::string frame_name);
+  bool is_attached_as_inner() const { return attached_as_inner_; }
+  const std::string& inner_frame_name() const { return inner_frame_name_; }
+  // Fast binary update of overlayRegions for zebkit_embed_set_hit_exclusions().
+  void SetOverlayRegions(std::vector<gfx::Rect> regions);
 
   // WebContentsDelegate
   void RequestMediaAccessPermission(content::WebContents* web_contents,
@@ -299,6 +311,7 @@ class Window : public content::WebContentsDelegate,
   void RenderFrameCreated(content::RenderFrameHost* frame_host) override;
   void PrimaryPageChanged(content::Page& page) override;
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
+  void WebContentsDestroyed() override;
 
   // Whether the page's own regions count now: CSS regions, and its main
   // frame's document of a granted origin.
@@ -309,6 +322,10 @@ class Window : public content::WebContentsDelegate,
 
   std::unique_ptr<content::JavaScriptDialogManager> dialog_manager_;
   std::unique_ptr<content::WebContents> web_contents_;
+  // Non-owning pointer while attached as an owned inner WebContents.
+  raw_ptr<content::WebContents> inner_web_contents_ = nullptr;
+  bool attached_as_inner_ = false;
+  std::string inner_frame_name_;
   const Kind kind_;
   const raw_ptr<WindowPlatform> platform_;
   bool is_fullscreen_ = false;

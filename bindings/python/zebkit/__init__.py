@@ -2393,6 +2393,178 @@ class _Rect(ctypes.Structure):
     _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32), ("width", ctypes.c_int32), ("height", ctypes.c_int32)]
 
 
+# ---- Unified high-performance embedding: <zebkit/embed.h> ----
+
+EMBED_NONE = 0
+EMBED_FRAME = 1
+EMBED_UNDERLAY = 2
+EMBED_OVERLAY = 3
+EMBED_NATIVE = 4
+EMBED_SURFACE = 5
+
+EMBED_CAP_SUPPORTED = 1 << 0
+EMBED_CAP_REPARENT = 1 << 1
+EMBED_CAP_DOM_COMPOSITING = 1 << 2
+EMBED_CAP_CLIP_ROUNDED = 1 << 3
+EMBED_CAP_ZERO_COPY_GPU = 1 << 4
+
+EMBED_LAYOUT_BOUNDS = 1 << 0
+EMBED_LAYOUT_CLIP = 1 << 1
+EMBED_LAYOUT_CORNER_RADII = 1 << 2
+EMBED_LAYOUT_VISIBLE = 1 << 3
+EMBED_LAYOUT_Z_INDEX = 1 << 4
+EMBED_LAYOUT_SCALE = 1 << 5
+
+
+class _EmbedLayout(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mask", ctypes.c_uint32),
+        ("bounds", _Rect),
+        ("clip", _Rect),
+        ("corner_radii", ctypes.c_float * 4),
+        ("visible", ctypes.c_bool),
+        ("z_index", ctypes.c_int32),
+        ("scale", ctypes.c_float),
+    ]
+
+
+class _EmbedTarget(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int),
+        ("parent", _V),
+        ("frame_name", _S),
+        ("native_parent", ctypes.c_size_t),
+        ("initial", _EmbedLayout),
+    ]
+
+
+class _EmbedState(ctypes.Structure):
+    _fields_ = [
+        ("struct_size", ctypes.c_uint32),
+        ("mode", ctypes.c_int),
+        ("attached", ctypes.c_bool),
+        ("ready", ctypes.c_bool),
+        ("capabilities", ctypes.c_uint32),
+    ]
+
+
+_EMBED_READY = ctypes.CFUNCTYPE(None, _V, _B, _S, _P)
+_embed_capabilities = _declare("zebkit_embed_capabilities", ctypes.c_uint32, ctypes.c_int)
+_embed_attach = _declare("zebkit_embed_attach", _B, _V, ctypes.POINTER(_EmbedTarget), _EMBED_READY, _P, ctypes.POINTER(_P))
+_embed_detach = _declare("zebkit_embed_detach", _B, _V, _B, ctypes.POINTER(_P))
+_embed_update = _declare("zebkit_embed_update", _B, _V, ctypes.POINTER(_EmbedLayout), ctypes.POINTER(_P))
+_embed_set_hit_exclusions = _declare("zebkit_embed_set_hit_exclusions", _B, _V, ctypes.POINTER(_Rect), ctypes.c_size_t, ctypes.POINTER(_P))
+_embed_begin_batch = _declare("zebkit_embed_begin_batch", None, _V)
+_embed_end_batch = _declare("zebkit_embed_end_batch", None, _V)
+_embed_get_state = _declare("zebkit_embed_get_state", _B, _V, ctypes.POINTER(_EmbedState))
+
+
+def embed_capabilities(mode):
+    """Supported EMBED_CAP_* bitmask for mode (<zebkit/embed.h>)."""
+    return int(_embed_capabilities(int(mode)))
+
+
+def _make_embed_layout(bounds=None, clip=None, corner_radii=None, visible=None, z_index=None, scale=None):
+    layout = _EmbedLayout()
+    layout.struct_size = ctypes.sizeof(_EmbedLayout)
+    mask = 0
+    if bounds is not None:
+        mask |= EMBED_LAYOUT_BOUNDS
+        layout.bounds = _Rect(int(bounds[0]), int(bounds[1]), int(bounds[2]), int(bounds[3]))
+    if clip is not None:
+        mask |= EMBED_LAYOUT_CLIP
+        layout.clip = _Rect(int(clip[0]), int(clip[1]), int(clip[2]), int(clip[3]))
+    if corner_radii is not None:
+        mask |= EMBED_LAYOUT_CORNER_RADII
+        if isinstance(corner_radii, (int, float)):
+            r = float(corner_radii)
+            layout.corner_radii = (ctypes.c_float * 4)(r, r, r, r)
+        else:
+            vals = [float(v) for v in corner_radii]
+            layout.corner_radii = (ctypes.c_float * 4)(vals[0], vals[1], vals[2], vals[3])
+    if visible is not None:
+        mask |= EMBED_LAYOUT_VISIBLE
+        layout.visible = bool(visible)
+    if z_index is not None:
+        mask |= EMBED_LAYOUT_Z_INDEX
+        layout.z_index = int(z_index)
+    if scale is not None:
+        mask |= EMBED_LAYOUT_SCALE
+        layout.scale = float(scale)
+    layout.mask = mask
+    return layout
+
+
+class _ViewEmbed:
+    """Unified high-performance embedding (<zebkit/embed.h>)."""
+
+    def embed_attach_frame(self, parent, frame_name, on_ready=None):
+        """Mounts this view inside parent's <iframe name=frame_name> slot."""
+        return self.embed_attach(EMBED_FRAME, parent=parent, frame_name=frame_name, on_ready=on_ready)
+
+    def embed_attach(self, mode, parent=None, frame_name=None, native_parent=0,
+                     bounds=None, clip=None, corner_radii=None, visible=None,
+                     z_index=None, scale=None, on_ready=None):
+        handle = self._check()
+        target = _EmbedTarget()
+        target.struct_size = ctypes.sizeof(_EmbedTarget)
+        target.mode = int(mode)
+        target.parent = parent._check() if parent is not None else None
+        name_bytes = frame_name.encode() if frame_name is not None else None
+        target.frame_name = name_bytes
+        target.native_parent = int(native_parent)
+        target.initial = _make_embed_layout(bounds, clip, corner_radii, visible, z_index, scale)
+        cb = _EMBED_READY()
+        if on_ready is not None:
+            def done(v, ok, err, d):
+                _alive.discard(cb)
+                on_ready(bool(ok), _text(err) if err is not None else None)
+            cb = _EMBED_READY(_guard(done))
+            _alive.add(cb)
+        error = _P()
+        if not _embed_attach(handle, ctypes.byref(target), cb, None, ctypes.byref(error)):
+            if on_ready is not None:
+                _alive.discard(cb)
+            _raise(error, "embed attach refused")
+
+    def embed_detach(self, restore_window=False):
+        error = _P()
+        if not _embed_detach(self._check(), bool(restore_window), ctypes.byref(error)):
+            _raise(error, "embed detach refused")
+
+    def embed_update(self, bounds=None, clip=None, corner_radii=None, visible=None, z_index=None, scale=None):
+        layout = _make_embed_layout(bounds, clip, corner_radii, visible, z_index, scale)
+        error = _P()
+        if not _embed_update(self._check(), ctypes.byref(layout), ctypes.byref(error)):
+            _raise(error, "embed update refused")
+
+    def embed_set_hit_exclusions(self, rects):
+        arr = (_Rect * len(rects))(*(_Rect(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rects))
+        error = _P()
+        if not _embed_set_hit_exclusions(self._check(), arr if len(rects) else None, len(rects), ctypes.byref(error)):
+            _raise(error, "embed hit exclusions refused")
+
+    def embed_begin_batch(self):
+        _embed_begin_batch(self._check())
+
+    def embed_end_batch(self):
+        _embed_end_batch(self._check())
+
+    def embed_state(self):
+        st = _EmbedState()
+        st.struct_size = ctypes.sizeof(_EmbedState)
+        if not _embed_get_state(self._check(), ctypes.byref(st)):
+            return None
+        return {
+            "mode": int(st.mode),
+            "attached": bool(st.attached),
+            "ready": bool(st.ready),
+            "capabilities": int(st.capabilities),
+        }
+
+
 class _Frame(ctypes.Structure):
     _fields_ = [("sequence", ctypes.c_uint64), ("layer", ctypes.c_int), ("bounds", _Rect),
                 ("width", ctypes.c_int32), ("height", ctypes.c_int32), ("scale", ctypes.c_float),
@@ -3263,7 +3435,7 @@ class Pdf(_PdfMore, _PdfRest):
         return _buffer(out, size.value)
 
 
-class View(_ViewCore, _ViewOffscreen, _ViewPage, _ViewMedia):
+class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
     """A page, in a window when the machine has a display."""
 
     def __init__(self, url=None, width=0, height=0, options=None, context=None):

@@ -523,6 +523,21 @@ void CloseViewsAttachedTo(zebkit_view* parent);
 bool HasAttachedBelowWindow(const Window* window);
 // Restacks an already-attached view when its attachedOrder option changes.
 void UpdateAttachedOrder(zebkit_view* view);
+// Hardware clip rect (relative to attached view; empty clears) and rounded
+// corner radii (TL, TR, BR, BL in DIPs) for attached views (<zebkit/embed.h>).
+bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip);
+bool SetAttachedCornerRadii(zebkit_view* view,
+                            float tl,
+                            float tr,
+                            float br,
+                            float bl);
+// Coalesces native reorder/commits across multiple attached views in @parent.
+void BeginAttachedBatch(zebkit_view* parent);
+void EndAttachedBatch(zebkit_view* parent);
+// True when @view is currently attached inside another view as an underlay.
+bool IsAttachedViewBelow(const zebkit_view* view);
+// Cleans up embed.cc tracking state when a view is destroyed.
+void ForgetEmbedView(const zebkit_view* view);
 #if BUILDFLAG(IS_MAC)
 // Returns the topmost visible kBelow attached guest NSView covering
 // @point_in_content (unless occluded by @parent_window's overlayRegions).

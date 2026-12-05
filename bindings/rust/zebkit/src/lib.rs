@@ -65,6 +65,7 @@ pub mod automation;
 pub mod canvas;
 pub mod cdp;
 mod context;
+pub mod embed;
 pub mod json;
 // JavaScript libraries as normal libraries (<zebkit/library.h>).
 pub mod js;

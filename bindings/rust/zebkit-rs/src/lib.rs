@@ -1573,3 +1573,93 @@ pub const ZEBKIT_NATIVE_WINDOW_NONE: c_int = 0;
 pub const ZEBKIT_NATIVE_WINDOW_X11: c_int = 1;
 pub const ZEBKIT_NATIVE_WINDOW_WIN32: c_int = 2;
 pub const ZEBKIT_NATIVE_WINDOW_APPKIT: c_int = 3;
+
+// ---- Unified high-performance embedding: <zebkit/embed.h> ------------------
+
+pub type zebkit_embed_mode = c_int;
+pub const ZEBKIT_EMBED_NONE: zebkit_embed_mode = 0;
+pub const ZEBKIT_EMBED_FRAME: zebkit_embed_mode = 1;
+pub const ZEBKIT_EMBED_UNDERLAY: zebkit_embed_mode = 2;
+pub const ZEBKIT_EMBED_OVERLAY: zebkit_embed_mode = 3;
+pub const ZEBKIT_EMBED_NATIVE: zebkit_embed_mode = 4;
+pub const ZEBKIT_EMBED_SURFACE: zebkit_embed_mode = 5;
+
+pub const ZEBKIT_EMBED_CAP_SUPPORTED: u32 = 1 << 0;
+pub const ZEBKIT_EMBED_CAP_REPARENT: u32 = 1 << 1;
+pub const ZEBKIT_EMBED_CAP_DOM_COMPOSITING: u32 = 1 << 2;
+pub const ZEBKIT_EMBED_CAP_CLIP_ROUNDED: u32 = 1 << 3;
+pub const ZEBKIT_EMBED_CAP_ZERO_COPY_GPU: u32 = 1 << 4;
+
+pub const ZEBKIT_EMBED_LAYOUT_BOUNDS: u32 = 1 << 0;
+pub const ZEBKIT_EMBED_LAYOUT_CLIP: u32 = 1 << 1;
+pub const ZEBKIT_EMBED_LAYOUT_CORNER_RADII: u32 = 1 << 2;
+pub const ZEBKIT_EMBED_LAYOUT_VISIBLE: u32 = 1 << 3;
+pub const ZEBKIT_EMBED_LAYOUT_Z_INDEX: u32 = 1 << 4;
+pub const ZEBKIT_EMBED_LAYOUT_SCALE: u32 = 1 << 5;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zebkit_embed_layout {
+    pub struct_size: u32,
+    pub mask: u32,
+    pub bounds: zebkit_rect,
+    pub clip: zebkit_rect,
+    pub corner_radii: [f32; 4],
+    pub visible: bool,
+    pub z_index: i32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zebkit_embed_target {
+    pub struct_size: u32,
+    pub mode: zebkit_embed_mode,
+    pub parent: *mut zebkit_view,
+    pub frame_name: *const c_char,
+    pub native_parent: usize,
+    pub initial: zebkit_embed_layout,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zebkit_embed_state {
+    pub struct_size: u32,
+    pub mode: zebkit_embed_mode,
+    pub attached: bool,
+    pub ready: bool,
+    pub capabilities: u32,
+}
+
+pub type zebkit_embed_ready_fn =
+    unsafe extern "C" fn(view: *mut zebkit_view, ok: bool, error: *const c_char, user_data: *mut c_void);
+
+extern "C" {
+    pub fn zebkit_embed_capabilities(mode: zebkit_embed_mode) -> u32;
+    pub fn zebkit_embed_attach(
+        view: *mut zebkit_view,
+        target: *const zebkit_embed_target,
+        on_ready: Option<zebkit_embed_ready_fn>,
+        user_data: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_detach(
+        view: *mut zebkit_view,
+        restore_window: bool,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_update(
+        view: *mut zebkit_view,
+        layout: *const zebkit_embed_layout,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_set_hit_exclusions(
+        parent: *mut zebkit_view,
+        rects: *const zebkit_rect,
+        count: usize,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_begin_batch(parent: *mut zebkit_view);
+    pub fn zebkit_embed_end_batch(parent: *mut zebkit_view);
+    pub fn zebkit_embed_get_state(view: *mut zebkit_view, out: *mut zebkit_embed_state) -> bool;
+}

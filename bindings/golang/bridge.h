@@ -12,6 +12,7 @@
 #include <zebkit/zebkit.h>
 #include <zebkit/automation.h>
 #include <zebkit/canvas.h>
+#include <zebkit/embed.h>
 #include <zebkit/hooks.h>
 #include <zebkit/media.h>
 #include <zebkit/media_tap.h>
@@ -44,6 +45,7 @@ void zk_asked(zebkit_view *view, void *request, const char *json, void *data);
 void zk_wakeup(int64_t delay_ms, void *data);
 void zk_window_open(zebkit_view *opener, zebkit_view *opened, const char *url, void *data);
 void zk_export(zebkit_view *view, const char *handle, void *data);
+void zk_embed_ready(zebkit_view *view, bool ok, const char *error, void *data);
 void zk_writable(zebkit_network_stream *stream, void *data);
 void zk_body(zebkit_view *view, const char *request_id, const void *bytes, size_t size, bool end, bool truncated,
              void *data);

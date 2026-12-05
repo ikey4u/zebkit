@@ -57,6 +57,7 @@
 #include "zebkit/engine/path_utf8.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/automation.h"
+#include "zebkit/engine/include/zebkit/embed.h"
 #include "zebkit/engine/include/zebkit/library.h"
 #include "zebkit/engine/library_script.h"
 #include "zebkit/engine/include/zebkit/media.h"
@@ -2622,6 +2623,90 @@ void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
     info.GetReturnValue().Set(true);
   } else if (kind == "detach-native") {
     info.GetReturnValue().Set(zebkit_view_detach_native(view));
+  } else if (kind == "embed-capabilities") {
+    info.GetReturnValue().Set(static_cast<uint32_t>(
+        zebkit_embed_capabilities(static_cast<zebkit_embed_mode>(integer(2)))));
+  } else if (kind == "embed-attach") {
+    zebkit_embed_target target{};
+    target.struct_size = sizeof(zebkit_embed_target);
+    target.mode = static_cast<zebkit_embed_mode>(integer(2));
+    if (info[3]->IsInt32()) {
+      auto parent = self->views_.find(info[3].As<v8::Int32>()->Value());
+      if (parent != self->views_.end())
+        target.parent = parent->second.view;
+    }
+    std::string frame_name = info[4]->IsString() ? text(4) : std::string();
+    if (!frame_name.empty())
+      target.frame_name = frame_name.c_str();
+    char* error = nullptr;
+    if (!zebkit_embed_attach(view, &target, nullptr, nullptr, &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed attach refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-detach") {
+    char* error = nullptr;
+    if (!zebkit_embed_detach(view, flag(2), &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed detach refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-update") {
+    zebkit_embed_layout layout{};
+    layout.struct_size = sizeof(zebkit_embed_layout);
+    layout.mask = static_cast<uint32_t>(integer(2));
+    layout.bounds = {integer(3), integer(4), integer(5), integer(6)};
+    char* error = nullptr;
+    if (!zebkit_embed_update(view, &layout, &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed update refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-hit-exclusions") {
+    std::vector<zebkit_rect> rects;
+    if (info[2]->IsArray()) {
+      v8::Local<v8::Array> arr = info[2].As<v8::Array>();
+      for (uint32_t i = 0; i < arr->Length(); ++i) {
+        v8::Local<v8::Value> item;
+        if (!arr->Get(context, i).ToLocal(&item) || !item->IsArray())
+          continue;
+        v8::Local<v8::Array> r = item.As<v8::Array>();
+        if (r->Length() < 4)
+          continue;
+        auto gi = [&](uint32_t k) {
+          v8::Local<v8::Value> v;
+          return r->Get(context, k).ToLocal(&v) ? v->Int32Value(context).FromMaybe(0) : 0;
+        };
+        rects.push_back({gi(0), gi(1), gi(2), gi(3)});
+      }
+    }
+    char* error = nullptr;
+    if (!zebkit_embed_set_hit_exclusions(view, rects.data(), rects.size(), &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed hit exclusions refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-begin-batch") {
+    zebkit_embed_begin_batch(view);
+  } else if (kind == "embed-end-batch") {
+    zebkit_embed_end_batch(view);
+  } else if (kind == "embed-state") {
+    zebkit_embed_state state{};
+    state.struct_size = sizeof(zebkit_embed_state);
+    if (!zebkit_embed_get_state(view, &state)) {
+      info.GetReturnValue().SetNull();
+      return;
+    }
+    v8::Local<v8::Object> obj = v8::Object::New(isolate);
+    (void)obj->Set(context, String8(isolate, "mode"), v8::Int32::New(isolate, state.mode));
+    (void)obj->Set(context, String8(isolate, "attached"), v8::Boolean::New(isolate, state.attached));
+    (void)obj->Set(context, String8(isolate, "ready"), v8::Boolean::New(isolate, state.ready));
+    (void)obj->Set(context, String8(isolate, "capabilities"), v8::Integer::NewFromUnsigned(isolate, state.capabilities));
+    info.GetReturnValue().Set(obj);
   } else if (kind == "title") {
     zebkit_view_set_title(view, text(2).c_str());
   } else if (kind == "add-script") {

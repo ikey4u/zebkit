@@ -628,9 +628,30 @@ class NativePlatform : public WindowPlatform {
   }
 
   void BringToFront(Window* window) override {
-    if (Data* data = Find(window))
-      data->widget->Activate();
-    window->web_contents()->Focus();
+    if (!window->is_attached_as_inner()) {
+      if (Data* data = Find(window))
+        data->widget->Activate();
+    }
+    if (window->web_contents())
+      window->web_contents()->Focus();
+  }
+
+  void DetachContentsForInnerAttach(Window* window) override {
+    Data* data = Find(window);
+    if (!data || !data->widget)
+      return;
+    if (views::View* root = data->widget->GetRootView()) {
+      auto detach_in = [&](auto& self, views::View* v) -> void {
+        if (auto* wv = views::AsViewClass<views::WebView>(v)) {
+          if (wv->web_contents() == window->web_contents())
+            wv->SetWebContents(nullptr);
+        }
+        for (views::View* child : v->children())
+          self(self, child);
+      };
+      detach_in(detach_in, root);
+    }
+    data->widget->Hide();
   }
 
   void SetSizeLimits(Window* window,

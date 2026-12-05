@@ -48,6 +48,9 @@ void zk_window_open(zebkit_view *opener, zebkit_view *opened, const char *url, v
     goZkWindowOpen(opened, (char *)url, handle(data));
 }
 void zk_export(zebkit_view *view, const char *text, void *data) { goZkExport((char *)text, handle(data)); }
+void zk_embed_ready(zebkit_view *view, bool ok, const char *error, void *data) {
+    goZkEmbedReady(ok, (char *)error, handle(data));
+}
 void zk_writable(zebkit_network_stream *stream, void *data) { goZkTask(handle(data)); }
 void zk_body(zebkit_view *view, const char *request_id, const void *bytes, size_t size, bool end, bool truncated,
              void *data) {

@@ -24,6 +24,7 @@
 #include "ui/aura/window.h"
 #include "ui/aura/window_targeter.h"
 #include "ui/events/event.h"
+#include "ui/gfx/geometry/rounded_corners_f.h"
 #include "zebkit/engine/window.h"
 #include "ui/views/controls/native/native_view_host.h"
 #include "ui/views/controls/webview/web_contents_set_background_color.h"
@@ -79,10 +80,32 @@ std::map<const zebkit_view*, Attached>& AttachedViews() {
   return AttachedViewsOf<Attached>();
 }
 
+struct BatchState {
+  int depth = 0;
+  bool needs_reorder = false;
+};
+
+std::map<const zebkit_view*, BatchState>& BatchStates() {
+  static base::NoDestructor<std::map<const zebkit_view*, BatchState>> states;
+  return *states;
+}
+
 views::Widget* WidgetOf(zebkit_view* view) {
   Window* window = view ? view->window() : nullptr;
   return window ? views::Widget::GetWidgetForNativeWindow(window->native_window())
                 : nullptr;
+}
+
+void ReorderParentIfReady(zebkit_view* parent) {
+  if (!parent)
+    return;
+  auto it = BatchStates().find(parent);
+  if (it != BatchStates().end() && it->second.depth > 0) {
+    it->second.needs_reorder = true;
+    return;
+  }
+  if (views::Widget* widget = WidgetOf(parent))
+    widget->ReorderNativeViews();
 }
 
 // The WebView in @view's tree that shows @contents.
@@ -227,8 +250,63 @@ void UpdateAttachedOrder(zebkit_view* view) {
   } else {
     contents->ReorderChildView(host, contents->children().size() - 1);
   }
-  if (views::Widget* widget = WidgetOf(it->second.parent.get()))
-    widget->ReorderNativeViews();
+  ReorderParentIfReady(it->second.parent.get());
+}
+
+bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.host || !it->second.host->view())
+    return false;
+  auto* web_view = static_cast<views::WebView*>(it->second.host->view());
+  if (!web_view->holder())
+    return false;
+  web_view->holder()->SetNativeViewClipRect(clip);
+  return true;
+}
+
+bool SetAttachedCornerRadii(zebkit_view* view,
+                            float tl,
+                            float tr,
+                            float br,
+                            float bl) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.host || !it->second.host->view())
+    return false;
+  auto* web_view = static_cast<views::WebView*>(it->second.host->view());
+  if (!web_view->holder())
+    return false;
+  web_view->holder()->SetNativeViewCornerRadii(
+      gfx::RoundedCornersF(tl, tr, br, bl));
+  return true;
+}
+
+void BeginAttachedBatch(zebkit_view* parent) {
+  if (!parent)
+    return;
+  BatchStates()[parent].depth += 1;
+}
+
+void EndAttachedBatch(zebkit_view* parent) {
+  if (!parent)
+    return;
+  auto it = BatchStates().find(parent);
+  if (it == BatchStates().end())
+    return;
+  if (it->second.depth > 0)
+    it->second.depth -= 1;
+  if (it->second.depth == 0) {
+    const bool reorder = it->second.needs_reorder;
+    BatchStates().erase(it);
+    if (reorder) {
+      if (views::Widget* widget = WidgetOf(parent))
+        widget->ReorderNativeViews();
+    }
+  }
+}
+
+bool IsAttachedViewBelow(const zebkit_view* view) {
+  auto it = AttachedViews().find(view);
+  return it != AttachedViews().end() && it->second.below;
 }
 
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds) {
@@ -275,7 +353,7 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
   attached.below = below;
   if (below) {
     EnsureParentUnderlay(parent, contents);
-    parent_widget->ReorderNativeViews();
+    ReorderParentIfReady(parent);
   }
   return true;
 }
@@ -290,10 +368,8 @@ void SetAttachedVisible(zebkit_view* view, bool visible) {
   auto it = AttachedViews().find(view);
   if (it != AttachedViews().end() && it->second.parent && it->second.host->view()) {
     it->second.host->view()->SetVisible(visible);
-    if (visible && it->second.below) {
-      if (views::Widget* widget = WidgetOf(it->second.parent.get()))
-        widget->ReorderNativeViews();
-    }
+    if (visible && it->second.below)
+      ReorderParentIfReady(it->second.parent.get());
   }
 }
 

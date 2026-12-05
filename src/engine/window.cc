@@ -59,6 +59,7 @@
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/isolated_world_ids.h"
 #include "zebkit/engine/file_select.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/js_dialog_manager.h"
@@ -236,9 +237,38 @@ void Window::RequestMediaAccessPermission(WebContents* contents,
 Window::~Window() {
   platform_->CleanUp(this);
   std::erase(windows_, this);
-  web_contents_->RemoveUserData(WindowOfContents::UserDataKey());
-  web_contents_->SetDelegate(nullptr);
+  if (WebContents* contents = web_contents()) {
+    contents->RemoveUserData(WindowOfContents::UserDataKey());
+    contents->SetDelegate(nullptr);
+  }
   web_contents_.reset();
+  inner_web_contents_ = nullptr;
+}
+
+std::unique_ptr<WebContents> Window::TakeWebContentsForInnerAttach(
+    std::string frame_name) {
+  if (!web_contents_)
+    return nullptr;
+  platform_->DetachContentsForInnerAttach(this);
+  inner_web_contents_ = web_contents_.get();
+  attached_as_inner_ = true;
+  inner_frame_name_ = std::move(frame_name);
+  return std::move(web_contents_);
+}
+
+void Window::SetOverlayRegions(std::vector<gfx::Rect> regions) {
+  options_.overlay_regions = std::move(regions);
+}
+
+void Window::WebContentsDestroyed() {
+  if (!attached_as_inner_)
+    return;
+  inner_web_contents_ = nullptr;
+  Observe(nullptr);
+  // Destroy the empty shell Window after WebContentsDestroyed finishes
+  // notifying remaining observers (including zebkit_view).
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&Window::Close, weak_factory_.GetWeakPtr()));
 }
 
 Window* Window::CreateForContents(std::unique_ptr<WebContents> web_contents,
@@ -354,11 +384,22 @@ void Window::Shutdown() {
 
   while (!Window::windows().empty()) {
     const size_t count = Window::windows().size();
-    Window::windows().back()->Close();
-    // A close that did not happen would loop for ever.
+    // Close top-level (non-inner) windows first so outer WebContents cleanly
+    // destroy owned inner WebContents before we tear down their shell Windows.
+    Window* target = Window::windows().back();
+    for (auto it = Window::windows().rbegin(); it != Window::windows().rend(); ++it) {
+      if (!(*it)->is_attached_as_inner()) {
+        target = *it;
+        break;
+      }
+    }
+    target->Close();
     if (Window::windows().size() >= count) {
-      LOG(ERROR) << "A window did not close at the engine's end";
-      break;
+      base::RunLoop().RunUntilIdle();
+      if (Window::windows().size() >= count) {
+        LOG(ERROR) << "A window did not close at the engine's end";
+        break;
+      }
     }
   }
 
@@ -411,10 +452,13 @@ void Window::RenderFrameCreated(RenderFrameHost* frame_host) {
 }
 
 void Window::LoadURL(const GURL& url) {
+  WebContents* contents = web_contents();
+  if (!contents)
+    return;
   NavigationController::LoadURLParams params(url);
   params.transition_type = ui::PageTransitionFromInt(
       ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
-  web_contents_->GetController().LoadURLWithParams(params);
+  contents->GetController().LoadURLWithParams(params);
 }
 
 WebContents* Window::AddNewContents(
@@ -709,6 +753,38 @@ void Window::RequestKeyboardLock(WebContents* web_contents, bool esc_key_locked)
 }
 
 void Window::Close() {
+  // While attached as an owned inner WebContents, ownership belongs to the
+  // outer WebContents's FrameTreeNode. Ask the outer document to remove the
+  // host <iframe> slot so Chromium destroys the inner WebContents and triggers
+  // Window::WebContentsDestroyed() cleanly.
+  if (attached_as_inner_ && inner_web_contents_) {
+    if (RenderFrameHost* outer_rfh =
+            inner_web_contents_->GetOuterWebContentsFrame()) {
+      if (RenderFrameHost* parent_rfh = outer_rfh->GetParent()) {
+        if (!inner_frame_name_.empty() && parent_rfh->IsRenderFrameLive()) {
+          // Escape frame name as JSON string literal safely.
+          std::string escaped;
+          escaped.reserve(inner_frame_name_.size() + 2);
+          escaped.push_back('"');
+          for (char c : inner_frame_name_) {
+            if (c == '\\' || c == '"')
+              escaped.push_back('\\');
+            escaped.push_back(c);
+          }
+          escaped.push_back('"');
+          std::u16string js = base::UTF8ToUTF16(
+              "(() => { const n = " + escaped +
+              "; for (const el of document.querySelectorAll('iframe')) { "
+              "if (el.name === n) { el.remove(); break; } } })();");
+          parent_rfh->ExecuteJavaScriptInIsolatedWorld(
+              js, base::NullCallback(),
+              content::ISOLATED_WORLD_ID_CONTENT_END + 1);
+          return;
+        }
+      }
+    }
+    return;
+  }
   // A window owns itself, and goes with its platform's window when it has one.
   if (!platform_->Destroy(this))
     delete this;

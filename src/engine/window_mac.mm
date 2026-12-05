@@ -290,13 +290,30 @@ class NativePlatform : public WindowPlatform {
   void Activate(Window* window) override {
     // This focuses the main frame's widget in the window, but does not make
     // the window itself active.
-    window->web_contents()->Focus();
+    if (window->web_contents())
+      window->web_contents()->Focus();
+    if (window->is_attached_as_inner())
+      return;
     // The active window of the application, and with an active application the
     // window's widgets are active.
     [windows_[window].window makeKeyAndOrderFront:nil];
     // The application active, so that focus can move between windows and the
     // page gets focus and blur events.
     [NSApp activateIgnoringOtherApps:YES];
+  }
+
+  void DetachContentsForInnerAttach(Window* window) override {
+    auto it = windows_.find(window);
+    if (it == windows_.end())
+      return;
+    NSWindow* ns_window = it->second.window;
+    if (window->web_contents()) {
+      NSView* page = window->web_contents()->GetNativeView().GetNativeNSView();
+      if (page && page.superview)
+        [page removeFromSuperview];
+    }
+    if (ns_window)
+      [ns_window orderOut:nil];
   }
 
   void SetSizeLimits(Window* window,

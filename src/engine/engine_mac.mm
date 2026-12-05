@@ -6,8 +6,10 @@
 #include "zebkit/engine/page_internal.h"
 
 #import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
 #include <mach-o/dyld.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
@@ -465,6 +467,60 @@ void UpdateAttachedOrder(zebkit_view* view) {
   } else {
     [container addSubview:page positioned:NSWindowAbove relativeTo:nil];
   }
+}
+
+bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.view)
+    return false;
+  NSView* page = it->second.view;
+  page.wantsLayer = YES;
+  if (clip.IsEmpty()) {
+    page.layer.mask = nil;
+    return true;
+  }
+  CAShapeLayer* mask = [CAShapeLayer layer];
+  const CGFloat y = NSHeight(page.bounds) - clip.y() - clip.height();
+  CGPathRef path = CGPathCreateWithRect(
+      CGRectMake(clip.x(), y, clip.width(), clip.height()), nullptr);
+  mask.path = path;
+  CGPathRelease(path);
+  page.layer.mask = mask;
+  return true;
+}
+
+bool SetAttachedCornerRadii(zebkit_view* view,
+                            float tl,
+                            float tr,
+                            float br,
+                            float bl) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.view)
+    return false;
+  NSView* page = it->second.view;
+  page.wantsLayer = YES;
+  const float radius = std::max(std::max(tl, tr), std::max(br, bl));
+  page.layer.cornerRadius = radius;
+  page.layer.masksToBounds = radius > 0.0f;
+  return true;
+}
+
+void BeginAttachedBatch(zebkit_view* parent) {
+  if (!parent)
+    return;
+  [CATransaction begin];
+  [CATransaction setDisableActions:YES];
+}
+
+void EndAttachedBatch(zebkit_view* parent) {
+  if (!parent)
+    return;
+  [CATransaction commit];
+}
+
+bool IsAttachedViewBelow(const zebkit_view* view) {
+  auto it = AttachedViews().find(view);
+  return it != AttachedViews().end() && !it->second.native && it->second.below;
 }
 
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds) {

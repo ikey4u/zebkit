@@ -281,6 +281,10 @@ bool zebkit_view::EnsureSession() {
   pages.Set("type", "page");
   pages.Set("exclude", false);
   filter.Append(std::move(pages));
+  base::DictValue webviews;
+  webviews.Set("type", "webview");
+  webviews.Set("exclude", false);
+  filter.Append(std::move(webviews));
   base::DictValue rest;
   rest.Set("exclude", true);
   filter.Append(std::move(rest));
@@ -1223,6 +1227,7 @@ void zebkit_view::WebContentsDestroyed() {
       std::move(cancel).Run();
   }
   zebkit::DestroyOffscreen(this);
+  zebkit::ForgetEmbedView(this);
   web_contents()->RemoveUserData(ViewOfContents::UserDataKey());
   Observe(nullptr);
   if (on_close_)

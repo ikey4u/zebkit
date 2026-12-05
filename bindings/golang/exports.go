@@ -122,6 +122,19 @@ func goZkExport(text *C.char, h C.uintptr_t) {
 	}
 }
 
+//export goZkEmbedReady
+func goZkEmbedReady(ok C.bool, failure *C.char, h C.uintptr_t) {
+	if f, found := take[func(error)](h); found {
+		if bool(ok) {
+			f(nil)
+		} else if failure != nil {
+			f(&Error{goString(failure)})
+		} else {
+			f(refused("embed attach failed"))
+		}
+	}
+}
+
 //export goZkBody
 func goZkBody(id *C.char, bytes unsafe.Pointer, size C.size_t, end, truncated C.bool, h C.uintptr_t) {
 	if f, ok := lookup[func(string, []byte, bool, bool)](h); ok {
