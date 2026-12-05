@@ -18,10 +18,19 @@
 #include "base/strings/stringprintf.h"
 #include "base/task/single_thread_task_runner.h"
 #include "build/build_config.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
+#include "third_party/skia/include/core/SkColor.h"
+#include "ui/aura/window.h"
+#include "ui/aura/window_targeter.h"
+#include "ui/events/event.h"
 #include "zebkit/engine/window.h"
+#include "ui/views/controls/native/native_view_host.h"
+#include "ui/views/controls/webview/web_contents_set_background_color.h"
 #include "ui/views/controls/webview/webview.h"
 #include "ui/views/view_class_properties.h"
+#include "ui/views/view_targeter.h"
+#include "ui/views/view_targeter_delegate.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
 #if BUILDFLAG(IS_LINUX)
@@ -62,6 +71,8 @@ struct Attached {
   std::unique_ptr<views::ViewTracker> host;
   // The view's own window's WebView, emptied while the page is elsewhere.
   std::unique_ptr<views::ViewTracker> own;
+  // True when attached underneath the parent's page (attachedOrder: "below").
+  bool below = false;
 };
 
 std::map<const zebkit_view*, Attached>& AttachedViews() {
@@ -88,7 +99,137 @@ views::WebView* WebViewShowing(views::View* view,
   return nullptr;
 }
 
+// Whether @point (in @parent's content DIPs) should pass through @parent's
+// transparent WebView to a visible attached-below guest view underneath.
+bool ShouldPassThroughToUnderlay(zebkit_view* parent, const gfx::Point& point) {
+  if (!parent || !parent->window())
+    return false;
+  for (const gfx::Rect& overlay : parent->window()->options().overlay_regions) {
+    if (overlay.Contains(point))
+      return false;
+  }
+  for (const auto& [child, entry] : AttachedViews()) {
+    if (!entry.below || entry.parent.get() != parent)
+      continue;
+    views::View* host = entry.host ? entry.host->view() : nullptr;
+    if (host && host->GetVisible() && host->bounds().Contains(point))
+      return true;
+  }
+  return false;
+}
+
+// Installed on a parent WebView's Aura container window when it hosts at least
+// one attached-below view: events over a visible underlay guest (and outside
+// overlayRegions) skip the parent subtree and land directly on the guest.
+class UnderlayPassThroughTargeter : public aura::WindowTargeter {
+ public:
+  explicit UnderlayPassThroughTargeter(base::WeakPtr<zebkit_view> parent)
+      : parent_(std::move(parent)) {}
+
+  bool SubtreeShouldBeExploredForEvent(aura::Window* window,
+                                       const ui::LocatedEvent& event) override {
+    if (!aura::WindowTargeter::SubtreeShouldBeExploredForEvent(window, event))
+      return false;
+    if (!parent_)
+      return true;
+    const gfx::Point point = ConvertEventLocationToWindowCoordinates(window, event);
+    return !ShouldPassThroughToUnderlay(parent_.get(), point);
+  }
+
+ private:
+  base::WeakPtr<zebkit_view> parent_;
+};
+
+// Installed on the parent views::WebView itself so Widget::ShouldDescendIntoChildForEventHandling
+// (which queries RootView::GetEventHandlerForPoint) also treats transparent
+// underlay holes as non-intersecting and allows Aura to descend into the
+// attached-below guest WebView underneath.
+class UnderlayViewTargeterDelegate : public views::ViewTargeterDelegate {
+ public:
+  explicit UnderlayViewTargeterDelegate(base::WeakPtr<zebkit_view> parent)
+      : parent_(std::move(parent)) {}
+
+  bool DoesIntersectRect(const views::View* target,
+                         const gfx::Rect& rect) const override {
+    if (!views::ViewTargeterDelegate::DoesIntersectRect(target, rect))
+      return false;
+    if (!parent_)
+      return true;
+    gfx::Point point = rect.CenterPoint();
+    if (target->parent())
+      views::View::ConvertPointToTarget(target, target->parent(), &point);
+    return !ShouldPassThroughToUnderlay(parent_.get(), point);
+  }
+
+ private:
+  base::WeakPtr<zebkit_view> parent_;
+};
+
+// Makes @parent's WebContents transparent and installs the hit-test pass-through
+// targeters on its Aura container and views::WebView so kBelow attached views
+// shine through and receive native input directly.
+void EnsureParentUnderlay(zebkit_view* parent, views::View* contents) {
+  if (!parent || !parent->web_contents())
+    return;
+  parent->web_contents()->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
+  parent->web_contents()->RemoveUserData(
+      views::WebContentsSetBackgroundColor::UserDataKey());
+  views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
+      parent->web_contents(), SK_ColorTRANSPARENT);
+  if (content::RenderWidgetHostView* rwhv =
+          parent->web_contents()->GetRenderWidgetHostView()) {
+    rwhv->SetBackgroundColor(SK_ColorTRANSPARENT);
+  }
+  views::WebView* parent_web_view =
+      WebViewShowing(contents, parent->web_contents());
+  if (!parent_web_view || !parent_web_view->holder())
+    return;
+  if (!parent_web_view->targeter()) {
+    parent_web_view->SetEventTargeter(std::make_unique<views::ViewTargeter>(
+        std::make_unique<UnderlayViewTargeterDelegate>(parent->GetWeakPtr())));
+  }
+  aura::Window* container = parent_web_view->holder()->GetNativeViewContainer();
+  if (container && !container->targeter()) {
+    container->SetEventTargeter(
+        std::make_unique<UnderlayPassThroughTargeter>(parent->GetWeakPtr()));
+  }
+}
+
 }  // namespace
+
+bool HasAttachedBelowWindow(const Window* window) {
+  if (!window)
+    return false;
+  for (const auto& [child, entry] : AttachedViews()) {
+    if (entry.below && entry.parent && entry.parent->window() == window)
+      return true;
+  }
+  return false;
+}
+
+void UpdateAttachedOrder(zebkit_view* view) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.parent || !it->second.host->view())
+    return;
+  const bool below = view->window() &&
+                     view->window()->options().attached_order ==
+                         WindowOptions::AttachedOrder::kBelow;
+  if (it->second.below == below)
+    return;
+  views::View* host = it->second.host->view();
+  views::View* contents = host->parent();
+  if (!contents)
+    return;
+  it->second.below = below;
+  if (below) {
+    contents->ReorderChildView(host, 0);
+    EnsureParentUnderlay(it->second.parent.get(), contents);
+  } else {
+    contents->ReorderChildView(host, contents->children().size() - 1);
+  }
+  if (views::Widget* widget = WidgetOf(it->second.parent.get()))
+    widget->ReorderNativeViews();
+}
 
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds) {
   if (!view || !parent || view == parent || !view->web_contents())
@@ -113,11 +254,16 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
       own_web_view = std::make_unique<views::ViewTracker>(old);
     }
   }
+  const bool below = view->window() &&
+                     view->window()->options().attached_order ==
+                         WindowOptions::AttachedOrder::kBelow;
   auto host = std::make_unique<views::WebView>(
       view->web_contents()->GetBrowserContext());
-  // Over the page, where the bounds say, whatever the window's layout does.
+  // Placed by bounds, whatever the window's layout does.
   host->SetProperty(views::kViewIgnoredByLayoutKey, true);
-  views::WebView* added = contents->AddChildView(std::move(host));
+  views::WebView* added = below
+                              ? contents->AddChildViewAt(std::move(host), 0)
+                              : contents->AddChildView(std::move(host));
   added->SetWebContents(view->web_contents());
   added->SetBoundsRect(bounds);
   if (own)
@@ -126,6 +272,11 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
   attached.parent = parent->GetWeakPtr();
   attached.host = std::make_unique<views::ViewTracker>(added);
   attached.own = std::move(own_web_view);
+  attached.below = below;
+  if (below) {
+    EnsureParentUnderlay(parent, contents);
+    parent_widget->ReorderNativeViews();
+  }
   return true;
 }
 
@@ -137,8 +288,13 @@ void SetAttachedBounds(zebkit_view* view, const gfx::Rect& bounds) {
 
 void SetAttachedVisible(zebkit_view* view, bool visible) {
   auto it = AttachedViews().find(view);
-  if (it != AttachedViews().end() && it->second.parent && it->second.host->view())
+  if (it != AttachedViews().end() && it->second.parent && it->second.host->view()) {
     it->second.host->view()->SetVisible(visible);
+    if (visible && it->second.below) {
+      if (views::Widget* widget = WidgetOf(it->second.parent.get()))
+        widget->ReorderNativeViews();
+    }
+  }
 }
 
 void DetachView(zebkit_view* view, bool restore) {

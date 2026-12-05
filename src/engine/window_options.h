@@ -31,6 +31,7 @@ struct WindowOptions {
   enum class Appearance { kSystem, kLight, kDark };
   enum class PageFullscreen { kContent, kWindow };
   enum class DragSource { kNone, kCss, kHost };
+  enum class AttachedOrder { kAbove, kBelow };
 
   // Creation only: a change later is requires-recreate.
   gfx::Size size;  // The content area, DIPs; empty for the engine's default.
@@ -67,6 +68,13 @@ struct WindowOptions {
   PageFullscreen page_fullscreen = PageFullscreen::kContent;
   DragSource drag_source = DragSource::kNone;
   std::vector<url::Origin> drag_origins;
+  // Stacking order when attached into another view's window (zebkit_view_attach()):
+  // kBelow places the child WebContents underneath the parent's page, making the
+  // parent transparent so HTML/CSS menus and dialogs composite natively above it.
+  AttachedOrder attached_order = AttachedOrder::kAbove;
+  // Interactive UI overlay rectangles on a parent window (content DIPs) that
+  // capture hit-testing instead of passing through to kBelow attached views.
+  std::vector<gfx::Rect> overlay_regions;
 
   // The options the JSON gave, as given: "explicit" in the state.
   base::DictValue given;

@@ -518,6 +518,16 @@ void SetAttachedVisible(zebkit_view* view, bool visible);
 void DetachView(zebkit_view* view, bool restore = true);
 // The views attached to @parent close with it (posted).
 void CloseViewsAttachedTo(zebkit_view* parent);
+// Whether @window currently has any view attached underneath its page
+// (attachedOrder == "below"), requiring a transparent WebContents layer.
+bool HasAttachedBelowWindow(const Window* window);
+// Restacks an already-attached view when its attachedOrder option changes.
+void UpdateAttachedOrder(zebkit_view* view);
+#if BUILDFLAG(IS_MAC)
+// Returns the topmost visible kBelow attached guest NSView covering
+// @point_in_content (unless occluded by @parent_window's overlayRegions).
+gfx::NativeView UnderlayGuestAt(Window* parent_window, const gfx::Point& point_in_content);
+#endif
 
 // The same in a window of the application's (attach.cc; engine_mac.mm). The
 // others are false when the view is not in one, and leave it to their callers.

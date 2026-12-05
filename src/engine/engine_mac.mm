@@ -383,10 +383,24 @@ struct Attached {
   NSView* __strong view = nil;
   // In an NSView of the application's, not another view's window.
   bool native = false;
+  // True when attached underneath the parent's page (attachedOrder: "below").
+  bool below = false;
+  bool visible = true;
+  gfx::Rect bounds;
 };
 
 std::map<const zebkit_view*, Attached>& AttachedViews() {
   return AttachedViewsOf<Attached>();
+}
+
+void EnsureParentTransparent(zebkit_view* parent) {
+  if (!parent || !parent->web_contents())
+    return;
+  parent->web_contents()->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
+  if (content::RenderWidgetHostView* rwhv =
+          parent->web_contents()->GetRenderWidgetHostView()) {
+    rwhv->SetBackgroundColor(SK_ColorTRANSPARENT);
+  }
 }
 
 // @bounds, from the top left of @container, in Cocoa's coordinates, which
@@ -401,9 +415,63 @@ NSRect Frame(NSView* container, const gfx::Rect& bounds) {
 
 }  // namespace
 
+bool HasAttachedBelowWindow(const Window* window) {
+  if (!window)
+    return false;
+  for (const auto& [child, entry] : AttachedViews()) {
+    if (!entry.native && entry.below && entry.parent && entry.parent->window() == window)
+      return true;
+  }
+  return false;
+}
+
+gfx::NativeView UnderlayGuestAt(Window* parent_window, const gfx::Point& point_in_content) {
+  if (!parent_window)
+    return gfx::NativeView();
+  for (const gfx::Rect& overlay : parent_window->options().overlay_regions) {
+    if (overlay.Contains(point_in_content))
+      return gfx::NativeView();
+  }
+  for (const auto& [child, entry] : AttachedViews()) {
+    if (entry.native || !entry.below || !entry.visible || !entry.view || entry.view.hidden)
+      continue;
+    if (!entry.parent || entry.parent->window() != parent_window)
+      continue;
+    if (entry.bounds.Contains(point_in_content))
+      return gfx::NativeView(entry.view);
+  }
+  return gfx::NativeView();
+}
+
+void UpdateAttachedOrder(zebkit_view* view) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || it->second.native || !it->second.parent || !it->second.view)
+    return;
+  const bool below = view->window() &&
+                     view->window()->options().attached_order ==
+                         WindowOptions::AttachedOrder::kBelow;
+  if (it->second.below == below)
+    return;
+  NSView* page = it->second.view;
+  NSView* container = page.superview;
+  if (!container)
+    return;
+  it->second.below = below;
+  NSView* parent_page =
+      it->second.parent->web_contents()->GetNativeView().GetNativeNSView();
+  if (below && parent_page && parent_page.superview == container) {
+    [container addSubview:page positioned:NSWindowBelow relativeTo:parent_page];
+    EnsureParentTransparent(it->second.parent.get());
+  } else {
+    [container addSubview:page positioned:NSWindowAbove relativeTo:nil];
+  }
+}
+
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds) {
   if (!view || !parent || view == parent || !view->window() || !parent->window())
     return false;
+  const bool below = view->window()->options().attached_order ==
+                     WindowOptions::AttachedOrder::kBelow;
   NSWindow* parent_window = parent->window()->native_window().GetNativeNSWindow();
   if (!parent_window) {
     // Without windows (--headless) there is nothing to be inside; the view
@@ -411,7 +479,7 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
     if (!zebkit_is_headless())
       return false;
     DetachView(view, /*restore=*/false);
-    AttachedViews()[view] = {parent->GetWeakPtr(), nil, false};
+    AttachedViews()[view] = {parent->GetWeakPtr(), nil, false, below, true, bounds};
     view->window()->ResizeContents(bounds.size());
     return true;
   }
@@ -420,11 +488,18 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
   NSWindow* own_window = page.window;
   NSView* container = parent_window.contentView;
   page.autoresizingMask = NSViewNotSizable;
-  [container addSubview:page positioned:NSWindowAbove relativeTo:nil];
+  NSView* parent_page =
+      parent->web_contents()->GetNativeView().GetNativeNSView();
+  if (below && parent_page && parent_page.superview == container) {
+    [container addSubview:page positioned:NSWindowBelow relativeTo:parent_page];
+    EnsureParentTransparent(parent);
+  } else {
+    [container addSubview:page positioned:NSWindowAbove relativeTo:nil];
+  }
   page.frame = Frame(container, bounds);
   if (own_window && own_window != parent_window)
     [own_window orderOut:nil];
-  AttachedViews()[view] = {parent->GetWeakPtr(), page, false};
+  AttachedViews()[view] = {parent->GetWeakPtr(), page, false, below, !page.hidden, bounds};
   return true;
 }
 
@@ -432,6 +507,7 @@ void SetAttachedBounds(zebkit_view* view, const gfx::Rect& bounds) {
   auto it = AttachedViews().find(view);
   if (it == AttachedViews().end() || !it->second.parent)
     return;
+  it->second.bounds = bounds;
   if (!it->second.view) {
     view->window()->ResizeContents(bounds.size());
     return;
@@ -561,8 +637,10 @@ void ForgetAttachedNative(zebkit_view* view) {
 
 void SetAttachedVisible(zebkit_view* view, bool visible) {
   auto it = AttachedViews().find(view);
-  if (it != AttachedViews().end() && it->second.parent)
+  if (it != AttachedViews().end() && it->second.parent) {
+    it->second.visible = visible;
     it->second.view.hidden = !visible;
+  }
 }
 
 // @restore is not needed here: what moves is the page's NSView itself, and

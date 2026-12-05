@@ -205,7 +205,10 @@ bool zebkit_view_set_window(zebkit_view* view, const char* options_json, char** 
   for (auto [key, value] : options.given)
     given.Set(key, value.Clone());
   options.given = std::move(given);
+  const auto previous_attached_order = window->options().attached_order;
   window->SetOptions(std::move(options));
+  if (window->options().attached_order != previous_attached_order)
+    UpdateAttachedOrder(view);
   return true;
 }
 

@@ -25,7 +25,7 @@ constexpr const char* kRuntimeFields[] = {
     "closable", "fullscreenable", "movable", "alwaysOnTop", "alwaysOnTopLevel", "opacity", "aspectRatio",
     "contentProtection", "skipTaskbar",
     "visibleOnAllWorkspaces", "shadow", "x", "y", "title", "controls", "background",
-    "appearance", "pageFullscreen", "dragRegions",
+    "appearance", "pageFullscreen", "dragRegions", "attachedOrder", "overlayRegions",
 };
 
 bool IsCreationField(std::string_view key) {
@@ -81,8 +81,8 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
   for (auto [key, value] : dict) {
     if (!IsCreationField(key) && !IsRuntimeField(key))
       return SetError(error, "unknown window option: " + key);
-    if (popup && key == "dragRegions")
-      return SetError(error, "dragRegions: a popup never has its opener's regions");
+    if (popup && (key == "dragRegions" || key == "attachedOrder" || key == "overlayRegions"))
+      return SetError(error, key + ": not supported on popups");
   }
   auto integer = [&](const char* key, int low, int high, int* out) {
     const base::Value* value = dict.Find(key);
@@ -265,6 +265,34 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
     options->drag_source = static_cast<WindowOptions::DragSource>(source);
     options->drag_origins = std::move(origins);
   }
+  int attached_order = static_cast<int>(options->attached_order);
+  if (!choice("attachedOrder", {"above", "below"}, &attached_order))
+    return false;
+  options->attached_order = static_cast<WindowOptions::AttachedOrder>(attached_order);
+  if (const base::Value* overlays = dict.Find("overlayRegions")) {
+    if (!overlays->is_list() || overlays->GetList().size() > kMaxRegions)
+      return SetError(error, "overlayRegions: expected a list of at most 1024 rectangles");
+    std::vector<gfx::Rect> parsed_overlays;
+    parsed_overlays.reserve(overlays->GetList().size());
+    for (const base::Value& item : overlays->GetList()) {
+      const base::DictValue* rect = item.GetIfDict();
+      if (!rect)
+        return SetError(error, "overlayRegions: each is {x, y, width, height}");
+      for (auto [key, value] : *rect)
+        if (key != "x" && key != "y" && key != "width" && key != "height")
+          return SetError(error, "overlayRegions: unknown key " + key);
+      int x = 0, y = 0, w = 0, h = 0;
+      const base::Value *vx = rect->Find("x"), *vy = rect->Find("y"),
+                        *vw = rect->Find("width"), *vh = rect->Find("height");
+      if (!vx || !vy || !vw || !vh || !Integer(*vx, -kMaxDimension, kMaxDimension, &x) ||
+          !Integer(*vy, -kMaxDimension, kMaxDimension, &y) ||
+          !Integer(*vw, 0, kMaxDimension, &w) || !Integer(*vh, 0, kMaxDimension, &h))
+        return SetError(error, "overlayRegions: x, y, width and height are integers, width and height not negative");
+      if (w > 0 && h > 0)
+        parsed_overlays.emplace_back(x, y, w, h);
+    }
+    options->overlay_regions = std::move(parsed_overlays);
+  }
   return true;
 }
 
@@ -308,6 +336,8 @@ WindowOptions& WindowOptions::operator=(const WindowOptions& other) {
   page_fullscreen = other.page_fullscreen;
   drag_source = other.drag_source;
   drag_origins = other.drag_origins;
+  attached_order = other.attached_order;
+  overlay_regions = other.overlay_regions;
   given = other.given.Clone();
   return *this;
 }

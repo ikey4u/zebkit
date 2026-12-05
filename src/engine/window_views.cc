@@ -65,6 +65,7 @@
 #include "base/no_destructor.h"
 #include "ui/base/win/hwnd_subclass.h"
 #endif
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/window_platform.h"
@@ -933,14 +934,17 @@ class NativePlatform : public WindowPlatform {
   }
 
   // The window's colour before the page's first frame and under a transparent
-  // page: the options', or the toolkit's.
+  // page: the options', or the toolkit's. Keep the parent WebContents layer
+  // transparent when attached-below guest views sit underneath it.
   static void ApplyBackground(Window* window, Data& data) {
     const SkColor color = window->options().background.value_or(
         data.widget->GetColorProvider()->GetColor(ui::kColorWindowBackground));
     ViewOf(data.widget)->SetBackground(views::CreateSolidBackground(color));
+    const SkColor page_color =
+        HasAttachedBelowWindow(window) ? SK_ColorTRANSPARENT : color;
     // Again for a change: it keeps the colour it was made with otherwise.
     window->web_contents()->RemoveUserData(views::WebContentsSetBackgroundColor::UserDataKey());
-    views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(window->web_contents(), color);
+    views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(window->web_contents(), page_color);
   }
 
   base::flat_map<Window*, Data> windows_;

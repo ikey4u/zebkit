@@ -21,9 +21,36 @@
 #include "ui/display/screen.h"
 #include "ui/gfx/native_ui_types.h"
 #include "skia/ext/skia_utils_mac.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/window_options.h"
+
+// Content view that routes mouse/scroll/hover hit-tests through transparent
+// holes in the parent UI page straight to attached-below guest views.
+@interface ZebkitContentView : NSView
+@property(nonatomic) zebkit::Window* owner;
+@end
+
+@implementation ZebkitContentView
+@synthesize owner = _owner;
+
+- (NSView*)hitTest:(NSPoint)point {
+  if (self.hidden || !NSPointInRect(point, self.frame))
+    return nil;
+  if (_owner && zebkit::HasAttachedBelowWindow(_owner)) {
+    NSPoint local = [self convertPoint:point fromView:self.superview];
+    const gfx::Point dip(
+        static_cast<int>(local.x),
+        static_cast<int>(self.isFlipped ? local.y : NSHeight(self.bounds) - local.y));
+    if (NSView* guest = zebkit::UnderlayGuestAt(_owner, dip).GetNativeNSView()) {
+      if (NSView* hit = [guest hitTest:local])
+        return hit;
+    }
+  }
+  return [super hitTest:point];
+}
+@end
 
 // A window that is dragged from where the page's or the application's drag
 // regions say (<zebkit/window.h>): a press there is the system's drag, with
@@ -133,6 +160,8 @@
   _window.delegate = nil;
   if ([_window isKindOfClass:[ZebkitNSWindow class]])
     static_cast<ZebkitNSWindow*>(_window).owner = nullptr;
+  if ([_window.contentView isKindOfClass:[ZebkitContentView class]])
+    static_cast<ZebkitContentView*>(_window.contentView).owner = nullptr;
   _window = nil;
   _owner.ClearAndDelete();
   return YES;
@@ -165,6 +194,10 @@ class NativePlatform : public WindowPlatform {
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
     ns_window.owner = window;
+    ZebkitContentView* content_view = [[ZebkitContentView alloc] initWithFrame:content_rect];
+    content_view.wantsLayer = YES;
+    content_view.owner = window;
+    ns_window.contentView = content_view;
     ns_window.title = @"";
     if (custom) {
       ns_window.titlebarAppearsTransparent = YES;
@@ -428,8 +461,10 @@ class NativePlatform : public WindowPlatform {
     const WindowOptions& options = window->options();
     if (options.background) {
       ns_window.backgroundColor = skia::SkColorToSRGBNSColor(*options.background);
-      if (content::RenderWidgetHostView* view = window->web_contents()->GetRenderWidgetHostView())
-        view->SetBackgroundColor(*options.background);
+      if (content::RenderWidgetHostView* view = window->web_contents()->GetRenderWidgetHostView()) {
+        view->SetBackgroundColor(
+            HasAttachedBelowWindow(window) ? SK_ColorTRANSPARENT : *options.background);
+      }
     } else {
       // null: the system's colour again, as on views.
       ns_window.backgroundColor = NSColor.windowBackgroundColor;
