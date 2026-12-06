@@ -507,8 +507,11 @@ def check_review_fixes(url):
     # A bound function that answers undefined.
     view.grant("*", zebkit.ALLOW_APP)
     view.bind("nothing", lambda origin=None: zebkit.UNDEFINED)
-    view.reload()
-    loaded(view, url)
+    # A distinct URL ensures loaded() cannot match the previous document.
+    bound_url = url + "?bound"
+    view.load(bound_url)
+    if not loaded(view, bound_url):
+        raise AssertionError(f"the page with the application bindings did not load: {bound_url}")
     # zebkit_call_resolve(NULL): undefined, as <zebkit/zebkit.h> says (the
     # engine gives null so far, as it does for Rust's Call::resolve_undefined).
     answer = ev(view, "zebkit.app.nothing().then(v => v == null)")
@@ -673,8 +676,11 @@ def check_new_api(url, base):
     view.bind_call("dropped", lambda call: None)
     view.bind_call("twice", lambda call: (call.resolve(call.args[0] * 2), kept.append(call)))
     view.bind_call("raises", lambda call: 1 / 0)
-    view.reload()
-    loaded(view, url)
+    # A distinct URL ensures loaded() cannot match the previous document.
+    bound_url = url + "?bound"
+    view.load(bound_url)
+    if not loaded(view, bound_url):
+        raise AssertionError(f"the page with the application bindings did not load: {bound_url}")
     ev(view, "window.answer = zebkit.app.later(20, 1).then(v => 'later ' + v, e => 'rejected'); 1")
     check(wait(lambda: kept), "bind_call(): the function gets the call")
     call = kept.pop()
