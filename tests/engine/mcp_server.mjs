@@ -1112,7 +1112,12 @@ FOPEN(fopen) FOPEN(fopen64)
         const blank = (await c.call('page_open', {})).structured.page;
         const fetched = await c.call('page_evaluate', { page: blank, script: `fetch('${rebound}/page', { mode: 'no-cors' }).then(r => r.type, e => String(e))` });
         const log = await c.call('page_network', { page: blank });
-        check(/Failed to fetch/.test(fetched.text) && /ERR_ADDRESS_UNREACHABLE/.test(log.text) && /"what":"address"/.test(log.text), `--allow-origin ${origin}: a page's fetch() of it, and page_network says why`, { fetched: fetched.text, log: log.text });
+        const requestUrl = `${rebound}/page`;
+        const refused = log.structured?.refusedByBounds?.some(item => item.url === requestUrl && item.what === 'address');
+        // Chromium may report that an already-refused request was aborted.
+        const failed = log.structured?.items?.some(item => item.url === requestUrl &&
+          /^net::ERR_(ADDRESS_UNREACHABLE|ABORTED)$/.test(item.failure));
+        check(/Failed to fetch/.test(fetched.text) && failed && refused, `--allow-origin ${origin}: a page's fetch() of it, and page_network says why`, { fetched: fetched.text, log: log.text });
         const viaFetch = await c.call('net_fetch', { url: `${rebound}/page` });
         check(viaFetch.isError, `--allow-origin ${origin}: net_fetch of it is refused`, viaFetch.text);
       }, env);

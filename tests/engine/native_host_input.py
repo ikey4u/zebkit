@@ -101,7 +101,13 @@ def main():
                     end = time.monotonic() + seconds
                     value = None
                     while time.monotonic() < end:
-                        value = evaluate(expression)
+                        try:
+                            value = evaluate(expression)
+                        except RuntimeError as error:
+                            # The target can exist before its default context is ready.
+                            if str(error) != 'Cannot find default execution context':
+                                raise
+                            value = str(error)
                         if value == expected:
                             return
                         time.sleep(.01)
