@@ -63,17 +63,17 @@ func toCEmbedLayout(l *EmbedLayout) C.zebkit_embed_layout {
 
 // EmbedAttach attaches v using target mode and options.
 func (v *View) EmbedAttach(mode EmbedMode, parent *View, frameName string, nativeParent uintptr, initial *EmbedLayout, onReady func(error)) error {
-	raw, err := v.raw()
-	if err != nil {
-		return err
+	raw, live := v.raw()
+	if !live {
+		return ErrClosed
 	}
 	var target C.zebkit_embed_target
 	target.struct_size = C.uint32_t(unsafe.Sizeof(target))
 	target.mode = C.zebkit_embed_mode(mode)
 	if parent != nil {
-		praw, perr := parent.raw()
-		if perr != nil {
-			return perr
+		praw, live := parent.raw()
+		if !live {
+			return ErrClosed
 		}
 		target.parent = praw
 	}
@@ -86,40 +86,55 @@ func (v *View) EmbedAttach(mode EmbedMode, parent *View, frameName string, nativ
 	target.native_parent = C.uintptr_t(nativeParent)
 	target.initial = toCEmbedLayout(initial)
 
-	var cb C.zebkit_embed_ready_fn
-	var ud unsafe.Pointer
-	var h uintptr
-	if onReady != nil {
-		h = keep(onReady)
-		cb = C.zebkit_embed_ready_fn(C.zk_embed_ready)
-		ud = C.zk_data(C.uintptr_t(h))
+	var callback C.zebkit_embed_ready_fn
+	h := onceHandle(onReady)
+	if h != 0 {
+		callback = C.zebkit_embed_ready_fn(C.zk_embed_ready)
+	}
+	var pending *slot
+	var previous C.uintptr_t
+	if mode == EmbedFrame {
+		// A pending frame attach can be explicitly detached without a callback.
+		pending = v.slot("embed-ready")
+		previous, pending.h = pending.h, h
 	}
 	var message *C.char
-	ok := C.zebkit_embed_attach(raw, &target, cb, ud, &message)
-	if !bool(ok) {
-		if h != 0 {
-			drop(h)
+	ok := C.zebkit_embed_attach(raw, &target, callback, data(h), &message)
+	if !ok {
+		if pending != nil {
+			pending.h = previous
 		}
+		release(h)
 		return failed(ok, message, "embed attach refused")
 	}
-	return nil
+	release(previous)
+	return failed(ok, message, "embed attach refused")
 }
 
 // EmbedDetach detaches v from its embedding host.
 func (v *View) EmbedDetach(restoreWindow bool) error {
-	raw, err := v.raw()
-	if err != nil {
-		return err
+	raw, live := v.raw()
+	if !live {
+		return ErrClosed
 	}
 	var message *C.char
-	return failed(C.zebkit_embed_detach(raw, C.bool(restoreWindow), &message), message, "embed detach refused")
+	pending := v.slots["embed-ready"]
+	var h C.uintptr_t
+	if pending != nil {
+		h = pending.h
+	}
+	ok := C.zebkit_embed_detach(raw, C.bool(restoreWindow), &message)
+	if ok && pending != nil && pending.h == h {
+		pending.clear()
+	}
+	return failed(ok, message, "embed detach refused")
 }
 
 // EmbedUpdate atomically updates v's embedded layout.
 func (v *View) EmbedUpdate(layout *EmbedLayout) error {
-	raw, err := v.raw()
-	if err != nil {
-		return err
+	raw, live := v.raw()
+	if !live {
+		return ErrClosed
 	}
 	cl := toCEmbedLayout(layout)
 	var message *C.char
@@ -128,9 +143,9 @@ func (v *View) EmbedUpdate(layout *EmbedLayout) error {
 
 // EmbedSetHitExclusions sets binary hit-test exclusion rectangles on parent view v.
 func (v *View) EmbedSetHitExclusions(rects []Rect) error {
-	raw, err := v.raw()
-	if err != nil {
-		return err
+	raw, live := v.raw()
+	if !live {
+		return ErrClosed
 	}
 	var ptr *C.zebkit_rect
 	var crects []C.zebkit_rect
@@ -147,22 +162,22 @@ func (v *View) EmbedSetHitExclusions(rects []Rect) error {
 
 // EmbedBeginBatch coalesces layout/order updates for children embedded in v.
 func (v *View) EmbedBeginBatch() {
-	if raw, err := v.raw(); err == nil {
+	if raw, live := v.raw(); live {
 		C.zebkit_embed_begin_batch(raw)
 	}
 }
 
 // EmbedEndBatch commits a batch started with EmbedBeginBatch.
 func (v *View) EmbedEndBatch() {
-	if raw, err := v.raw(); err == nil {
+	if raw, live := v.raw(); live {
 		C.zebkit_embed_end_batch(raw)
 	}
 }
 
 // EmbedState queries v's current embedding state.
 func (v *View) EmbedState() (EmbedState, bool) {
-	raw, err := v.raw()
-	if err != nil {
+	raw, live := v.raw()
+	if !live {
 		return EmbedState{}, false
 	}
 	var st C.zebkit_embed_state

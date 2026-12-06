@@ -124,7 +124,7 @@ func goZkExport(text *C.char, h C.uintptr_t) {
 
 //export goZkEmbedReady
 func goZkEmbedReady(ok C.bool, failure *C.char, h C.uintptr_t) {
-	if f, found := take[func(error)](h); found {
+	if f, found := lookup[func(error)](h); found {
 		if bool(ok) {
 			f(nil)
 		} else if failure != nil {
