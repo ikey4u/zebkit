@@ -77,13 +77,14 @@ def main():
                 wait(lambda: ev(view, "document.hasFocus()") is True, 5)
             if not check(focused, "the view's X11 window, with the focus, and the page's", window):
                 raise AssertionError("no window to type into")
-            xdotool("key", "--window", window, "ctrl+s")
+            # With no --window, xdotool sends XTEST events to the focused window.
+            xdotool("key", "ctrl+s")
             wait(lambda: chosen, 3)
             # The page has a key first; one it does not take is the menu's.
             check(chosen == ["save"], "an enabled item takes its key", chosen)
             zebkit.app_update_menu_item("save", enabled=False)
             keys = ev(view, "keys")
-            xdotool("key", "--window", window, "ctrl+s")
+            xdotool("key", "ctrl+s")
             wait(lambda: ev(view, "keys") == keys + 1, 3)
             # And not the menu's as well.
             pump(SETTLE)
