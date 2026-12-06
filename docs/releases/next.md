@@ -1,6 +1,6 @@
-# Unreleased: on `main` since 0.7.1
+# Unreleased: on `main` since 0.8.0
 
-What `main` has that the 0.7.1 release does not (`git log v0.7.1..main`).
+What `main` has that the 0.8.0 release does not (`git log v0.8.0..main`).
 It goes into the next release's notes; until then nothing here is in a
 release archive, on crates.io or on PyPI.
 
