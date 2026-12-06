@@ -238,21 +238,27 @@ def check_offscreen(url):
                                      modifiers=zebkit.MODIFIER_CONTROL)
     check(ok and wait(lambda: ev(view, "field.selectionEnd - field.selectionStart") == 4, 5),
           "send_key_with_commands", ev(view, "field.selectionEnd - field.selectionStart"))
-    frames.clear()
-    view.set_size(320, 240, 2.0)
-    view.request_frame()
-    check(wait(lambda: any(f["width"] == 640 and f["height"] == 480 for f in frames), 10), "set_size at scale 2",
-          [(f["width"], f["height"]) for f in frames[-3:]])
     # A <select>'s list: on_popup(bounds), then None when it is gone (Rust's and Go's shape).
     ev(view, "document.body.insertAdjacentHTML('beforeend', '<select id=pick style=\"position:absolute;left:250px;"
              "top:10px\"><option>a</option><option>b</option></select>'); 1")
-    view.send_mouse(zebkit.MOUSE_DOWN, 265, 20, zebkit.BUTTON_LEFT, 1)
-    view.send_mouse(zebkit.MOUSE_UP, 265, 20, zebkit.BUTTON_LEFT, 1)
+    point = ev(view, "new Promise(resolve => requestAnimationFrame(() => {"
+                    "const r = pick.getBoundingClientRect(); resolve([r.x + r.width / 2, r.y + r.height / 2]);"
+                    "}))")
+    if not isinstance(point, list) or len(point) != 2:
+        raise AssertionError(f"select popup click position is unavailable: {point!r}")
+    view.send_mouse(zebkit.MOUSE_MOVE, *point)
+    view.send_mouse(zebkit.MOUSE_DOWN, *point, zebkit.BUTTON_LEFT, 1)
+    view.send_mouse(zebkit.MOUSE_UP, *point, zebkit.BUTTON_LEFT, 1)
     shown = wait(lambda: any(isinstance(p, dict) and p.get("width", 0) > 0 for p in popups), 10)
     view.send_key(zebkit.KEY_DOWN, key_code=27, code="Escape", key="Escape")
     view.send_key(zebkit.KEY_UP, key_code=27, code="Escape", key="Escape")
     check(shown and wait(lambda: popups and popups[-1] is None, 10), "on_popup(bounds), None once gone", popups[-3:])
     view.on_popup(None)
+    frames.clear()
+    view.set_size(320, 240, 2.0)
+    view.request_frame()
+    check(wait(lambda: any(f["width"] == 640 and f["height"] == 480 for f in frames), 10), "set_size at scale 2",
+          [(f["width"], f["height"]) for f in frames[-3:]])
     view.on_frame(None)
     return view
 
