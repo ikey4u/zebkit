@@ -523,21 +523,25 @@ void CloseViewsAttachedTo(zebkit_view* parent);
 bool HasAttachedBelowWindow(const Window* window);
 // Restacks an already-attached view when its attachedOrder option changes.
 void UpdateAttachedOrder(zebkit_view* view);
-// Hardware clip rect (relative to attached view; empty clears) and rounded
-// corner radii (TL, TR, BR, BL in DIPs) for attached views (<zebkit/embed.h>).
+// Hardware clip rect (relative to attached view; empty clears), rounded
+// corner radii (TL, TR, BR, BL in DIPs), and sibling z-index for attached
+// views (<zebkit/embed.h>).
 bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip);
 bool SetAttachedCornerRadii(zebkit_view* view,
                             float tl,
                             float tr,
                             float br,
                             float bl);
+bool SetAttachedZIndex(zebkit_view* view, int32_t z_index);
 // Coalesces native reorder/commits across multiple attached views in @parent.
 void BeginAttachedBatch(zebkit_view* parent);
 void EndAttachedBatch(zebkit_view* parent);
+void ForgetAttachedBatch(const zebkit_view* parent);
 // True when @view is currently attached inside another view as an underlay.
 bool IsAttachedViewBelow(const zebkit_view* view);
-// Cleans up embed.cc tracking state when a view is destroyed.
+// Cleans up embed.cc tracking state when a view is destroyed or superseded.
 void ForgetEmbedView(const zebkit_view* view);
+bool CancelPendingFrameEmbed(zebkit_view* view, const char* reason);
 #if BUILDFLAG(IS_MAC)
 // Returns the topmost visible kBelow attached guest NSView covering
 // @point_in_content (unless occluded by @parent_window's overlayRegions).
@@ -554,8 +558,8 @@ bool SetAttachedNativeBounds(zebkit_view* view, const gfx::Rect& bounds);
 bool SetAttachedNativeSize(zebkit_view* view, const gfx::Size& size);
 bool SetAttachedNativeVisible(zebkit_view* view, bool visible);
 bool FocusAttachedNative(zebkit_view* view);
-// To its own window again.
-bool DetachViewNative(zebkit_view* view);
+// To its own window again (shown only when @restore is true).
+bool DetachViewNative(zebkit_view* view, bool restore = true);
 // Borrowed containing system window, including a native parent after attach.
 zebkit_native_window NativeWindowForView(zebkit_view* view);
 // Its handle for the system's portals ("x11:..." or "wayland:..."), or "" when

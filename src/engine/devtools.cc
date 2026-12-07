@@ -310,7 +310,7 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
         if (window->web_contents() == contents)
           shell = window;
       }
-      if (!shell) {
+      if (!shell || !shell->web_contents()) {
         ReplyError(channel, id, -32000, "Browser window not found");
         return true;
       }
@@ -324,7 +324,7 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
         if (known == window_id && std::ranges::contains(Window::windows(), window))
           shell = window;
       }
-      if (!shell) {
+      if (!shell || !shell->web_contents()) {
         ReplyError(channel, id, -32000, "Browser window not found");
         return true;
       }

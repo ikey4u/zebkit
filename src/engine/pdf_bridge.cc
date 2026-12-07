@@ -34,6 +34,10 @@ namespace zebkit {
 
 namespace pdf {
 bool HasOpenHook();
+zebkit_pdf* OpenFileForPage(const std::string& path,
+                            const char* password,
+                            const std::string& origin,
+                            char** error);
 }
 
 namespace {
@@ -95,15 +99,18 @@ struct Opened {
 };
 
 Opened Open(bool create,
+            bool open_file_for_page,
             std::optional<std::string> bytes,
             std::string path,
+            std::string origin,
             std::string password) {
   char* error = nullptr;
   const char* pass = password.empty() ? nullptr : password.c_str();
   zebkit_pdf* pdf =
-      create  ? zebkit_pdf_new(&error)
-      : bytes ? zebkit_pdf_open(bytes->data(), bytes->size(), pass, &error)
-              : zebkit_pdf_open_file(path.c_str(), pass, &error);
+      create               ? zebkit_pdf_new(&error)
+      : bytes              ? zebkit_pdf_open(bytes->data(), bytes->size(), pass, &error)
+      : open_file_for_page ? zebkit::pdf::OpenFileForPage(path, pass, origin, &error)
+                           : zebkit_pdf_open_file(path.c_str(), pass, &error);
   Opened opened;
   opened.pdf = pdf;
   if (!pdf)
@@ -249,13 +256,15 @@ void CallPdf(PageCall call) {
     if (create) {
       // Nothing to read.
     } else if (open_file) {
-      if (!source || !source->is_string() || source->GetString().empty()) {
+      if (!source || !source->is_string() || source->GetString().empty() ||
+          source->GetString().find('\0') != std::string::npos) {
         std::move(call.reply).Run(false,
                                   base::Value("openFile() takes a file path"));
         return;
       }
       // A page may open a local file on demand only when the host explicitly
-      // installed a global "open" before-hook to authorize the path.
+      // installed a global "open" before-hook to authorize the path. (The PDF
+      // sequence also enforces this atomically inside OpenFileForPage.)
       if (call.view && !pdf::HasOpenHook()) {
         std::move(call.reply).Run(
             false, base::Value("openFile() is not allowed for this page"));
@@ -263,6 +272,12 @@ void CallPdf(PageCall call) {
       }
       path = source->GetString();
     } else if (source && source->is_string() && !call.view) {
+      if (source->GetString().empty() ||
+          source->GetString().find('\0') != std::string::npos) {
+        std::move(call.reply).Run(false,
+                                  base::Value("open() takes the PDF's path or bytes"));
+        return;
+      }
       path = source->GetString();
     } else {
       // A page gives bytes; a string from a page is not a path.
@@ -273,22 +288,35 @@ void CallPdf(PageCall call) {
         return;
       }
     }
+    const bool from_page = call.view != nullptr;
+    const size_t open_cap = from_page ? 128u : 1024u;
+    size_t existing_count = 0;
+    for (const auto& [existing_id, doc] : Documents()) {
+      if (doc.owner == call.view && (!call.view || doc.origin == call.origin) &&
+          doc.script == call.script) {
+        ++existing_count;
+      }
+    }
+    if (existing_count >= open_cap) {
+      std::move(call.reply).Run(false, base::Value("too many open documents"));
+      return;
+    }
     std::string password = call.args.size() > 1 && call.args[1].is_string()
                                ? call.args[1].GetString()
                                : std::string();
     base::WeakPtr<zebkit_view> view =
         call.view ? call.view->GetWeakPtr() : nullptr;
-    const bool from_page = call.view != nullptr;
     const uint64_t script_number = call.script ? ScriptNumber(call.script) : 0;
+    const bool open_file_for_page = open_file && from_page;
     PdfSequence()->PostTaskAndReplyWithResult(
         FROM_HERE,
-        base::BindOnce(&Open, create, std::move(bytes), std::move(path),
-                       std::move(password)),
+        base::BindOnce(&Open, create, open_file_for_page, std::move(bytes),
+                       std::move(path), call.origin, std::move(password)),
         base::BindOnce(
             [](base::WeakPtr<zebkit_view> view, bool from_page,
                std::string origin, content::WeakDocumentPtr document,
-               const void* script, uint64_t script_number, CallReply reply,
-               Opened opened) {
+               const void* script, uint64_t script_number, size_t open_cap,
+               CallReply reply, Opened opened) {
               if (!opened.pdf) {
                 std::move(reply).Run(false, base::Value(opened.error));
                 return;
@@ -301,13 +329,32 @@ void CallPdf(PageCall call) {
                 CloseOnSequence(opened.pdf);
                 return;
               }
+              size_t count = 0;
+              for (const auto& [existing_id, doc] : Documents()) {
+                if (doc.owner == view.get() && (!from_page || doc.origin == origin) &&
+                    doc.script == script) {
+                  ++count;
+                }
+              }
+              if (count >= open_cap) {
+                CloseOnSequence(opened.pdf);
+                std::move(reply).Run(false, base::Value("too many open documents"));
+                return;
+              }
               static int next_id = 1;
-              const int id = next_id++;
+              int id = next_id++;
+              if (next_id <= 0)
+                next_id = 1;
+              while (Documents().contains(id)) {
+                id = next_id++;
+                if (next_id <= 0)
+                  next_id = 1;
+              }
               Documents()[id] = {opened.pdf, view.get(), std::move(origin), document, script};
               std::move(reply).Run(true, base::Value(id));
             },
             std::move(view), from_page, call.origin, call.document, call.script,
-            script_number, std::move(call.reply)));
+            script_number, open_cap, std::move(call.reply)));
     return;
   }
 

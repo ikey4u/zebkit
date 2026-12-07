@@ -134,9 +134,18 @@ std::string AnnotationBlendMode(FPDF_ANNOTATION annot) {
       continue;
     ByteString bm = gs->GetNameFor("BM");
     if (bm.IsEmpty()) {
-      if (RetainPtr<const CPDF_Array> arr = gs->GetArrayFor("BM");
-          arr && !arr->IsEmpty()) {
-        bm = arr->GetByteStringAt(0);
+      if (RetainPtr<const CPDF_Array> arr = gs->GetArrayFor("BM")) {
+        for (size_t i = 0; i < arr->size(); ++i) {
+          const ByteString candidate = arr->GetByteStringAt(i);
+          if (candidate.IsEmpty())
+            continue;
+          if (candidate != "Normal") {
+            bm = candidate;
+            break;
+          }
+          if (bm.IsEmpty())
+            bm = candidate;
+        }
       }
     }
     if (bm.IsEmpty())

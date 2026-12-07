@@ -13,6 +13,7 @@
 #include "base/memory/ptr_util.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/aura/client/window_parenting_client.h"
 #include "ui/aura/window.h"
@@ -332,7 +333,11 @@ class ZebkitFrameView : public views::FrameView {
   gfx::Rect ButtonsBounds() const {
     if (!close_)
       return gfx::Rect();
-    const int width = kButtonWidth * 3;
+    int count = 0;
+    for (views::FrameCaptionButton* button : {minimize_.get(), maximize_.get(), restore_.get(), close_.get()})
+      if (button && button->GetVisible())
+        ++count;
+    const int width = kButtonWidth * count;
     return gfx::Rect(std::max(0, this->width() - width), 0, std::min(width, this->width()), TitlebarHeight());
   }
   gfx::Rect Titlebar() const {
@@ -587,7 +592,8 @@ class NativePlatform : public WindowPlatform {
     // A window of the system's: its content area that size, the frame
     // around it, as macOS's does; without one, the page.
     if (!widget || !HasSystemWindow(window) || !widget->non_client_view()) {
-      window->web_contents()->Resize(gfx::Rect(content_size));
+      if (window->web_contents())
+        window->web_contents()->Resize(gfx::Rect(content_size));
       return;
     }
     const gfx::Rect client(widget->GetClientAreaBoundsInScreen().origin(), content_size);
@@ -665,6 +671,10 @@ class NativePlatform : public WindowPlatform {
     widget->widget_delegate()->SetCanResize(resizable);
     widget->widget_delegate()->SetCanMaximize(resizable && window->options().maximizable);
     widget->OnSizeConstraintsChanged();
+    if (auto* frame = FrameOf(window)) {
+      frame->UpdateState();
+      widget->LayoutRootViewIfNecessary();
+    }
 #if defined(ZEBKIT_X11)
     if (OnX11() && HasSystemWindow(window)) {
       WindowOptions options = window->options();
@@ -778,7 +788,8 @@ class NativePlatform : public WindowPlatform {
       return;
     views::Widget* widget = data->widget;
     const WindowOptions& options = window->options();
-    if (options.position && widget->GetWindowBoundsInScreen().origin() != *options.position) {
+    if (options.position && options.position_specified &&
+        widget->GetWindowBoundsInScreen().origin() != *options.position) {
       gfx::Rect bounds = widget->GetWindowBoundsInScreen();
       bounds.set_origin(*options.position);
       widget->SetBounds(bounds);
@@ -788,6 +799,7 @@ class NativePlatform : public WindowPlatform {
     if (auto* frame = FrameOf(window)) {
       frame->UpdateColors();
       frame->UpdateState();
+      widget->LayoutRootViewIfNecessary();
     }
   }
 
@@ -847,6 +859,10 @@ class NativePlatform : public WindowPlatform {
     delegate->set_closable(options.closable);
     delegate->SetShowCloseButton(options.closable);
     widget->OnSizeConstraintsChanged();
+    if (auto* frame = FrameOf(window)) {
+      frame->UpdateState();
+      widget->LayoutRootViewIfNecessary();
+    }
     if (!HasSystemWindow(window))
       return;
     const ui::ZOrderLevel level = OnTopLevelOf(options);
@@ -889,6 +905,10 @@ class NativePlatform : public WindowPlatform {
       const LONG style = ::GetWindowLong(hwnd, GWL_EXSTYLE);
       ::SetWindowLong(hwnd, GWL_EXSTYLE, layered ? style | WS_EX_LAYERED : style & ~WS_EX_LAYERED);
       data.layered = layered;
+      if (!layered) {
+        ::RedrawWindow(hwnd, nullptr, nullptr,
+                       RDW_ERASE | RDW_INVALIDATE | RDW_FRAME | RDW_ALLCHILDREN);
+      }
     }
     if (layered)
       ::SetLayeredWindowAttributes(hwnd, 0, static_cast<BYTE>(options.opacity * 255 + 0.5f), LWA_ALPHA);
@@ -961,11 +981,22 @@ class NativePlatform : public WindowPlatform {
     const SkColor color = window->options().background.value_or(
         data.widget->GetColorProvider()->GetColor(ui::kColorWindowBackground));
     ViewOf(data.widget)->SetBackground(views::CreateSolidBackground(color));
-    const SkColor page_color =
-        HasAttachedBelowWindow(window) ? SK_ColorTRANSPARENT : color;
+    if (!window->web_contents())
+      return;
+    const bool has_below = HasAttachedBelowWindow(window);
+    window->web_contents()->SetPageBaseBackgroundColor(
+        has_below ? std::optional<SkColor>(SK_ColorTRANSPARENT)
+                  : window->options().background);
+    const SkColor rwhv_color =
+        has_below ? SK_ColorTRANSPARENT
+                  : (SkColorGetA(color) == SK_AlphaOPAQUE ? color : SK_ColorTRANSPARENT);
     // Again for a change: it keeps the colour it was made with otherwise.
     window->web_contents()->RemoveUserData(views::WebContentsSetBackgroundColor::UserDataKey());
-    views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(window->web_contents(), page_color);
+    views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(window->web_contents(), rwhv_color);
+    if (content::RenderWidgetHostView* rwhv =
+            window->web_contents()->GetRenderWidgetHostView()) {
+      rwhv->SetBackgroundColor(rwhv_color);
+    }
   }
 
   base::flat_map<Window*, Data> windows_;

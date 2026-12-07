@@ -241,6 +241,7 @@ zebkit_view::~zebkit_view() {
   zebkit::ClosePdfsOf(this);
   zebkit::DetachView(this, /*restore=*/false);
   zebkit::CloseViewsAttachedTo(this);
+  zebkit::ForgetAttachedBatch(this);
   zebkit::ForgetAttachedNative(this);
   if (devtools_)
     devtools_->DetachClient(this);
@@ -1691,8 +1692,12 @@ bool zebkit_view_attach(zebkit_view* view,
                         int y,
                         int width,
                         int height) {
-  return zebkit::LiveView(view) && zebkit::LiveView(parent) &&
-         zebkit::AttachView(view, parent, gfx::Rect(x, y, width, height));
+  if (!zebkit::LiveView(view) || !zebkit::LiveView(parent))
+    return false;
+  if (!view->window() || view->window()->is_attached_as_inner())
+    return false;
+  zebkit::CancelPendingFrameEmbed(view, "superseded by zebkit_view_attach");
+  return zebkit::AttachView(view, parent, gfx::Rect(x, y, width, height));
 }
 
 void zebkit_view_set_bounds(zebkit_view* view,
@@ -1727,8 +1732,13 @@ bool zebkit_view_attach_native(zebkit_view* view,
     failure = "no window was given";
   else if (view->offscreen_view_)
     failure = "an off-screen view has no window to parent; its frames are the application's to draw";
-  else if (zebkit::AttachViewNative(view, native_parent, gfx::Rect(x, y, width, height), &failure))
-    return true;
+  else if (!view->window() || view->window()->is_attached_as_inner())
+    failure = "a frame-embedded view cannot be reparented";
+  else {
+    zebkit::CancelPendingFrameEmbed(view, "superseded by zebkit_view_attach_native");
+    if (zebkit::AttachViewNative(view, native_parent, gfx::Rect(x, y, width, height), &failure))
+      return true;
+  }
   return zebkit::SetError(error, failure);
 }
 

@@ -85,6 +85,8 @@ class Window : public content::WebContentsDelegate,
   // Runtime options, already validated: to the platform, the page's display
   // mode and its title bar area.
   void SetOptions(WindowOptions options);
+  // zebkit_view_set_size_limits(): updates options_ and platform limits together.
+  void SetSizeLimits(const gfx::Size& minimum, bool resizable);
   // zebkit_view_set_title(): the "title" option; none for the page's.
   void SetTitle(std::optional<std::u16string> title);
   // For the windows pages of this one open; none: the system's frame.

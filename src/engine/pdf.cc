@@ -15,6 +15,13 @@
 #include <string.h>
 #include <time.h>
 
+#include "build/build_config.h"
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
+
 #include <algorithm>
 #include <array>
 #include <charconv>
@@ -35,6 +42,7 @@
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
 #include "base/no_destructor.h"
+#include "base/numerics/checked_math.h"
 #include "base/numerics/safe_conversions.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
@@ -95,6 +103,7 @@ namespace zebkit::pdf {
 void ClearPageCache(zebkit_pdf* pdf, int page_index) {
   if (!pdf)
     return;
+  ++pdf->page_cache_generation;
   auto evict = [&](auto it) {
     if (it->second.pins == 0) {
       if (it->second.text)
@@ -231,79 +240,59 @@ class Page {
   // A page whose content is parsed, for rendering, text and objects; or,
   // with @parse false, one for its dictionary and annotations alone, which
   // costs far less to open (unless already warm in the parsed cache).
-  Page(zebkit_pdf* pdf, int index, bool parse = true) {
-    if (!pdf || !pdf->document || index < 0 ||
-        index >= FPDF_GetPageCount(pdf->document)) {
-      return;
-    }
-    auto it = pdf->page_cache.find(index);
-    if (it != pdf->page_cache.end() && !it->second.stale) {
-      pdf_ = pdf;
-      index_ = index;
-      cached_ = true;
-      page_ = it->second.page;
-      ++it->second.pins;
-      it->second.last_used = ++pdf->page_cache_tick;
-      return;
-    }
-    if (parse && it == pdf->page_cache.end()) {
-      if (pdf->page_cache.size() >= kMaxCachedPages) {
-        auto lru = pdf->page_cache.end();
-        for (auto cur = pdf->page_cache.begin(); cur != pdf->page_cache.end();
-             ++cur) {
-          if (cur->second.pins == 0 &&
-              (lru == pdf->page_cache.end() ||
-               cur->second.last_used < lru->second.last_used)) {
-            lru = cur;
-          }
-        }
-        if (lru != pdf->page_cache.end()) {
-          if (lru->second.text)
-            FPDFText_ClosePage(lru->second.text);
-          if (lru->second.page)
-            FPDF_ClosePage(lru->second.page);
-          pdf->page_cache.erase(lru);
-        }
-      }
-      FPDF_PAGE loaded = FPDF_LoadPage(pdf->document, index);
-      if (loaded) {
-        auto [inserted, _] = pdf->page_cache.emplace(
-            index,
-            zebkit_pdf::CachedPage{loaded, nullptr, ++pdf->page_cache_tick, 1,
-                                   false});
-        pdf_ = pdf;
-        index_ = index;
-        cached_ = true;
-        page_ = inserted->second.page;
-      }
-      return;
-    }
-    page_ = parse ? FPDF_LoadPage(pdf->document, index)
-                  : zebkit::pdf::LoadPageUnparsed(pdf->document, index);
+  Page(zebkit_pdf* pdf, int index, bool parse = true, bool use_cache = true) {
+    Load(pdf, index, parse, use_cache);
   }
 
-  ~Page() {
-    if (cached_) {
-      if (auto it = pdf_->page_cache.find(index_);
-          it != pdf_->page_cache.end()) {
-        --it->second.pins;
-        if (it->second.stale && it->second.pins == 0) {
-          if (it->second.text)
-            FPDFText_ClosePage(it->second.text);
-          if (it->second.page)
-            FPDF_ClosePage(it->second.page);
-          pdf_->page_cache.erase(it);
-        }
-      }
-      return;
-    }
-    if (text_)
-      FPDFText_ClosePage(text_);
-    if (page_)
-      FPDF_ClosePage(page_);
-  }
+  ~Page() { Reset(); }
   Page(const Page&) = delete;
   Page& operator=(const Page&) = delete;
+
+  void Reset() {
+    if (cached_) {
+      if (pdf_) {
+        if (auto it = pdf_->page_cache.find(index_);
+            it != pdf_->page_cache.end()) {
+          --it->second.pins;
+          if (it->second.stale && it->second.pins == 0) {
+            if (it->second.text)
+              FPDFText_ClosePage(it->second.text);
+            if (it->second.page)
+              FPDF_ClosePage(it->second.page);
+            pdf_->page_cache.erase(it);
+          }
+        }
+      }
+      pdf_ = nullptr;
+      index_ = -1;
+      cached_ = false;
+      page_ = nullptr;
+      return;
+    }
+    if (text_) {
+      FPDFText_ClosePage(text_);
+      text_ = nullptr;
+    }
+    if (page_) {
+      FPDF_ClosePage(page_);
+      page_ = nullptr;
+    }
+    pdf_ = nullptr;
+    index_ = -1;
+  }
+
+  bool Reload(zebkit_pdf* pdf, int index, bool parse = true, bool use_cache = true) {
+    Reset();
+    Load(pdf, index, parse, use_cache);
+    return page_ != nullptr;
+  }
+
+  bool is_stale() const {
+    if (!cached_ || !pdf_)
+      return false;
+    auto it = pdf_->page_cache.find(index_);
+    return it == pdf_->page_cache.end() || it->second.stale || it->second.page != page_;
+  }
 
   FPDF_PAGE get() const { return page_; }
   FPDF_TEXTPAGE text() {
@@ -323,11 +312,75 @@ class Page {
   }
 
  private:
+  void Load(zebkit_pdf* pdf, int index, bool parse, bool use_cache) {
+    if (!pdf || !pdf->document || index < 0 ||
+        index >= FPDF_GetPageCount(pdf->document)) {
+      return;
+    }
+    if (use_cache) {
+      auto it = pdf->page_cache.find(index);
+      if (it != pdf->page_cache.end() && !it->second.stale) {
+        pdf_ = pdf;
+        index_ = index;
+        cached_ = true;
+        page_ = it->second.page;
+        ++it->second.pins;
+        it->second.last_used = ++pdf->page_cache_tick;
+        return;
+      }
+      if (parse && it == pdf->page_cache.end()) {
+        if (pdf->page_cache.size() >= kMaxCachedPages) {
+          auto lru = pdf->page_cache.end();
+          for (auto cur = pdf->page_cache.begin(); cur != pdf->page_cache.end();
+               ++cur) {
+            if (cur->second.pins == 0 &&
+                (lru == pdf->page_cache.end() ||
+                 cur->second.last_used < lru->second.last_used)) {
+              lru = cur;
+            }
+          }
+          if (lru != pdf->page_cache.end()) {
+            if (lru->second.text)
+              FPDFText_ClosePage(lru->second.text);
+            if (lru->second.page)
+              FPDF_ClosePage(lru->second.page);
+            pdf->page_cache.erase(lru);
+          }
+        }
+        if (pdf->page_cache.size() < kMaxCachedPages) {
+          FPDF_PAGE loaded = FPDF_LoadPage(pdf->document, index);
+          if (loaded) {
+            auto [inserted, _] = pdf->page_cache.emplace(
+                index,
+                zebkit_pdf::CachedPage{loaded, nullptr, ++pdf->page_cache_tick,
+                                       1, false});
+            pdf_ = pdf;
+            index_ = index;
+            cached_ = true;
+            page_ = inserted->second.page;
+          }
+          return;
+        }
+      }
+    }
+    page_ = parse ? FPDF_LoadPage(pdf->document, index)
+                  : zebkit::pdf::LoadPageUnparsed(pdf->document, index);
+  }
+
   zebkit_pdf* pdf_ = nullptr;
   int index_ = -1;
   bool cached_ = false;
   FPDF_PAGE page_ = nullptr;
   FPDF_TEXTPAGE text_ = nullptr;
+};
+
+struct PageCacheClearGuard {
+  zebkit_pdf* pdf;
+  int index;
+  ~PageCacheClearGuard() {
+    if (pdf)
+      zebkit::pdf::ClearPageCache(pdf, index);
+  }
 };
 
 FPDF_FORMHANDLE Form(zebkit_pdf* pdf) {
@@ -530,47 +583,104 @@ static zebkit_pdf* OpenBytes(const void* data,
   return pdf.release();
 }
 
-static zebkit_pdf* OpenPath(const char* path,
+static zebkit_pdf* OpenPath(const std::string& path,
                             const char* password,
                             char** error) {
-  if (!path || !*path)
+  if (path.empty())
     return Fail(error, "no path");
+  if (path.find('\0') != std::string::npos)
+    return Fail(error, "invalid path");
+#if BUILDFLAG(IS_WIN)
+  const std::wstring wide = base::UTF8ToWide(path);
+  const DWORD attrs = ::GetFileAttributesW(wide.c_str());
+  if (attrs != INVALID_FILE_ATTRIBUTES &&
+      (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE))) {
+    return Fail(error, "not a regular file");
+  }
+  HANDLE handle = ::CreateFileW(
+      wide.c_str(), 0,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (handle != INVALID_HANDLE_VALUE) {
+    const DWORD type = ::GetFileType(handle);
+    ::CloseHandle(handle);
+    if (type != FILE_TYPE_DISK)
+      return Fail(error, "not a regular file");
+  }
+#else
+  struct stat st;
+  if (stat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode))
+    return Fail(error, "not a regular file");
+#endif
   base::AutoLock lock(PdfiumLock());
   InitializeOnce();
   auto pdf = std::make_unique<zebkit_pdf>();
   pdf->path = path;
-  pdf->document = FPDF_LoadDocument(path, password);
+  pdf->document = FPDF_LoadDocument(path.c_str(), password);
   if (!pdf->document)
     return Fail(error, LastError());
   return pdf.release();
 }
 
-// The password a "before" hook left in @operation, or the caller's.
+// The password (and optional rewritten path) a "before" hook left in
+// @operation, or the caller's. When @require_open_hook is true, fails closed
+// unless an explicit global "open" before-hook ran and continued.
 static zebkit_pdf* OpenWithHooks(const void* data,
                                  size_t size,
-                                 const char* path,
+                                 const std::string* path,
                                  const char* password,
+                                 bool require_open_hook,
+                                 bool from_page,
+                                 const std::string& origin,
                                  char** error) {
+  if (path) {
+    if (path->empty())
+      return Fail(error, "no path");
+    if (path->find('\0') != std::string::npos)
+      return Fail(error, "invalid path");
+  }
+  std::string rewritten_path;
+  const std::string* effective_path = path;
   std::string changed_password;
-  if (HasEventHooks(nullptr, "open", true)) {
+  if (require_open_hook || HasEventHooks(nullptr, "open", true)) {
     base::DictValue operation;
-    if (path)
-      operation.Set("path", path);
+    if (effective_path)
+      operation.Set("path", *effective_path);
     else
       operation.Set("size", static_cast<double>(size));
     if (password)
       operation.Set("password", password);
-    if (!RunBefore(nullptr, "open", operation, error))
+    if (from_page) {
+      operation.Set("fromPage", true);
+      operation.Set("origin", origin);
+    }
+    bool ran_open_hook = false;
+    if (!RunBefore(nullptr, "open", operation, error, &ran_open_hook))
       return nullptr;
-    if (const std::string* given = operation.FindString("password")) {
-      changed_password = *given;
-      password = changed_password.c_str();
-    } else {
-      password = nullptr;
+    if (require_open_hook && !ran_open_hook)
+      return Fail(error, "openFile() is not allowed for this page");
+    if (effective_path) {
+      if (const base::Value* pv = operation.Find("path")) {
+        if (!pv->is_string() || pv->GetString().empty() ||
+            pv->GetString().find('\0') != std::string::npos) {
+          return Fail(error, "invalid path");
+        }
+        rewritten_path = pv->GetString();
+        effective_path = &rewritten_path;
+      }
+    }
+    if (const base::Value* pw = operation.Find("password")) {
+      if (pw->is_string()) {
+        changed_password = pw->GetString();
+        password = changed_password.c_str();
+      } else if (pw->is_none()) {
+        password = nullptr;
+      }
     }
   }
-  zebkit_pdf* pdf =
-      path ? OpenPath(path, password, error) : OpenBytes(data, size, password, error);
+  zebkit_pdf* pdf = effective_path
+                        ? OpenPath(*effective_path, password, error)
+                        : OpenBytes(data, size, password, error);
   if (pdf && HasEventHooks(pdf, "open", false)) {
     bool closed = false;
     {
@@ -591,7 +701,8 @@ zebkit_pdf* zebkit_pdf_open(const void* data,
                             size_t size,
                             const char* password,
                             char** error) {
-  return OpenWithHooks(data, size, nullptr, password, error);
+  return OpenWithHooks(data, size, nullptr, password, false, false,
+                       std::string(), error);
 }
 
 zebkit_pdf* zebkit_pdf_open_file(const char* path,
@@ -599,7 +710,9 @@ zebkit_pdf* zebkit_pdf_open_file(const char* path,
                                  char** error) {
   if (!path || !*path)
     return Fail(error, "no path");
-  return OpenWithHooks(nullptr, 0, path, password, error);
+  const std::string path_str(path);
+  return OpenWithHooks(nullptr, 0, &path_str, password, false, false,
+                       std::string(), error);
 }
 
 void zebkit_pdf_close(zebkit_pdf* pdf) {
@@ -752,10 +865,20 @@ bool zebkit_pdf_set_metadata(zebkit_pdf* pdf, const char* json, char** error) {
       if (!value.is_dict())
         return FailFalse(error, "custom metadata is not an object");
       for (auto [ckey, cval] : value.GetDict()) {
-        if (ckey.empty())
-          return FailFalse(error, "custom metadata key is empty");
-        if (!cval.is_none() && !cval.is_string())
-          return FailFalse(error, ckey + " is not a string");
+        if (ckey.empty() || ckey.size() > 127 ||
+            ckey.find('\0') != std::string::npos) {
+          return FailFalse(error, "invalid custom metadata key");
+        }
+        if (ckey == "Trapped")
+          return FailFalse(error, "custom metadata may not override standard key: " + ckey);
+        for (const auto& entry : kMetadata) {
+          if (ckey == entry.tag)
+            return FailFalse(error, "custom metadata may not override standard key: " + ckey);
+        }
+        if (!cval.is_none() &&
+            (!cval.is_string() || cval.GetString().find('\0') != std::string::npos)) {
+          return FailFalse(error, ckey + " is not a valid string");
+        }
       }
       continue;
     }
@@ -766,8 +889,10 @@ bool zebkit_pdf_set_metadata(zebkit_pdf* pdf, const char* json, char** error) {
     }
     if (!tag)
       return FailFalse(error, "unknown metadata entry: " + key);
-    if (!value.is_none() && !value.is_string())
-      return FailFalse(error, key + " is not a string");
+    if (!value.is_none() &&
+        (!value.is_string() || value.GetString().find('\0') != std::string::npos)) {
+      return FailFalse(error, key + " is not a valid string");
+    }
   }
   base::AutoLock lock(PdfiumLock());
   for (auto [key, value] : parsed->GetDict()) {
@@ -916,6 +1041,8 @@ static uint8_t* RenderPage(zebkit_pdf* pdf,
                            int* width,
                            int* height,
                            char** error) {
+  if (!std::isfinite(options.scale))
+    return Fail(error, "invalid page scale");
   const float scale = options.scale > 0 ? options.scale : 1;
   if (options.rotation % 90)
     return Fail(error, "the rotation is not a multiple of 90");
@@ -931,23 +1058,39 @@ static uint8_t* RenderPage(zebkit_pdf* pdf,
   // page's, which turns with an odd number of quarter turns.
   double page_width = FPDF_GetPageWidthF(page.get());
   double page_height = FPDF_GetPageHeightF(page.get());
+  if (!std::isfinite(page_width) || !std::isfinite(page_height) ||
+      page_width <= 0 || page_height <= 0) {
+    return Fail(error, "invalid page dimensions");
+  }
   if (quarter_turns % 2)
     std::swap(page_width, page_height);
-  // Saturated: a page's scale may be huge, or not a number, which a plain
-  // cast does not survive; the size limit below then refuses it.
-  const int full_width = std::max(1, base::saturated_cast<int>(page_width * scale + 0.5));
-  const int full_height =
-      std::max(1, base::saturated_cast<int>(page_height * scale + 0.5));
+  const double scaled_w = page_width * scale + 0.5;
+  const double scaled_h = page_height * scale + 0.5;
+  constexpr double kMaxFullExtent = std::numeric_limits<int>::max() / 2;
+  if (!std::isfinite(scaled_w) || !std::isfinite(scaled_h) ||
+      scaled_w > kMaxFullExtent || scaled_h > kMaxFullExtent) {
+    return Fail(error, "the image would be too large");
+  }
+  const int full_width = std::max(1, static_cast<int>(scaled_w));
+  const int full_height = std::max(1, static_cast<int>(scaled_h));
   int tile_x = 0, tile_y = 0, tile_width = full_width, tile_height = full_height;
   if (options.width > 0 && options.height > 0) {
     tile_x = options.x;
     tile_y = options.y;
     tile_width = options.width;
     tile_height = options.height;
+    if (tile_x == std::numeric_limits<int>::min() ||
+        tile_y == std::numeric_limits<int>::min() ||
+        !base::CheckAdd(full_width, std::abs(tile_x)).IsValid() ||
+        !base::CheckAdd(full_height, std::abs(tile_y)).IsValid()) {
+      return Fail(error, "the tile bounds overflow");
+    }
   }
-  // A limit against asking for gigabytes.
-  if (static_cast<int64_t>(tile_width) * tile_height > (1 << 28))
+  // A limit against asking for gigabytes (and stride * 4 signed int safety).
+  if (tile_width > std::numeric_limits<int>::max() / 4 ||
+      static_cast<int64_t>(tile_width) * tile_height > (1 << 28)) {
     return Fail(error, "the image would be too large");
+  }
   DirectBitmap surface;
   if (!surface.Create(tile_width, tile_height, error))
     return nullptr;
@@ -976,7 +1119,7 @@ static uint8_t* RenderPage(zebkit_pdf* pdf,
     if (!canvas)
       return;
     for (const auto& hook : hooks) {
-      if (hook->removed.load() || pdf->closing)
+      if (hook->removed.load(std::memory_order_acquire) || pdf->closing)
         continue;
       zebkit_canvas_save(canvas);
       reinterpret_cast<zebkit_pdf_layer_func>(hook->func)(canvas, pdf, index, &info, hook->data);
@@ -984,7 +1127,16 @@ static uint8_t* RenderPage(zebkit_pdf* pdf,
     }
     zebkit_canvas_close(canvas);
   };
+  const uint64_t cache_gen = pdf->page_cache_generation;
   draw_layers("below");
+  if (pdf->closing)
+    return Fail(error, "a hook closed the document");
+  if (page.is_stale() || pdf->page_cache_generation != cache_gen) {
+    if (!page.Reload(pdf, index))
+      return Fail(error, "no page " + std::to_string(index));
+    zebkit::pdf::PageDisplayMatrix(page.get(), -tile_x, -tile_y, full_width,
+                                   full_height, quarter_turns, info.matrix);
+  }
   int flags = FPDF_REVERSE_BYTE_ORDER;
   if (options.flags & ZEBKIT_PDF_RENDER_ANNOTATIONS)
     flags |= FPDF_ANNOT;
@@ -1009,6 +1161,8 @@ static uint8_t* RenderPage(zebkit_pdf* pdf,
     }
   }
   draw_layers("above");
+  if (pdf->closing)
+    return Fail(error, "a hook closed the document");
   return surface.Take(width, height);
 }
 
@@ -1018,6 +1172,8 @@ uint8_t* zebkit_pdf_render(zebkit_pdf* pdf,
                            int* width,
                            int* height,
                            char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   zebkit_pdf_render_options options = {};
   options.flags = ZEBKIT_PDF_RENDER_ANNOTATIONS;
   options.background = 0xffffffff;
@@ -1041,10 +1197,21 @@ uint8_t* zebkit_pdf_render(zebkit_pdf* pdf,
       return nullptr;
     index = operation.FindInt("page").value_or(index);
     if (const base::DictValue* changed = operation.FindDict("options")) {
-      options.scale = static_cast<float>(changed->FindDouble("scale").value_or(options.scale));
+      if (const std::optional<double> sc = changed->FindDouble("scale")) {
+        options.scale = (!std::isfinite(*sc) ||
+                         *sc > static_cast<double>(std::numeric_limits<float>::max()))
+                            ? std::numeric_limits<float>::infinity()
+                            : static_cast<float>(*sc);
+      }
       options.rotation = changed->FindInt("rotation").value_or(options.rotation);
       options.flags = static_cast<unsigned>(changed->FindInt("flags").value_or(static_cast<int>(options.flags)));
-      options.background = static_cast<uint32_t>(changed->FindDouble("background").value_or(options.background));
+      if (const std::optional<double> bg = changed->FindDouble("background")) {
+        if (!std::isfinite(*bg) || *bg < 0.0 ||
+            *bg > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+          return Fail(error, "invalid render background");
+        }
+        options.background = static_cast<uint32_t>(*bg);
+      }
       options.x = changed->FindInt("x").value_or(options.x);
       options.y = changed->FindInt("y").value_or(options.y);
       options.width = changed->FindInt("width").value_or(options.width);
@@ -1077,9 +1244,13 @@ uint8_t* zebkit_pdf_render_annotation(zebkit_pdf* pdf,
                                       int* width,
                                       int* height,
                                       char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   zebkit_pdf_render_options options = {};
   if (given)
     options = *given;
+  if (!std::isfinite(options.scale))
+    return Fail(error, "invalid annotation scale");
   const float scale = options.scale > 0 ? options.scale : 1;
   if (options.rotation % 90)
     return Fail(error, "the rotation is not a multiple of 90");
@@ -1102,10 +1273,16 @@ uint8_t* zebkit_pdf_render_annotation(zebkit_pdf* pdf,
   const float r = std::max(rect.left, rect.right);
   const float b = std::min(rect.bottom, rect.top);
   const float t = std::max(rect.bottom, rect.top);
-  // Saturated, as a page's render: the size limit below refuses what is huge.
-  const int upright_width = std::max(1, base::saturated_cast<int>((r - l) * scale + 0.5));
-  const int upright_height =
-      std::max(1, base::saturated_cast<int>((t - b) * scale + 0.5));
+  const double raw_w = (r - l) * scale + 0.5;
+  const double raw_h = (t - b) * scale + 0.5;
+  constexpr double kMaxExtent = std::numeric_limits<int>::max() / 2;
+  if (!std::isfinite(raw_w) || !std::isfinite(raw_h) ||
+      raw_w > kMaxExtent || raw_h > kMaxExtent) {
+    FPDFPage_CloseAnnot(annot);
+    return Fail(error, "the image would be too large");
+  }
+  const int upright_width = std::max(1, static_cast<int>(raw_w));
+  const int upright_height = std::max(1, static_cast<int>(raw_h));
   const int quarter_turns = ((options.rotation / 90) % 4 + 4) % 4;
   const int image_width = quarter_turns % 2 ? upright_height : upright_width;
   const int image_height = quarter_turns % 2 ? upright_width : upright_height;
@@ -1383,6 +1560,8 @@ uint8_t* zebkit_pdf_image_data(zebkit_pdf* pdf,
                                size_t* size,
                                bool* jpeg,
                                char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   base::AutoLock lock(PdfiumLock());
   Page page(pdf, index);
   if (!page.get()) {
@@ -1405,7 +1584,8 @@ uint8_t* zebkit_pdf_image_data(zebkit_pdf* pdf,
       return nullptr;
     }
     FPDFImageObj_GetImageDataRaw(object, bytes, length);
-    *size = length;
+    if (size)
+      *size = length;
     if (jpeg)
       *jpeg = true;
     return bytes;
@@ -1421,7 +1601,22 @@ uint8_t* zebkit_pdf_image_data(zebkit_pdf* pdf,
   const int stride = FPDFBitmap_GetStride(bitmap);
   const int format = FPDFBitmap_GetFormat(bitmap);
   const auto* in = static_cast<const uint8_t*>(FPDFBitmap_GetBuffer(bitmap));
-  std::vector<uint8_t> rgba(static_cast<size_t>(width) * height * 4);
+  const int bpp = format == FPDFBitmap_Gray  ? 1
+                  : format == FPDFBitmap_BGR ? 3
+                  : (format == FPDFBitmap_BGRx || format == FPDFBitmap_BGRA)
+                      ? 4
+                      : 0;
+  base::CheckedNumeric<size_t> rgba_size = width;
+  rgba_size *= height;
+  rgba_size *= 4;
+  if (bpp == 0 || width <= 0 || height <= 0 || stride <= 0 || !in ||
+      static_cast<int64_t>(width) * height > (1 << 28) ||
+      static_cast<int64_t>(width) * bpp > stride || !rgba_size.IsValid()) {
+    FPDFBitmap_Destroy(bitmap);
+    Fail(error, "the image cannot be decoded");
+    return nullptr;
+  }
+  std::vector<uint8_t> rgba(rgba_size.ValueOrDie());
   for (int y = 0; y < height; ++y) {
     const uint8_t* row = in + static_cast<size_t>(y) * stride;
     uint8_t* out = rgba.data() + static_cast<size_t>(y) * width * 4;
@@ -1940,10 +2135,12 @@ uint8_t* zebkit_pdf_signature_contents(zebkit_pdf* pdf,
                                        int index,
                                        size_t* size,
                                        char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   base::AutoLock lock(PdfiumLock());
   FPDF_SIGNATURE signature =
-      pdf && pdf->document ? FPDF_GetSignatureObject(pdf->document, index)
-                           : nullptr;
+      pdf->document ? FPDF_GetSignatureObject(pdf->document, index)
+                    : nullptr;
   if (!signature) {
     Fail(error, "no signature " + std::to_string(index));
     return nullptr;
@@ -1955,7 +2152,8 @@ uint8_t* zebkit_pdf_signature_contents(zebkit_pdf* pdf,
     return nullptr;
   }
   std::copy(contents.begin(), contents.end(), bytes);
-  *size = contents.size();
+  if (size)
+    *size = contents.size();
   return bytes;
 }
 
@@ -3458,16 +3656,25 @@ static bool RedrawAppearance(zebkit_pdf* pdf,
   if (!wanted_fonts.empty()) {
     const Hooks font_hooks = HooksFor(HookType::kFont, pdf, "*");
     for (const std::string& family : wanted_fonts) {
-      if (pdf->fonts.bytes.count(family))
-        continue;
+      {
+        base::AutoLock lock(PdfiumLock());
+        if (pdf->fonts.bytes.count(family))
+          continue;
+      }
       for (const auto& hook : font_hooks) {
-        if (hook->removed.load())
+        if (hook->removed.load(std::memory_order_acquire) || pdf->closing)
           continue;
         size_t size = 0;
         uint8_t* bytes = reinterpret_cast<zebkit_pdf_font_func>(hook->func)(pdf, family.c_str(), &size, hook->data);
+        if (pdf->closing) {
+          free(bytes);
+          return FailFalse(error, "a hook closed the document");
+        }
         if (bytes) {
-          if (size && size <= (256u << 20))
+          if (size && size <= (256u << 20)) {
+            base::AutoLock lock(PdfiumLock());
             pdf->fonts.bytes[family].assign(bytes, bytes + size);
+          }
           free(bytes);
           break;
         }
@@ -3489,26 +3696,27 @@ static bool RedrawAppearance(zebkit_pdf* pdf,
     if (*drawn) {
       const zebkit::PdfCanvasOutput output = zebkit::TakePdfCanvas(canvas);
       base::AutoLock lock(PdfiumLock());
-      Page page(pdf, index);
+      zebkit::pdf::ClearPageCache(pdf, index);
+      PageCacheClearGuard clear_cache{pdf, index};
+      Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
       const int now = page.get() ? zebkit::pdf::FindAnnotation(page.get(), object) : -1;
       if (FPDF_ANNOTATION annot = now >= 0 ? FPDFPage_GetAnnot(page.get(), now) : nullptr) {
         zebkit::pdf::SetCanvasAppearance(pdf->document, annot, output);
         FPDFPage_CloseAnnot(annot);
-        zebkit::pdf::ClearPageCache(pdf, index);
       }
     }
     zebkit_canvas_close(canvas);
     return true;
   };
   bool drawn = false;
-  if (kind && kind->func && !kind->removed.load()) {
+  if (kind && kind->func && !kind->removed.load(std::memory_order_acquire)) {
     if (!draw(reinterpret_cast<zebkit_pdf_appearance_func>(kind->func), kind->data, &drawn))
       return false;
     if (drawn)
       return true;
   }
   for (auto it = providers.rbegin(); it != providers.rend(); ++it) {
-    if ((*it)->removed.load())
+    if ((*it)->removed.load(std::memory_order_acquire))
       continue;
     if (!draw(reinterpret_cast<zebkit_pdf_appearance_func>((*it)->func), (*it)->data, &drawn))
       return false;
@@ -3518,12 +3726,13 @@ static bool RedrawAppearance(zebkit_pdf* pdf,
   if (kind_required)
     return true;  // a kind draws itself or not at all
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
   const int now = page.get() ? zebkit::pdf::FindAnnotation(page.get(), object) : -1;
   if (FPDF_ANNOTATION annot = now >= 0 ? FPDFPage_GetAnnot(page.get(), now) : nullptr) {
     zebkit::pdf::GenerateAppearance(pdf->document, annot, pdf->fonts);
     FPDFPage_CloseAnnot(annot);
-    zebkit::pdf::ClearPageCache(pdf, index);
   }
   return true;
 }
@@ -3532,6 +3741,10 @@ int zebkit_pdf_annotation_add(zebkit_pdf* pdf,
                               int index,
                               const char* json,
                               char** error) {
+  if (!pdf) {
+    Fail(error, "no document");
+    return -1;
+  }
   std::optional<base::DictValue> object = ParseObject(json);
   if (!object) {
     Fail(error, "the annotation is not a JSON object");
@@ -3591,7 +3804,9 @@ int zebkit_pdf_annotation_add(zebkit_pdf* pdf,
   bool redraw = true;
   {
     base::AutoLock lock(PdfiumLock());
-    Page page(pdf, index);
+    zebkit::pdf::ClearPageCache(pdf, index);
+    PageCacheClearGuard clear_cache{pdf, index};
+    Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
     if (!page.get()) {
       Fail(error, "no page " + std::to_string(index));
       return -1;
@@ -3658,6 +3873,8 @@ bool zebkit_pdf_annotation_update(zebkit_pdf* pdf,
                                   int annotation,
                                   const char* json,
                                   char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   std::optional<base::DictValue> object = ParseObject(json);
   if (!object)
     return FailFalse(error, "the changes are not a JSON object");
@@ -3719,7 +3936,9 @@ bool zebkit_pdf_annotation_update(zebkit_pdf* pdf,
   bool redraw = false;
   {
     base::AutoLock lock(PdfiumLock());
-    Page page(pdf, index);
+    zebkit::pdf::ClearPageCache(pdf, index);
+    PageCacheClearGuard clear_cache{pdf, index};
+    Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
     if (!page.get())
       return FailFalse(error, "no page " + std::to_string(index));
     FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page.get(), annotation);
@@ -3796,6 +4015,8 @@ bool zebkit_pdf_annotation_remove(zebkit_pdf* pdf,
                                   int index,
                                   int annotation,
                                   char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "annotation.remove", true)) {
     base::DictValue operation;
@@ -3809,7 +4030,9 @@ bool zebkit_pdf_annotation_remove(zebkit_pdf* pdf,
   base::ListValue removed;
   {
     base::AutoLock lock(PdfiumLock());
-    Page page(pdf, index, /*parse=*/false);
+    zebkit::pdf::ClearPageCache(pdf, index);
+    PageCacheClearGuard clear_cache{pdf, index};
+    Page page(pdf, index, /*parse=*/false, /*use_cache=*/false);
     if (!page.get())
       return FailFalse(error, "no page " + std::to_string(index));
     const int count = FPDFPage_GetAnnotCount(page.get());
@@ -3887,6 +4110,10 @@ int zebkit_pdf_annotation_at(zebkit_pdf* pdf,
                              double y,
                              double tolerance,
                              char** error) {
+  if (!pdf) {
+    Fail(error, "no document");
+    return -1;
+  }
   if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(tolerance) || tolerance < 0) {
     Fail(error, "a point is finite, a tolerance not negative");
     return -1;
@@ -3955,6 +4182,8 @@ int zebkit_pdf_annotation_at(zebkit_pdf* pdf,
 }
 
 bool zebkit_pdf_annotation_move(zebkit_pdf* pdf, int index, int annotation, int to, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "annotation.move", true)) {
     base::DictValue operation;
@@ -3969,12 +4198,13 @@ bool zebkit_pdf_annotation_move(zebkit_pdf* pdf, int index, int annotation, int 
   }
   {
     base::AutoLock lock(PdfiumLock());
-    Page page(pdf, index, /*parse=*/false);
+    zebkit::pdf::ClearPageCache(pdf, index);
+    PageCacheClearGuard clear_cache{pdf, index};
+    Page page(pdf, index, /*parse=*/false, /*use_cache=*/false);
     if (!page.get())
       return FailFalse(error, "no page " + std::to_string(index));
     if (!zebkit::pdf::MoveAnnotation(page.get(), annotation, to))
       return FailFalse(error, "no annotation there");
-    zebkit::pdf::ClearPageCache(pdf, index);
   }
   if (HasEventHooks(pdf, "annotation.move", false)) {
     base::DictValue operation;
@@ -4020,6 +4250,8 @@ int zebkit_pdf_annotation_copy(zebkit_pdf* pdf,
 }
 
 bool zebkit_pdf_annotation_flatten(zebkit_pdf* pdf, int index, int annotation, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "annotation.flatten", true)) {
     base::DictValue operation;
@@ -4032,9 +4264,12 @@ bool zebkit_pdf_annotation_flatten(zebkit_pdf* pdf, int index, int annotation, c
   }
   {
     base::AutoLock lock(PdfiumLock());
-    Page page(pdf, index);
+    zebkit::pdf::ClearPageCache(pdf, index);
+    PageCacheClearGuard clear_cache{pdf, index};
+    Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
     if (!page.get())
       return FailFalse(error, "no page " + std::to_string(index));
+    pdf->ocr.erase(zebkit::pdf::PageObjectNumber(page.get()));
     FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page.get(), annotation);
     if (!annot)
       return FailFalse(error, "no annotation " + std::to_string(annotation));
@@ -4043,7 +4278,6 @@ bool zebkit_pdf_annotation_flatten(zebkit_pdf* pdf, int index, int annotation, c
     FPDFPage_CloseAnnot(annot);
     if (!zebkit::pdf::FlattenAnnotation(pdf->document, page.get(), annotation))
       return FailFalse(error, "the annotation has no appearance");
-    zebkit::pdf::ClearPageCache(pdf, index);
   }
   if (HasEventHooks(pdf, "annotation.flatten", false)) {
     base::DictValue operation;
@@ -4065,7 +4299,9 @@ bool zebkit_pdf_annotation_stamp_page(zebkit_pdf* pdf,
   base::AutoLock lock(PdfiumLock());
   if (source_page < 0 || source_page >= FPDF_GetPageCount(source->document))
     return FailFalse(error, "no page " + std::to_string(source_page) + " there");
-  Page page(pdf, index);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
   if (!page.get())
     return FailFalse(error, "no page " + std::to_string(index));
   FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page.get(), annotation);
@@ -4079,7 +4315,6 @@ bool zebkit_pdf_annotation_stamp_page(zebkit_pdf* pdf,
   FPDFPage_CloseAnnot(annot);
   if (!problem.empty())
     return FailFalse(error, problem);
-  zebkit::pdf::ClearPageCache(pdf, index);
   return true;
 }
 
@@ -4090,10 +4325,14 @@ bool zebkit_pdf_annotation_attach_file(zebkit_pdf* pdf,
                                        const void* data,
                                        size_t size,
                                        char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   if (!name || !*name || (!data && size) || size > (1u << 31))
     return FailFalse(error, "a file has a name, and at most 2 GiB of bytes");
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index, /*parse=*/false);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/false, /*use_cache=*/false);
   if (!page.get())
     return FailFalse(error, "no page " + std::to_string(index));
   FPDF_ANNOTATION annot = FPDFPage_GetAnnot(page.get(), annotation);
@@ -4175,7 +4414,9 @@ bool zebkit_pdf_annotation_draw(zebkit_pdf* pdf, int index, int annotation, cons
   const zebkit::PdfCanvasOutput output = zebkit::TakePdfCanvas(canvas);
   zebkit_canvas_close(canvas);
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index, /*parse=*/false);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/false, /*use_cache=*/false);
   FPDF_ANNOTATION annot = page.get() ? FPDFPage_GetAnnot(page.get(), annotation) : nullptr;
   if (!annot)
     return FailFalse(error, "no annotation " + std::to_string(annotation));
@@ -4183,11 +4424,12 @@ bool zebkit_pdf_annotation_draw(zebkit_pdf* pdf, int index, int annotation, cons
   FPDFPage_CloseAnnot(annot);
   if (!ok)
     return FailFalse(error, "the appearance cannot be written");
-  zebkit::pdf::ClearPageCache(pdf, index);
   return true;
 }
 
 char* zebkit_pdf_annotation_action(zebkit_pdf* pdf, int index, int annotation, char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   ApiScope scope(pdf);
   base::DictValue action;
   {
@@ -4313,9 +4555,15 @@ static const std::vector<zebkit_pdf::OcrLine>* OcrLines(zebkit_pdf* pdf, int ind
     return &pdf->ocr[object];
   char* answer = nullptr;
   for (const auto& hook : hooks) {
-    if (hook->removed.load() || pdf->closing)
+    if (hook->removed.load(std::memory_order_acquire) || pdf->closing)
       continue;
     answer = reinterpret_cast<zebkit_pdf_ocr_func>(hook->func)(pdf, index, pixels, width, height, kScale, hook->data);
+    if (pdf->closing) {
+      free(answer);
+      free(pixels);
+      pdf->ocr.erase(object);
+      return nullptr;
+    }
     if (answer)
       break;
   }
@@ -4342,6 +4590,8 @@ static const std::vector<zebkit_pdf::OcrLine>* OcrLines(zebkit_pdf* pdf, int ind
 }
 
 char* zebkit_pdf_text(zebkit_pdf* pdf, int index, char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   ApiScope scope(pdf);
   char* text = PageText(pdf, index, error);
   if (text && !*text) {
@@ -4362,6 +4612,8 @@ char* zebkit_pdf_text(zebkit_pdf* pdf, int index, char** error) {
 }
 
 char* zebkit_pdf_text_lines(zebkit_pdf* pdf, int index, char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   ApiScope scope(pdf);
   char* answer = PageTextLines(pdf, index, error);
   if (answer && !strcmp(answer, "[]")) {
@@ -4388,6 +4640,8 @@ char* zebkit_pdf_search(zebkit_pdf* pdf,
                         int first,
                         int limit,
                         char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   ApiScope scope(pdf);
   char* answer = SearchPages(pdf, query, flags, first, limit, error);
   if (!answer || !query || !*query || HooksFor(HookType::kOcr, pdf, "*").empty())
@@ -4400,6 +4654,8 @@ char* zebkit_pdf_search(zebkit_pdf* pdf,
   bool added = false;
   const int pages = zebkit_pdf_page_count(pdf);
   for (int page = std::max(first, 0); page < pages; ++page) {
+    if (pdf->closing)
+      break;
     const auto* lines = OcrLines(pdf, page);
     if (!lines)
       continue;
@@ -4436,6 +4692,8 @@ char* zebkit_pdf_search(zebkit_pdf* pdf,
 }
 
 char* zebkit_pdf_signatures(zebkit_pdf* pdf, char** error) {
+  if (!pdf)
+    return Fail(error, "no document");
   ApiScope scope(pdf);
   char* answer = ReadSignatures(pdf, error);
   const Hooks hooks = HooksFor(HookType::kTrust, pdf, "*");
@@ -4451,7 +4709,7 @@ char* zebkit_pdf_signatures(zebkit_pdf* pdf, char** error) {
     uint8_t* contents = zebkit_pdf_signature_contents(pdf, index++, &size, nullptr);
     const std::string json = base::WriteJson(item).value_or("{}");
     for (const auto& hook : hooks) {
-      if (hook->removed.load() || pdf->closing)
+      if (hook->removed.load(std::memory_order_acquire) || pdf->closing)
         continue;
       const zebkit_pdf_trust trust = reinterpret_cast<zebkit_pdf_trust_func>(hook->func)(
           pdf, json.c_str(), contents, size, hook->data);
@@ -4704,6 +4962,8 @@ bool zebkit_pdf_flatten(zebkit_pdf* pdf,
                         int index,
                         bool for_print,
                         char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "flatten", true)) {
     base::DictValue operation;
@@ -4716,9 +4976,12 @@ bool zebkit_pdf_flatten(zebkit_pdf* pdf,
   }
   {
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
   if (!page.get())
     return FailFalse(error, "no page " + std::to_string(index));
+  pdf->ocr.erase(zebkit::pdf::PageObjectNumber(page.get()));
   // What applications keep on annotations stays with the page.
   const std::vector<std::string> prefixes = zebkit::pdf::KindPrefixes(pdf);
   if (!prefixes.empty()) {
@@ -4737,7 +5000,6 @@ bool zebkit_pdf_flatten(zebkit_pdf* pdf,
       FLATTEN_FAIL) {
     return FailFalse(error, "the page cannot be flattened");
   }
-  zebkit::pdf::ClearPageCache(pdf, index);
   }
   if (HasEventHooks(pdf, "flatten", false)) {
     base::DictValue operation;
@@ -4767,17 +5029,22 @@ static int Redact(zebkit_pdf* pdf,
         Fail(error, "an area is not [l, b, r, t]");
         return -1;
       }
-      areas.push_back({(*r)[0], (*r)[1], (*r)[2], (*r)[3]});
+      areas.push_back({std::min((*r)[0], (*r)[2]), std::min((*r)[1], (*r)[3]),
+                       std::max((*r)[0], (*r)[2]), std::max((*r)[1], (*r)[3])});
     }
   }
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/true, /*use_cache=*/false);
   if (!page.get()) {
     Fail(error, "no page " + std::to_string(index));
     return -1;
   }
+  pdf->ocr.erase(zebkit::pdf::PageObjectNumber(page.get()));
   // The page's redaction marks: their quadrilaterals, or their rectangles,
-  // preserving each mark's own /IC fill colour when present.
+  // preserving each mark's own /IC fill colour when present (unless caller
+  // requested transparent fill = 0).
   std::vector<uint32_t> area_fills(areas.size(), fill);
   std::vector<int> marks;
   for (int i = FPDFPage_GetAnnotCount(page.get()) - 1; i >= 0; --i) {
@@ -4789,7 +5056,8 @@ static int Redact(zebkit_pdf* pdf,
       if (!areas_json) {
         uint32_t mark_fill = fill;
         float rgb[3] = {};
-        if (zebkit::pdf::GetAnnotationColor(annot, "IC", rgb)) {
+        if ((fill & 0xffu) != 0 &&
+            zebkit::pdf::GetAnnotationColor(annot, "IC", rgb)) {
           auto ch = [](float v) -> uint32_t {
             return static_cast<uint32_t>(std::clamp(v, 0.0f, 1.0f) * 255.0f + 0.5f);
           };
@@ -4809,7 +5077,10 @@ static int Redact(zebkit_pdf* pdf,
         }
         FS_RECTF rect = {};
         if (!quads && FPDFAnnot_GetRect(annot, &rect)) {
-          areas.push_back({rect.left, rect.bottom, rect.right, rect.top});
+          areas.push_back({std::min(rect.left, rect.right),
+                           std::min(rect.bottom, rect.top),
+                           std::max(rect.left, rect.right),
+                           std::max(rect.bottom, rect.top)});
           area_fills.push_back(mark_fill);
         }
       }
@@ -4831,7 +5102,7 @@ static int Redact(zebkit_pdf* pdf,
     return -1;
   }
   // Images: their pixels under the areas, black.
-  const int objects = FPDFPage_CountObjects(page.get());
+  int objects = FPDFPage_CountObjects(page.get());
   for (int i = 0; i < objects; ++i) {
     FPDF_PAGEOBJECT object = FPDFPage_GetObject(page.get(), i);
     float left = 0, bottom = 0, right = 0, top = 0;
@@ -4848,6 +5119,7 @@ static int Redact(zebkit_pdf* pdf,
       FPDFPage_RemoveObject(page.get(), object);
       FPDFPageObj_Destroy(object);
       --i;
+      --objects;
       continue;
     }
     const int width = FPDFBitmap_GetWidth(bitmap);
@@ -4855,7 +5127,7 @@ static int Redact(zebkit_pdf* pdf,
     // Page space to the image's unit square: the inverse of its matrix.
     const double det = matrix.a * matrix.d - matrix.b * matrix.c;
     for (const auto& a : areas) {
-      if (det == 0)
+      if (std::abs(det) < 1e-12)
         break;
       double min_u = 1, min_v = 1, max_u = 0, max_v = 0;
       for (float x : {a[0], a[2]}) {
@@ -4878,8 +5150,12 @@ static int Redact(zebkit_pdf* pdf,
         FPDFBitmap_FillRect(bitmap, x0, y0, x1 - x0, y1 - y0, 0xff000000);
     }
     FPDF_PAGE pages[] = {page.get()};
-    FPDFImageObj_SetBitmap(pages, 1, object, bitmap);
+    const bool set_ok = FPDFImageObj_SetBitmap(pages, 1, object, bitmap);
     FPDFBitmap_Destroy(bitmap);
+    if (!set_ok) {
+      Fail(error, "the page cannot be changed");
+      return -1;
+    }
   }
   // Boxes over the areas.
   for (size_t i = 0; i < areas.size(); ++i) {
@@ -4906,13 +5182,14 @@ static int Redact(zebkit_pdf* pdf,
     FS_RECTF rect = {};
     const bool mark = FPDFAnnot_GetSubtype(annot) == FPDF_ANNOT_REDACT;
     const bool reaches = FPDFAnnot_GetRect(annot, &rect) &&
-                         overlaps(rect.left, std::min(rect.bottom, rect.top),
-                                  rect.right, std::max(rect.bottom, rect.top));
+                         overlaps(std::min(rect.left, rect.right),
+                                  std::min(rect.bottom, rect.top),
+                                  std::max(rect.left, rect.right),
+                                  std::max(rect.bottom, rect.top));
     FPDFPage_CloseAnnot(annot);
     if (mark || reaches)
       FPDFPage_RemoveAnnot(page.get(), i);
   }
-  zebkit::pdf::ClearPageCache(pdf, index);
   return static_cast<int>(areas.size());
 }
 
@@ -4921,6 +5198,10 @@ int zebkit_pdf_redact(zebkit_pdf* pdf,
                       const char* areas_json,
                       uint32_t fill,
                       char** error) {
+  if (!pdf) {
+    Fail(error, "no document");
+    return -1;
+  }
   ApiScope scope(pdf);
   std::string areas = areas_json ? areas_json : "";
   bool has_areas = areas_json != nullptr;
@@ -5084,11 +5365,13 @@ static bool RotatePage(zebkit_pdf* pdf,
   if (rotation % 90)
     return FailFalse(error, "the rotation is not a multiple of 90");
   base::AutoLock lock(PdfiumLock());
-  Page page(pdf, index);
+  zebkit::pdf::ClearPageCache(pdf, index);
+  PageCacheClearGuard clear_cache{pdf, index};
+  Page page(pdf, index, /*parse=*/false, /*use_cache=*/false);
   if (!page.get())
     return FailFalse(error, "no page " + std::to_string(index));
+  pdf->ocr.erase(zebkit::pdf::PageObjectNumber(page.get()));
   FPDFPage_SetRotation(page.get(), ((rotation / 90) % 4 + 4) % 4);
-  zebkit::pdf::ClearPageCache(pdf, index);
   return true;
 }
 
@@ -5296,6 +5579,8 @@ bool zebkit_pdf_form_set(zebkit_pdf* pdf,
                          const char* name,
                          const char* value,
                          char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   std::string changed_name = name ? name : "", changed_value = value ? value : "";
   if (name && value && HasEventHooks(pdf, "form.set", true)) {
@@ -5329,6 +5614,8 @@ bool zebkit_pdf_form_set(zebkit_pdf* pdf,
 }
 
 bool zebkit_pdf_form_reset(zebkit_pdf* pdf, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   base::DictValue operation;
   if (!RunBefore(pdf, "form.reset", operation, error))
@@ -5340,6 +5627,8 @@ bool zebkit_pdf_form_reset(zebkit_pdf* pdf, char** error) {
 }
 
 bool zebkit_pdf_page_rotate(zebkit_pdf* pdf, int index, int rotation, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "page.rotate", true)) {
     base::DictValue operation;
@@ -5396,6 +5685,8 @@ static bool PagesFrom(const base::DictValue& operation, std::vector<int>& pages)
 }
 
 bool zebkit_pdf_pages_delete(zebkit_pdf* pdf, const int* pages, int count, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   std::vector<int> list(pages, pages && count > 0 ? pages + count : pages);
   if (HasEventHooks(pdf, "page.delete", true)) {
@@ -5417,6 +5708,8 @@ bool zebkit_pdf_pages_delete(zebkit_pdf* pdf, const int* pages, int count, char*
 }
 
 bool zebkit_pdf_pages_move(zebkit_pdf* pdf, const int* pages, int count, int to, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   std::vector<int> list(pages, pages && count > 0 ? pages + count : pages);
   if (HasEventHooks(pdf, "page.move", true)) {
@@ -5449,6 +5742,8 @@ bool zebkit_pdf_pages_move(zebkit_pdf* pdf, const int* pages, int count, int to,
 }
 
 bool zebkit_pdf_page_insert(zebkit_pdf* pdf, int at, double width, double height, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   if (HasEventHooks(pdf, "page.insert", true)) {
     base::DictValue operation;
@@ -5478,6 +5773,8 @@ bool zebkit_pdf_page_insert(zebkit_pdf* pdf, int at, double width, double height
 }
 
 bool zebkit_pdf_pages_import(zebkit_pdf* pdf, zebkit_pdf* from, const int* pages, int count, int at, char** error) {
+  if (!pdf || !from)
+    return FailFalse(error, "no document");
   ApiScope scope(pdf);
   ApiScope from_scope(from);
   std::vector<int> list(pages, pages && count > 0 ? pages + count : pages);
@@ -5513,6 +5810,8 @@ bool zebkit_pdf_pages_import(zebkit_pdf* pdf, zebkit_pdf* from, const int* pages
 }
 
 bool zebkit_pdf_apply(zebkit_pdf* pdf, const char* json, char** error) {
+  if (!pdf)
+    return FailFalse(error, "no document");
   std::optional<base::DictValue> operation = ParseObject(json);
   if (!operation)
     return FailFalse(error, "the operation is not a JSON object");
@@ -5624,6 +5923,19 @@ bool zebkit_pdf_apply(zebkit_pdf* pdf, const char* json, char** error) {
 }  // extern "C"
 
 namespace zebkit::pdf {
+
+zebkit_pdf* OpenFileForPage(const std::string& path,
+                            const char* password,
+                            const std::string& origin,
+                            char** error) {
+  if (path.empty())
+    return Fail(error, "no path");
+  if (path.find('\0') != std::string::npos)
+    return Fail(error, "invalid path");
+  return OpenWithHooks(nullptr, 0, &path, password,
+                       /*require_open_hook=*/true, /*from_page=*/true, origin,
+                       error);
+}
 
 base::Value EntriesToJson(const Value& value) {
   return EntryToJson(value);

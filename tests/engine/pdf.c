@@ -228,6 +228,49 @@ static const char form[] =
     "trailer << /Root 1 0 R >>\n"
     "%%EOF\n";
 
+typedef struct {
+    uint8_t *rgba;
+    int width, height;
+} pdf_shot;
+
+static pdf_shot pdf_render(zebkit_pdf *pdf, int page) {
+    pdf_shot s = {0};
+    zebkit_pdf_render_options options = {0};
+    options.scale = 1;
+    options.flags = ZEBKIT_PDF_RENDER_ANNOTATIONS;
+    options.background = 0xffffffff;
+    s.rgba = zebkit_pdf_render(pdf, page, &options, &s.width, &s.height, NULL);
+    return s;
+}
+
+static void pdf_done(pdf_shot *s) {
+    zebkit_free(s->rgba);
+    s->rgba = NULL;
+}
+
+static const uint8_t *pdf_at(const pdf_shot *s, double x, double y) {
+    int px = (int)x, py = s->height - 1 - (int)y;
+    if (px < 0) px = 0;
+    if (py < 0) py = 0;
+    if (px >= s->width) px = s->width - 1;
+    if (py >= s->height) py = s->height - 1;
+    return s->rgba + (size_t)py * s->width * 4 + (size_t)px * 4;
+}
+
+static int pdf_white(const uint8_t *p) {
+    return p[0] > 240 && p[1] > 240 && p[2] > 240;
+}
+
+static int pdf_near(const uint8_t *p, int r, int g, int b) {
+    return abs(p[0] - r) <= 40 && abs(p[1] - g) <= 40 && abs(p[2] - b) <= 40;
+}
+
+static void pdf_refused(int failed, char **error, const char *what) {
+    check_text(failed && *error && **error, what, *error);
+    zebkit_free(*error);
+    *error = NULL;
+}
+
 static void test_redaction(void) {
     char *error = NULL;
     zebkit_pdf *pdf = zebkit_pdf_open(document, sizeof(document) - 1, NULL, &error);
@@ -271,6 +314,99 @@ static void test_redaction(void) {
     zebkit_pdf_close(again);
     zebkit_free(saved);
     zebkit_pdf_close(pdf);
+
+    /* Inverted rect + fill == 0 (even with /IC present) removes text without drawing a solid fill box. */
+    zebkit_pdf *inv = zebkit_pdf_open(document, sizeof(document) - 1, NULL, &error);
+    check_text(inv != NULL, "reopened document for inverted redaction", error);
+    if (inv) {
+        int r = zebkit_pdf_redact(inv, 0, "[[80, 148, 18, 112]]", 0, &error);
+        char *inv_text = zebkit_pdf_text(inv, 0, &error);
+        pdf_shot inv_shot = pdf_render(inv, 0);
+        check_text(r == 1 && inv_text && !strstr(inv_text, "Hello") && strstr(inv_text, "zebkit") &&
+                   pdf_white(pdf_at(&inv_shot, 50, 130)),
+                   "inverted redaction rect removes text and fill == 0 leaves page white", inv_text);
+        pdf_done(&inv_shot);
+        zebkit_free(inv_text);
+        zebkit_pdf_close(inv);
+    }
+
+    zebkit_pdf *nofill = zebkit_pdf_open(document, sizeof(document) - 1, NULL, &error);
+    if (nofill) {
+        int m = zebkit_pdf_annotation_add(
+            nofill, 0,
+            "{\"type\":\"redact\",\"rect\":[18,112,80,148],\"interiorColor\":[255,0,0]}",
+            &error);
+        int r = (m >= 0) ? zebkit_pdf_redact(nofill, 0, NULL, 0, &error) : -1;
+        pdf_shot nf_shot = pdf_render(nofill, 0);
+        check_text(r == 1 && pdf_white(pdf_at(&nf_shot, 50, 130)),
+                   "fill == 0 does not paint /IC interiorColor box", error);
+        pdf_done(&nf_shot);
+        /* Populate page cache via repeated render, mutate via annotation + flatten, then re-render and read text. */
+        pdf_shot c1 = pdf_render(nofill, 0);
+        pdf_shot c2 = pdf_render(nofill, 0);
+        int sq = zebkit_pdf_annotation_add(
+            nofill, 0,
+            "{\"type\":\"square\",\"rect\":[160,20,220,80],\"interiorColor\":[0,0,255],\"border\":0}",
+            &error);
+        pdf_shot c3 = pdf_render(nofill, 0);
+        bool fl = zebkit_pdf_flatten(nofill, 0, false, &error);
+        pdf_shot c4 = pdf_render(nofill, 0);
+        char *after_flat = zebkit_pdf_text(nofill, 0, &error);
+        check_text(c1.rgba && c2.rgba && sq >= 0 && fl && c3.rgba && c4.rgba &&
+                   pdf_near(pdf_at(&c3, 190, 50), 0, 0, 255) &&
+                   pdf_near(pdf_at(&c4, 190, 50), 0, 0, 255) &&
+                   after_flat && strstr(after_flat, "zebkit"),
+                   "repeated render + mutate + flatten refreshes cache cleanly without stale UAF", error);
+        zebkit_free(after_flat);
+        pdf_done(&c1);
+        pdf_done(&c2);
+        pdf_done(&c3);
+        pdf_done(&c4);
+        zebkit_pdf_close(nofill);
+    }
+}
+
+static zebkit_pdf_decision count_global_hook(zebkit_pdf *pdf, const char *operation,
+                                             char **change, char **reason, void *data) {
+    (void)pdf; (void)operation; (void)change; (void)reason;
+    int *calls = data;
+    (*calls)++;
+    return ZEBKIT_PDF_CONTINUE;
+}
+
+static void test_safety_and_cache(void) {
+    char *error = NULL;
+    /* Non-regular directory path rejected cleanly. */
+    zebkit_pdf *dir = zebkit_pdf_open_file(".", NULL, &error);
+    pdf_refused(dir == NULL, &error, "zebkit_pdf_open_file rejects non-regular directory");
+
+    /* Standard /Info keys cannot be overridden via custom metadata. */
+    zebkit_pdf *doc = zebkit_pdf_new(NULL);
+    if (doc) {
+        zebkit_pdf_page_insert(doc, 0, 200, 200, NULL);
+        pdf_refused(!zebkit_pdf_set_metadata(doc, "{\"custom\":{\"Title\":\"Bad\"}}", &error),
+                    &error, "custom metadata rejects standard Title key");
+        pdf_refused(!zebkit_pdf_set_metadata(doc, "{\"custom\":{\"Trapped\":\"False\"}}", &error),
+                    &error, "custom metadata rejects standard Trapped key");
+        check_text(zebkit_pdf_set_metadata(doc, "{\"custom\":{\"CustomTag\":\"v1\"}}", &error),
+                   "custom metadata allows non-standard keys", error);
+        zebkit_free(error);
+        error = NULL;
+        zebkit_pdf_close(doc);
+    }
+
+    /* NULL document arguments return failure cleanly without firing global hooks. */
+    int global_calls = 0;
+    int h = zebkit_pdf_hook_before(NULL, "save", count_global_hook, &global_calls, NULL);
+    int w = 0, ht = 0;
+    size_t sz = 0;
+    pdf_refused(zebkit_pdf_render(NULL, 0, NULL, &w, &ht, &error) == NULL, &error, "render(NULL) refuses cleanly");
+    pdf_refused(zebkit_pdf_save(NULL, 0, &sz, &error) == NULL, &error, "save(NULL) refuses cleanly");
+    pdf_refused(!zebkit_pdf_set_metadata(NULL, "{}", &error), &error, "set_metadata(NULL) refuses cleanly");
+    pdf_refused(zebkit_pdf_redact(NULL, 0, NULL, 0, &error) < 0, &error, "redact(NULL) refuses cleanly");
+    pdf_refused(zebkit_pdf_annotation_add(NULL, 0, "{}", &error) < 0, &error, "annotation_add(NULL) refuses cleanly");
+    check_text(global_calls == 0, "NULL document does not invoke global before hooks", NULL);
+    zebkit_pdf_hook_remove(h);
 }
 
 static void test_forms_and_pages(void) {
@@ -796,5 +932,6 @@ int main(void) {
 
     test_forms_and_pages();
     test_redaction();
+    test_safety_and_cache();
     return summary();
 }

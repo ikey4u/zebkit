@@ -53,10 +53,17 @@ Hooks HooksFor(HookType type, zebkit_pdf* pdf, const std::string& key);
 // Whether any is registered: what spares a document with no hooks the JSON.
 bool AnyHooks();
 bool HasEventHooks(zebkit_pdf* pdf, const char* event, bool before);
+bool HasOpenHook();
 
 // Runs the "before" hooks of @event over @operation (which gets "event" and may
 // be replaced). False, with *@error, when one refuses or closes the document.
-bool RunBefore(zebkit_pdf* pdf, const char* event, base::DictValue& operation, char** error);
+// When @ran_exact_global is provided, it is set to true iff at least one
+// non-removed global hook registered specifically for @event ran and continued.
+bool RunBefore(zebkit_pdf* pdf,
+               const char* event,
+               base::DictValue& operation,
+               char** error,
+               bool* ran_exact_global = nullptr);
 void RunAfter(zebkit_pdf* pdf, const char* event, base::DictValue operation);
 
 // A document's hooks go with it.

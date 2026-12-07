@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <map>
@@ -251,14 +252,69 @@ struct Rotation {
   }
 };
 
+ByteString BlendModeOf(const CPDF_Dictionary& dict) {
+  const ByteString direct = dict.GetNameFor("BM");
+  if (!direct.IsEmpty())
+    return direct;
+  RetainPtr<const CPDF_Dictionary> ap = dict.GetDictFor("AP");
+  if (!ap)
+    return ByteString();
+  RetainPtr<const CPDF_Stream> stream = ap->GetStreamFor("N");
+  if (!stream) {
+    RetainPtr<const CPDF_Dictionary> states = ap->GetDictFor("N");
+    const ByteString state = dict.GetNameFor("AS");
+    if (states && !state.IsEmpty())
+      stream = states->GetStreamFor(state.AsStringView());
+  }
+  RetainPtr<const CPDF_Dictionary> stream_dict =
+      stream ? stream->GetDict() : nullptr;
+  RetainPtr<const CPDF_Dictionary> resources =
+      stream_dict ? stream_dict->GetDictFor("Resources") : nullptr;
+  RetainPtr<const CPDF_Dictionary> states =
+      resources ? resources->GetDictFor("ExtGState") : nullptr;
+  if (!states)
+    return ByteString();
+  ByteString fallback;
+  CPDF_DictionaryLocker locker(states);
+  for (const auto& [key, item] : locker) {
+    RetainPtr<const CPDF_Object> obj = item ? item->GetDirect() : nullptr;
+    const CPDF_Dictionary* gs = obj ? obj->AsDictionary() : nullptr;
+    if (!gs)
+      continue;
+    ByteString bm = gs->GetNameFor("BM");
+    if (bm.IsEmpty()) {
+      if (RetainPtr<const CPDF_Array> arr = gs->GetArrayFor("BM")) {
+        for (size_t i = 0; i < arr->size(); ++i) {
+          const ByteString candidate = arr->GetByteStringAt(i);
+          if (candidate.IsEmpty())
+            continue;
+          if (candidate != "Normal") {
+            bm = candidate;
+            break;
+          }
+          if (bm.IsEmpty())
+            bm = candidate;
+        }
+      }
+    }
+    if (bm.IsEmpty())
+      continue;
+    if (bm != "Normal")
+      return bm;
+    if (fallback.IsEmpty())
+      fallback = bm;
+  }
+  return fallback;
+}
+
 // What every generated appearance starts with: the opacity and the blend.
 void WriteState(CPDF_Document* document,
                 const CPDF_Dictionary& annot,
+                const ByteString& blend,
                 std::string& out,
                 Resources& resources) {
   const double opacity =
       annot.KeyExist("CA") ? std::clamp<double>(annot.GetFloatFor("CA"), 0, 1) : 1;
-  const ByteString blend = annot.GetByteStringFor("BM");
   if (opacity >= 1 && (blend.IsEmpty() || blend == "Normal"))
     return;
   auto state = document->New<CPDF_Dictionary>();
@@ -567,7 +623,9 @@ void ParseDefaultAppearance(const ByteString& da, TextStyle* style, std::optiona
       style->family.clear();
       const std::string& name = tokens[i - 2];
       for (size_t k = 1; k < name.size(); ++k) {
-        if (name[k] == '#' && k + 2 < name.size()) {
+        if (name[k] == '#' && k + 2 < name.size() &&
+            std::isxdigit(static_cast<unsigned char>(name[k + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(name[k + 2]))) {
           style->family.push_back(static_cast<char>(strtol(name.substr(k + 1, 2).c_str(), nullptr, 16)));
           k += 2;
         } else {
@@ -1673,7 +1731,7 @@ bool GenerateRedact(Generator& g) {
   const double width = std::max(BorderWidth(dict, 1), 0.5);
   StrokeColor(g.out, stroke);
   Num(g.out, width);
-  g.out += "w\n";
+  g.out += "w\n" + DashOperator(dict);
   RetainPtr<const CPDF_Array> quads = dict.GetArrayFor("QuadPoints");
   if (quads && quads->size() >= 8) {
     for (size_t i = 0; i + 7 < quads->size(); i += 8) {
@@ -1690,6 +1748,7 @@ bool GenerateRedact(Generator& g) {
         for (double y : {y1, y2, y3, y4})
           g.bounds.Add(x, y);
     }
+    g.bounds.Inflate(width / 2);
   } else {
     const double inset = width / 2;
     const double w = std::max(given.width() - width, 0.0);
@@ -1703,9 +1762,11 @@ bool GenerateRedact(Generator& g) {
   return true;
 }
 
-// After PDFium's own generator: the annotation's /BM into its state.
-void ApplyBlend(CPDF_Dictionary& dict) {
-  const ByteString blend = dict.GetByteStringFor("BM");
+// After PDFium's own generator: the annotation's /BM (or prior ExtGState blend)
+// into its state.
+void ApplyBlend(CPDF_Dictionary& dict, const ByteString& inherited_blend) {
+  const ByteString blend =
+      !dict.GetByteStringFor("BM").IsEmpty() ? dict.GetByteStringFor("BM") : inherited_blend;
   if (blend.IsEmpty())
     return;
   RetainPtr<CPDF_Dictionary> ap = dict.GetMutableDictFor("AP");
@@ -1724,9 +1785,12 @@ void ApplyBlend(CPDF_Dictionary& dict) {
 }
 
 // What RegenerateAppearance() does for types PDFium draws.
-void RegenerateByPdfium(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, CPDF_Dictionary& dict) {
+void RegenerateByPdfium(FPDF_DOCUMENT document,
+                        FPDF_ANNOTATION annot,
+                        CPDF_Dictionary& dict,
+                        const ByteString& blend) {
   RegenerateAppearance(document, annot);
-  ApplyBlend(dict);
+  ApplyBlend(dict, blend);
 }
 
 }  // namespace
@@ -1786,8 +1850,9 @@ bool GenerateAppearance(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, Appearanc
     return false;
   if (dict->KeyExist(kOwnKey))
     return false;
+  const ByteString blend = BlendModeOf(*dict);
   Generator g(pdf, dict.Get(), fonts);
-  WriteState(pdf, *dict, g.out, g.resources);
+  WriteState(pdf, *dict, blend, g.out, g.resources);
   const FPDF_ANNOTATION_SUBTYPE subtype = FPDFAnnot_GetSubtype(annot);
   switch (subtype) {
     case FPDF_ANNOT_LINE:
@@ -1812,7 +1877,7 @@ bool GenerateAppearance(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, Appearanc
     case FPDF_ANNOT_REDACT:
       return GenerateRedact(g);
     default:
-      RegenerateByPdfium(document, annot, *dict);
+      RegenerateByPdfium(document, annot, *dict, blend);
       return true;
   }
 }
@@ -1975,7 +2040,8 @@ bool SetCanvasAppearance(FPDF_DOCUMENT document,
   const Box given = GivenBox(*dict);
   Resources resources;
   std::string out;
-  WriteState(pdf, *dict, out, resources);
+  const ByteString blend = BlendModeOf(*dict);
+  WriteState(pdf, *dict, blend, out, resources);
   const double rotation = RotationOf(*dict);
   Rotation r(rotation, given);
   Bounds bounds;
@@ -2043,7 +2109,8 @@ bool SetPageAppearance(FPDF_DOCUMENT document,
         source_box.height() > 0) {
       Resources resources;
       std::string out;
-      WriteState(pdf, *dict, out, resources);
+      const ByteString blend = BlendModeOf(*dict);
+  WriteState(pdf, *dict, blend, out, resources);
       const double rotation = RotationOf(*dict);
       Rotation r(rotation, given);
       Bounds bounds;

@@ -147,4 +147,53 @@ fn hooks_refuse_change_and_undo() {
     assert_eq!(document.filter_input("ink", "[[9,9]]", None).unwrap(), "[[1.0,2.0]]");
     assert_eq!(pdf::filter_input("[[12,18]]", Some(r#"{"snapGrid":10}"#)).unwrap(), "[[10.0,20.0]]");
     assert!(pdf::filter_input("[[1]]", None).is_err());
+
+    let mut clean_doc = Document::open(PAGE, None).unwrap();
+    let saved_no_sec = clean_doc.save_with(false, true).unwrap();
+    assert!(Document::open(&saved_no_sec, None).is_ok());
+
+    let mut kw_doc = Document::open(PAGE, None).unwrap();
+    let kw_hook = pdf::hook_kind_with(
+        Some(&kw_doc),
+        pdf::KindWith {
+            name: "Rust_Checked",
+            prefix: "Rust_",
+            subtype: None,
+            schema: None,
+            draw: |canvas: &mut Canvas, _annot: &str, width: f64, height: f64| {
+                canvas.set_fill_color(0x0000ffff);
+                canvas.rect(0.0, 0.0, width, height);
+                canvas.fill(false);
+                true
+            },
+            check: Some(|data: &str| {
+                if data.contains("bad") {
+                    Some("bad custom data".to_string())
+                } else {
+                    None
+                }
+            }),
+            hit_test: Some(|_annot: &str, x: f64, _y: f64| x < 120.0),
+        },
+    )
+    .unwrap();
+    let err = kw_doc
+        .add_annotation(0, r#"{"type":"Rust_Checked","rect":[100,100,140,140],"data":{"v":"bad"}}"#)
+        .unwrap_err();
+    assert!(err.message().contains("bad custom data"));
+    let ok_idx = kw_doc
+        .add_annotation(0, r#"{"type":"Rust_Checked","rect":[100,100,140,140],"data":{"v":"good"}}"#)
+        .unwrap();
+    assert_eq!(kw_doc.annotation_at(0, 110.0, 110.0, 0.0).unwrap(), Some(ok_idx));
+    assert_eq!(kw_doc.annotation_at(0, 130.0, 110.0, 0.0).unwrap(), None);
+    assert!(kw_hook.remove());
+
+    let bad_img = zebkit::services::Image {
+        width: u32::MAX,
+        height: u32::MAX,
+        rgba: Vec::new().into(),
+    };
+    let overflow_err =
+        zebkit::services::encode_image(zebkit::services::ImageFormat::Png, &bad_img, 0).unwrap_err();
+    assert!(overflow_err.message().contains("overflow"));
 }

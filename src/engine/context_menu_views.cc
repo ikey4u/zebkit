@@ -79,7 +79,13 @@ class ContextMenuRun : public ui::SimpleMenuModel::Delegate {
 bool PresentNativeMenu(zebkit_view* view, content::RenderFrameHost* frame, const gfx::Point& point,
                        std::vector<ContextMenuEntry> entries, base::OnceCallback<void(std::string)> chosen) {
   Window* window = view->window();
-  views::Widget* widget = window ? views::Widget::GetWidgetForNativeWindow(window->native_window()) : nullptr;
+  views::Widget* widget =
+      view->web_contents()
+          ? views::Widget::GetTopLevelWidgetForNativeView(
+                view->web_contents()->GetNativeView())
+          : nullptr;
+  if (!widget && window)
+    widget = views::Widget::GetWidgetForNativeWindow(window->native_window());
   content::RenderWidgetHostView* host = frame->GetView();
   if (!widget || !host || entries.empty())
     return false;

@@ -203,6 +203,54 @@ impl View {
         }
     }
 
+    /// Reparents this view into a host native window/view handle (`ZEBKIT_EMBED_NATIVE`).
+    pub fn embed_attach_native(
+        &self,
+        native_parent: usize,
+        layout: Option<&EmbedLayout>,
+    ) -> Result<(), Error> {
+        let raw = self.raw().ok_or_else(|| Error::new("the view is closed"))?;
+        let target = sys::zebkit_embed_target {
+            struct_size: std::mem::size_of::<sys::zebkit_embed_target>() as u32,
+            mode: sys::ZEBKIT_EMBED_NATIVE,
+            parent: std::ptr::null_mut(),
+            frame_name: std::ptr::null(),
+            native_parent,
+            initial: layout.map(EmbedLayout::to_raw).unwrap_or_default(),
+        };
+        let mut error = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::zebkit_embed_attach(raw, &target, None, std::ptr::null_mut(), &mut error)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(unsafe { crate::take_error(error, "embed attach native refused") })
+        }
+    }
+
+    /// Configures an off-screen view for GPU surface embedding (`ZEBKIT_EMBED_SURFACE`).
+    pub fn embed_attach_surface(&self, layout: Option<&EmbedLayout>) -> Result<(), Error> {
+        let raw = self.raw().ok_or_else(|| Error::new("the view is closed"))?;
+        let target = sys::zebkit_embed_target {
+            struct_size: std::mem::size_of::<sys::zebkit_embed_target>() as u32,
+            mode: sys::ZEBKIT_EMBED_SURFACE,
+            parent: std::ptr::null_mut(),
+            frame_name: std::ptr::null(),
+            native_parent: 0,
+            initial: layout.map(EmbedLayout::to_raw).unwrap_or_default(),
+        };
+        let mut error = std::ptr::null_mut();
+        let ok = unsafe {
+            sys::zebkit_embed_attach(raw, &target, None, std::ptr::null_mut(), &mut error)
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(unsafe { crate::take_error(error, "embed attach surface refused") })
+        }
+    }
+
     /// Detaches this view from its embedding host.
     pub fn embed_detach(&self, restore_window: bool) -> Result<(), Error> {
         let raw = self.raw().ok_or_else(|| Error::new("the view is closed"))?;

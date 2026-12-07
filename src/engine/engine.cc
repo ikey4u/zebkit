@@ -1359,7 +1359,7 @@ void FocusWindow(Window* window) {
 void SetWindowSizeLimits(Window* window,
                          const gfx::Size& minimum,
                          bool resizable) {
-  PlatformFor(window->kind())->SetSizeLimits(window, minimum, resizable);
+  window->SetSizeLimits(minimum, resizable);
 }
 
 namespace {

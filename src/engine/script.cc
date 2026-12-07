@@ -274,7 +274,26 @@ constexpr char kBootstrap[] = R"js((function (native) {
     // The view as a window of its own: limits, place, visibility, title.
     get targetId() { return this.#more('target-id'); }
     setSizeLimits(minWidth, minHeight, resizable = true) { this.#more('size-limits', minWidth, minHeight, !!resizable); }
-    attach(parent, x, y, width, height) { this.#more('attach', parent.#id, x, y, width, height); }
+    attach(parent, x, y, width, height) { return this.#more('attach', parent.#id, x, y, width, height); }
+    embedAttach(target) {
+      if (!target || typeof target !== 'object')
+        throw new TypeError('embedAttach() takes a target object');
+      const parent = target.parent != null ? viewId(target.parent) : 0;
+      const nativeParent =
+          typeof target.nativeParent === 'bigint' ? String(target.nativeParent)
+          : target.nativeParent != null ? target.nativeParent
+          : typeof target.native_parent === 'bigint' ? String(target.native_parent)
+          : target.native_parent;
+      return this.#more('embed-attach', target.mode, parent,
+                        target.frameName ?? target.frame_name ?? null,
+                        nativeParent ?? null, target.initial ?? null);
+    }
+    embedDetach(restoreWindow = true) { return this.#more('embed-detach', !!restoreWindow); }
+    embedUpdate(layout) { return this.#more('embed-update', layout ?? {}); }
+    embedSetHitExclusions(rects) { return this.#more('embed-hit-exclusions', rects); }
+    embedBeginBatch() { this.#more('embed-begin-batch'); }
+    embedEndBatch() { this.#more('embed-end-batch'); }
+    get embedState() { return this.#more('embed-state'); }
     setBounds(x, y, width, height) { this.#more('bounds', x, y, width, height); }
     setVisible(visible) { this.#more('visible', !!visible); }
     // A window of the application's: an X11 window id, an NSView*, an HWND,
@@ -606,6 +625,23 @@ constexpr char kBootstrap[] = R"js((function (native) {
     Context,
     DRAG,
     MODIFIERS,
+    EMBED: Object.freeze({NONE: 0, FRAME: 1, UNDERLAY: 2, OVERLAY: 3, NATIVE: 4, SURFACE: 5}),
+    EMBED_CAP: Object.freeze({
+      SUPPORTED: 1,
+      REPARENT: 2,
+      DOM_COMPOSITING: 4,
+      CLIP_ROUNDED: 8,
+      ZERO_COPY_GPU: 16,
+    }),
+    EMBED_LAYOUT: Object.freeze({
+      BOUNDS: 1,
+      CLIP: 2,
+      CORNER_RADII: 4,
+      VISIBLE: 8,
+      Z_INDEX: 16,
+      SCALE: 32,
+    }),
+    embedCapabilities: (mode) => native.more('embed-capabilities', mode),
     // CDP, as Chrome serves it (zebkit_cdp_listen): the port, 0 for any.
     cdp: Object.freeze({
       listen: (address = '127.0.0.1', port = 0) => native.more('cdp-listen', address == null ? null : String(address), port),
@@ -1109,8 +1145,16 @@ struct zebkit_script {
 
   std::map<int, Timer> timers_;
   int next_timer_ = 1;
+  struct Finished {
+    base::WeakPtr<zebkit_script> script;
+    zebkit_result_func func;
+    void* data;
+    bool as_module;
+    int id;
+  };
   std::map<int, Pending> pending_;
   int next_pending_ = 1;
+  std::map<Finished*, std::unique_ptr<Finished>> finished_;
   std::map<int, ViewEntry> views_;
   int next_view_ = 1;
 
@@ -1289,6 +1333,7 @@ zebkit_script::~zebkit_script() {
   }
   isolate_tasks_->set_isolate(nullptr);
   holder_.reset();
+  finished_.clear();
 }
 
 void zebkit_script::SetMethod(v8::Local<v8::Object> object,
@@ -2084,6 +2129,185 @@ void zebkit_script::Deliver(const std::string& key, std::vector<v8::Local<v8::Va
   CallFunction(it->second.Get(isolate()), std::move(args));
 }
 
+std::optional<zebkit_embed_mode> ParseEmbedMode(v8::Isolate* isolate,
+                                              v8::Local<v8::Value> value) {
+  if (value->IsInt32()) {
+    const int mode = value.As<v8::Int32>()->Value();
+    if (mode >= ZEBKIT_EMBED_NONE && mode <= ZEBKIT_EMBED_SURFACE)
+      return static_cast<zebkit_embed_mode>(mode);
+    return std::nullopt;
+  }
+  if (value->IsString()) {
+    const std::string name = Utf8(isolate, value);
+    if (name == "none") return ZEBKIT_EMBED_NONE;
+    if (name == "frame") return ZEBKIT_EMBED_FRAME;
+    if (name == "underlay") return ZEBKIT_EMBED_UNDERLAY;
+    if (name == "overlay") return ZEBKIT_EMBED_OVERLAY;
+    if (name == "native") return ZEBKIT_EMBED_NATIVE;
+    if (name == "surface") return ZEBKIT_EMBED_SURFACE;
+  }
+  return std::nullopt;
+}
+
+bool ParseEmbedRect(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Value> value,
+                    zebkit_rect* out,
+                    std::string* error) {
+  auto finite_int = [&](v8::Local<v8::Value> v, int32_t* dst) -> bool {
+    if (v.IsEmpty() || !v->IsNumber())
+      return false;
+    const double d = v.As<v8::Number>()->Value();
+    if (!std::isfinite(d) || d < std::numeric_limits<int32_t>::min() ||
+        d > std::numeric_limits<int32_t>::max()) {
+      return false;
+    }
+    *dst = static_cast<int32_t>(d);
+    return true;
+  };
+  if (value->IsArray()) {
+    v8::Local<v8::Array> arr = value.As<v8::Array>();
+    if (arr->Length() < 4) {
+      *error = "rect array must have 4 elements";
+      return false;
+    }
+    v8::Local<v8::Value> v0, v1, v2, v3;
+    if (!arr->Get(context, 0).ToLocal(&v0) || !arr->Get(context, 1).ToLocal(&v1) ||
+        !arr->Get(context, 2).ToLocal(&v2) || !arr->Get(context, 3).ToLocal(&v3) ||
+        !finite_int(v0, &out->x) || !finite_int(v1, &out->y) ||
+        !finite_int(v2, &out->width) || !finite_int(v3, &out->height)) {
+      *error = "rect elements must be finite integers";
+      return false;
+    }
+    return true;
+  }
+  if (value->IsObject() && !value->IsNull()) {
+    v8::Local<v8::Object> obj = value.As<v8::Object>();
+    auto field = [&](const char* key, int32_t* dst) -> bool {
+      v8::Local<v8::Value> v;
+      return obj->Get(context, String8(isolate, key)).ToLocal(&v) &&
+             finite_int(v, dst);
+    };
+    if (!field("x", &out->x) || !field("y", &out->y) ||
+        !field("width", &out->width) || !field("height", &out->height)) {
+      *error = "rect object requires finite numeric x, y, width, height";
+      return false;
+    }
+    return true;
+  }
+  *error = "rect must be [x, y, width, height] or {x, y, width, height}";
+  return false;
+}
+
+bool ParseEmbedLayout(v8::Isolate* isolate,
+                      v8::Local<v8::Context> context,
+                      v8::Local<v8::Value> value,
+                      zebkit_embed_layout* out,
+                      std::string* error) {
+  *out = {};
+  out->struct_size = sizeof(zebkit_embed_layout);
+  if (value.IsEmpty() || value->IsNullOrUndefined())
+    return true;
+  if (!value->IsObject() || value->IsArray()) {
+    *error = "embed layout must be an object";
+    return false;
+  }
+  v8::Local<v8::Object> obj = value.As<v8::Object>();
+  auto get_opt = [&](const char* key, v8::Local<v8::Value>* dst) -> bool {
+    v8::Maybe<bool> has = obj->Has(context, String8(isolate, key));
+    if (has.IsNothing() || !has.FromJust())
+      return false;
+    v8::Local<v8::Value> v;
+    if (!obj->Get(context, String8(isolate, key)).ToLocal(&v) ||
+        v->IsUndefined() || v->IsNull()) {
+      return false;
+    }
+    *dst = v;
+    return true;
+  };
+  v8::Local<v8::Value> v;
+  if (get_opt("bounds", &v)) {
+    if (!ParseEmbedRect(isolate, context, v, &out->bounds, error))
+      return false;
+    out->mask |= ZEBKIT_EMBED_LAYOUT_BOUNDS;
+  }
+  if (get_opt("clip", &v)) {
+    if (!ParseEmbedRect(isolate, context, v, &out->clip, error))
+      return false;
+    out->mask |= ZEBKIT_EMBED_LAYOUT_CLIP;
+  }
+  if (get_opt("cornerRadii", &v) || get_opt("corner_radii", &v)) {
+    if (v->IsNumber()) {
+      const double r = v.As<v8::Number>()->Value();
+      if (!std::isfinite(r) || r < 0) {
+        *error = "cornerRadii must be finite and non-negative";
+        return false;
+      }
+      for (int i = 0; i < 4; ++i)
+        out->corner_radii[i] = static_cast<float>(r);
+    } else if (v->IsArray()) {
+      v8::Local<v8::Array> arr = v.As<v8::Array>();
+      if (arr->Length() != 4) {
+        *error = "cornerRadii array must have 4 elements";
+        return false;
+      }
+      for (uint32_t i = 0; i < 4; ++i) {
+        v8::Local<v8::Value> item;
+        if (!arr->Get(context, i).ToLocal(&item) || !item->IsNumber()) {
+          *error = "cornerRadii entries must be finite numbers";
+          return false;
+        }
+        const double r = item.As<v8::Number>()->Value();
+        if (!std::isfinite(r) || r < 0) {
+          *error = "cornerRadii entries must be finite and non-negative";
+          return false;
+        }
+        out->corner_radii[i] = static_cast<float>(r);
+      }
+    } else {
+      *error = "cornerRadii must be a number or 4-element array";
+      return false;
+    }
+    out->mask |= ZEBKIT_EMBED_LAYOUT_CORNER_RADII;
+  }
+  if (get_opt("visible", &v)) {
+    if (!v->IsBoolean()) {
+      *error = "visible must be a boolean";
+      return false;
+    }
+    out->visible = v->BooleanValue(isolate);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_VISIBLE;
+  }
+  if (get_opt("zIndex", &v) || get_opt("z_index", &v)) {
+    if (!v->IsNumber()) {
+      *error = "zIndex must be a finite integer";
+      return false;
+    }
+    const double z = v.As<v8::Number>()->Value();
+    if (!std::isfinite(z) || z < std::numeric_limits<int32_t>::min() ||
+        z > std::numeric_limits<int32_t>::max()) {
+      *error = "zIndex must be a 32-bit integer";
+      return false;
+    }
+    out->z_index = static_cast<int32_t>(z);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_Z_INDEX;
+  }
+  if (get_opt("scale", &v)) {
+    if (!v->IsNumber()) {
+      *error = "scale must be a finite number";
+      return false;
+    }
+    const double s = v.As<v8::Number>()->Value();
+    if (!std::isfinite(s) || s <= 0) {
+      *error = "scale must be a positive finite number";
+      return false;
+    }
+    out->scale = static_cast<float>(s);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_SCALE;
+  }
+  return true;
+}
+
 void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   v8::Isolate* isolate = info.GetIsolate();
@@ -2134,6 +2358,13 @@ void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
 
   if (kind == "is-headless") {
     info.GetReturnValue().Set(zebkit_is_headless());
+  } else if (kind == "embed-capabilities") {
+    std::optional<zebkit_embed_mode> mode = ParseEmbedMode(isolate, info[1]);
+    if (!mode) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid embed mode")));
+      return;
+    }
+    info.GetReturnValue().Set(static_cast<uint32_t>(zebkit_embed_capabilities(*mode)));
   } else if (kind == "context-new") {
     zebkit_context* made = zebkit_context_new();
     if (!made)
@@ -2601,7 +2832,7 @@ void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
       isolate->ThrowException(v8::Exception::Error(String8(isolate, "the parent view is closed")));
       return;
     }
-    zebkit_view_attach(view, parent->second.view, integer(3), integer(4), integer(5), integer(6));
+    info.GetReturnValue().Set(zebkit_view_attach(view, parent->second.view, integer(3), integer(4), integer(5), integer(6)));
   } else if (kind == "bounds") {
     zebkit_view_set_bounds(view, integer(2), integer(3), integer(4), integer(5));
   } else if (kind == "visible") {
@@ -2623,28 +2854,72 @@ void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
     info.GetReturnValue().Set(true);
   } else if (kind == "detach-native") {
     info.GetReturnValue().Set(zebkit_view_detach_native(view));
-  } else if (kind == "embed-capabilities") {
-    info.GetReturnValue().Set(static_cast<uint32_t>(
-        zebkit_embed_capabilities(static_cast<zebkit_embed_mode>(integer(2)))));
   } else if (kind == "embed-attach") {
+    // (mode, parentId, frameName, nativeParent, initialLayout)
+    std::optional<zebkit_embed_mode> mode = ParseEmbedMode(isolate, info[2]);
+    if (!mode) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid embed mode")));
+      return;
+    }
     zebkit_embed_target target{};
     target.struct_size = sizeof(zebkit_embed_target);
-    target.mode = static_cast<zebkit_embed_mode>(integer(2));
+    target.mode = *mode;
     if (info[3]->IsInt32()) {
-      auto parent = self->views_.find(info[3].As<v8::Int32>()->Value());
-      if (parent != self->views_.end())
+      const int parent_id = info[3].As<v8::Int32>()->Value();
+      if (parent_id != 0) {
+        auto parent = self->views_.find(parent_id);
+        if (parent == self->views_.end() || !parent->second.view) {
+          isolate->ThrowException(v8::Exception::Error(String8(isolate, "the parent view is closed")));
+          return;
+        }
         target.parent = parent->second.view;
+      }
+    } else if (!info[3]->IsUndefined() && !info[3]->IsNull()) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid parent view")));
+      return;
     }
-    std::string frame_name = info[4]->IsString() ? text(4) : std::string();
-    if (!frame_name.empty())
+    std::string frame_name;
+    if (info[4]->IsString()) {
+      frame_name = text(4);
       target.frame_name = frame_name.c_str();
+    }
+    if (info[5]->IsString()) {
+      uint64_t handle = 0;
+      if (!base::StringToUint64(text(5), &handle)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid nativeParent handle")));
+        return;
+      }
+      target.native_parent = static_cast<uintptr_t>(handle);
+    } else if (info[5]->IsNumber()) {
+      const double handle = number(5);
+      if (!std::isfinite(handle) || handle < 0) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid nativeParent handle")));
+        return;
+      }
+      target.native_parent = static_cast<uintptr_t>(handle);
+    }
+    std::string layout_error;
+    if (!ParseEmbedLayout(isolate, context, info[6], &target.initial, &layout_error)) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, layout_error)));
+      return;
+    }
+    PendingCall* pending = promise();
+    auto on_ready = [](zebkit_view*, bool ok, const char* reason, void* data) {
+      std::unique_ptr<PendingCall> call(static_cast<PendingCall*>(data));
+      if (!call->script)
+        return;
+      call->script->Settle(
+          call->id, ok,
+          ok ? base::Value(true) : base::Value(reason ? reason : "embed attach failed"));
+    };
     char* error = nullptr;
-    if (!zebkit_embed_attach(view, &target, nullptr, nullptr, &error)) {
-      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed attach refused")));
+    if (!zebkit_embed_attach(view, &target, on_ready, pending, &error)) {
+      const int id = pending->id;
+      delete pending;
+      self->Settle(id, false, base::Value(error ? error : "embed attach refused"));
       zebkit_free(error);
       return;
     }
-    info.GetReturnValue().Set(true);
   } else if (kind == "embed-detach") {
     char* error = nullptr;
     if (!zebkit_embed_detach(view, flag(2), &error)) {
@@ -2656,8 +2931,16 @@ void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
   } else if (kind == "embed-update") {
     zebkit_embed_layout layout{};
     layout.struct_size = sizeof(zebkit_embed_layout);
-    layout.mask = static_cast<uint32_t>(integer(2));
-    layout.bounds = {integer(3), integer(4), integer(5), integer(6)};
+    if (info[2]->IsNumber()) {
+      layout.mask = static_cast<uint32_t>(integer(2));
+      layout.bounds = {integer(3), integer(4), integer(5), integer(6)};
+    } else {
+      std::string layout_error;
+      if (!ParseEmbedLayout(isolate, context, info[2], &layout, &layout_error)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, layout_error)));
+        return;
+      }
+    }
     char* error = nullptr;
     if (!zebkit_embed_update(view, &layout, &error)) {
       isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed update refused")));
@@ -2666,22 +2949,24 @@ void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
     info.GetReturnValue().Set(true);
   } else if (kind == "embed-hit-exclusions") {
+    if (!info[2]->IsArray()) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "hit exclusions must be an array")));
+      return;
+    }
     std::vector<zebkit_rect> rects;
-    if (info[2]->IsArray()) {
-      v8::Local<v8::Array> arr = info[2].As<v8::Array>();
-      for (uint32_t i = 0; i < arr->Length(); ++i) {
-        v8::Local<v8::Value> item;
-        if (!arr->Get(context, i).ToLocal(&item) || !item->IsArray())
-          continue;
-        v8::Local<v8::Array> r = item.As<v8::Array>();
-        if (r->Length() < 4)
-          continue;
-        auto gi = [&](uint32_t k) {
-          v8::Local<v8::Value> v;
-          return r->Get(context, k).ToLocal(&v) ? v->Int32Value(context).FromMaybe(0) : 0;
-        };
-        rects.push_back({gi(0), gi(1), gi(2), gi(3)});
+    v8::Local<v8::Array> arr = info[2].As<v8::Array>();
+    rects.reserve(arr->Length());
+    for (uint32_t i = 0; i < arr->Length(); ++i) {
+      v8::Local<v8::Value> item;
+      if (!arr->Get(context, i).ToLocal(&item))
+        return;
+      zebkit_rect r{};
+      std::string rect_error;
+      if (!ParseEmbedRect(isolate, context, item, &r, &rect_error)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, rect_error)));
+        return;
       }
+      rects.push_back(r);
     }
     char* error = nullptr;
     if (!zebkit_embed_set_hit_exclusions(view, rects.data(), rects.size(), &error)) {
@@ -4592,22 +4877,23 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
 
 namespace {
 
-// What zebkit_script_run_module() and zebkit_script_evaluate() wait for.
-struct Finished {
-  base::WeakPtr<zebkit_script> script;
-  zebkit_result_func func;
-  void* data;
-  bool as_module;
-  int id;
-};
-
 }  // namespace
 
 void zebkit_script::Settled(const v8::FunctionCallbackInfo<v8::Value>& info,
                             bool ok) {
-  std::unique_ptr<Finished> done(static_cast<Finished*>(
+  auto* raw = static_cast<Finished*>(
       info.Data().As<v8::External>()->Value(
-          v8::kExternalPointerTypeTagDefault)));
+          v8::kExternalPointerTypeTagDefault));
+  std::unique_ptr<Finished> done;
+  if (raw && raw->script) {
+    zebkit_script* owner = raw->script.get();
+    if (auto it = owner->finished_.find(raw); it != owner->finished_.end()) {
+      done = std::move(it->second);
+      owner->finished_.erase(it);
+    }
+  }
+  if (!done)
+    return;
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   std::string json = "null";
@@ -4641,8 +4927,10 @@ void zebkit_script::Finish(zebkit_result_func func,
   // Held until the result settles: a module's evaluation is a promise.
   v8::Local<v8::Promise> held;
   const int id = NewPromise(&held);
-  auto* done =
-      new Finished{weak_factory_.GetWeakPtr(), func, data, as_module, id};
+  auto owned = std::make_unique<Finished>(
+      Finished{weak_factory_.GetWeakPtr(), func, data, as_module, id});
+  Finished* done = owned.get();
+  finished_[done] = std::move(owned);
   v8::Local<v8::External> external =
       v8::External::New(isolate(), done, v8::kExternalPointerTypeTagDefault);
   v8::Local<v8::Promise::Resolver> resolver =

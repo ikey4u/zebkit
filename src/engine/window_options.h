@@ -60,6 +60,9 @@ struct WindowOptions {
   bool visible_on_all_workspaces = false;
   bool shadow = true;
   std::optional<gfx::Point> position;  // Screen DIPs.
+  // True only when the current update/creation explicitly specified x/y so
+  // unrelated runtime option updates do not snap a user-moved window back.
+  bool position_specified = false;
   std::optional<std::u16string> title;
   int controls_height = 0;  // 0: the system's.
   std::optional<SkColor> controls_color, symbol_color;

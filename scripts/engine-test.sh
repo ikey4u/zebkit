@@ -824,7 +824,7 @@ for log_mode in none file; do
         ZEBKIT_TEST_LOG_MODE="$log_mode" python3 "$tests/startup_settings_python.py"
 done
 # The tests in a window of a private X server.
-x11_tests=(library-page-x11 responsiveness-x11 native-parent mixed-views mixed-views-scaled native-window-x11 native-window-javascript sign-in-x11 input-method-x11 js-dialogs-x11 context-menu-x11 menu-state-x11 window-frame-x11 system-holes-window native-parent-python native-parent-rust)
+x11_tests=(library-page-x11 responsiveness-x11 native-parent mixed-views mixed-views-scaled native-window-x11 native-window-javascript sign-in-x11 input-method-x11 js-dialogs-x11 context-menu-x11 menu-state-x11 window-frame-x11 underlay-attach-x11 embed-frame-x11 system-holes-window native-parent-python native-parent-rust)
 if have_program "$bin/native-window"; then
     run native-window "$bin/native-window" --no-sandbox --headless --user-data-dir="$work/profile-native-window"
 fi
@@ -876,6 +876,10 @@ if have_program "$bin/native-parent"; then
                 "${python_run[@]}" "$tests/menu_state.py" --no-sandbox --user-data-dir="$work/profile-menu-x11"
             run window-frame-x11 env -u WAYLAND_DISPLAY DISPLAY=":$xvfb_display" ZEBKIT_DIR="$package" \
                 "${python_run[@]}" "$tests/window_frame.py" --no-sandbox --user-data-dir="$work/profile-window-frame-x11"
+            run underlay-attach-x11 env -u WAYLAND_DISPLAY DISPLAY=":$xvfb_display" ZEBKIT_DIR="$package" \
+                "${python_run[@]}" "$tests/underlay_attach.py" --no-sandbox --user-data-dir="$work/profile-underlay-attach-x11"
+            run embed-frame-x11 env -u WAYLAND_DISPLAY DISPLAY=":$xvfb_display" ZEBKIT_DIR="$package" \
+                "${python_run[@]}" "$tests/embed_frame.py" --no-sandbox --user-data-dir="$work/profile-embed-frame-x11"
             run system-holes-window env -u WAYLAND_DISPLAY DISPLAY=":$xvfb_display" ZEBKIT_DIR="$package" \
                 "${python_run[@]}" "$tests/system_holes.py" --no-sandbox --user-data-dir="$work/profile-holes-window"
             run native-parent-python env -u WAYLAND_DISPLAY DISPLAY=":$xvfb_display" ZEBKIT_DIR="$package" \
@@ -1680,7 +1684,7 @@ run script "$bin/tools/zebkit-js" "${engine_switches[@]}" "$tests/script/app.mjs
 # It ends by itself once idle; ending before its last line is a failure.
 finished script "the script"
 
-run pdf-plugin "$bin/tools/zebkit-js" "${engine_switches[@]}" "$tests/script/pdf_plugin.mjs" "$ahem"
+run pdf-plugin "$bin/tools/zebkit-js" "${engine_switches[@]}" "$tests/script/pdf_plugin.mjs" "$work" "$ahem"
 finished pdf-plugin "the PDF plugin's script"
 
 run ui "$bin/tools/zebkit-js" "${engine_switches[@]}" "$tests/ui/app.mjs"

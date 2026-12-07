@@ -831,8 +831,9 @@ static void test_layers(void) {
     zebkit_pdf *pdf = zebkit_pdf_open(page, sizeof(page) - 1, NULL, NULL);
     int above = zebkit_pdf_hook_layer(pdf, ZEBKIT_PDF_LAYER_ABOVE, layer_above, NULL, NULL);
     shot s = render(pdf, 0);
-    /* Half red over white, half red over the page's blue. */
-    check_text(near_color(at(&s, 55, 55), 255, 128, 128), "a layer above, on white", NULL);
+    /* Half red over white, half red over the page's blue (unpremultiplied blend fidelity). */
+    check_text(near_color(at(&s, 55, 55), 255, 128, 128) &&
+               abs(at(&s, 55, 55)[1] - 127) <= 5, "a layer above, on white (unpremultiplied)", NULL);
     check_text(near_color(at(&s, 75, 75), 128, 0, 128), "and over the content", NULL);
     check_text(near_color(at(&s, 110, 105), 0, 0, 0) && !near_color(at(&s, 110, 125), 0, 0, 0), "text upright, its baseline in page space", NULL);
     done(&s);
@@ -883,6 +884,71 @@ static void test_layers(void) {
     check_text(white(at(&s, 55, 55)), "the hook removed, gone", NULL);
     done(&s);
     zebkit_pdf_close(pdf);
+}
+
+static int below_flatten_calls = 0;
+static void layer_below_flattens(zebkit_canvas *canvas, zebkit_pdf *pdf, int page,
+                                 const zebkit_pdf_layer_info *info, void *data) {
+    (void)canvas; (void)info; (void)data;
+    if (below_flatten_calls++ == 0)
+        zebkit_pdf_flatten(pdf, page, false, NULL);
+}
+
+static void layer_below_closes(zebkit_canvas *canvas, zebkit_pdf *pdf, int page,
+                               const zebkit_pdf_layer_info *info, void *data) {
+    (void)canvas; (void)page; (void)info; (void)data;
+    zebkit_pdf_close(pdf);
+}
+
+static char *count_ocr_calls(zebkit_pdf *pdf, int page, const uint8_t *rgba,
+                             int width, int height, double scale, void *data) {
+    (void)pdf; (void)page; (void)rgba; (void)width; (void)height; (void)scale;
+    int *calls = data;
+    (*calls)++;
+    return zebkit_pdf_string("[{\"text\":\"ocr hit\",\"box\":[10,10,80,20]}]");
+}
+
+static void test_layer_reentrancy_and_ocr(void) {
+    /* BELOW layer flattening page triggers Page::Reload safely. */
+    zebkit_pdf *pdf = blank(200, 200);
+    zebkit_pdf_annotation_add(pdf, 0, "{\"type\":\"square\",\"rect\":[40,40,120,120],\"interiorColor\":[0,255,0],\"border\":0}", NULL);
+    below_flatten_calls = 0;
+    int h = zebkit_pdf_hook_layer(pdf, ZEBKIT_PDF_LAYER_BELOW, layer_below_flattens, NULL, NULL);
+    shot s = render(pdf, 0);
+    check_text(s.rgba && below_flatten_calls == 1 && near_color(at(&s, 80, 80), 0, 255, 0),
+               "below layer flatten reloads page cleanly", NULL);
+    done(&s);
+    zebkit_pdf_hook_remove(h);
+    zebkit_pdf_close(pdf);
+
+    /* BELOW layer closing document stops RenderPage cleanly without UAF. */
+    pdf = blank(200, 200);
+    zebkit_pdf_hook_layer(pdf, ZEBKIT_PDF_LAYER_BELOW, layer_below_closes, NULL, NULL);
+    char *error = NULL;
+    int w = 0, ht = 0;
+    uint8_t *pixels = zebkit_pdf_render(pdf, 0, NULL, &w, &ht, &error);
+    check_text(pixels == NULL && error && strstr(error, "closed"),
+               "below layer closing document fails cleanly", error);
+    zebkit_free(pixels);
+    zebkit_free(error);
+
+    /* OCR cache invalidates on redact, flatten, and rotate. */
+    zebkit_pdf *ocr_pdf = blank(200, 200);
+    int ocr_calls = 0;
+    zebkit_pdf_hook_ocr(ocr_pdf, count_ocr_calls, &ocr_calls, NULL);
+    zebkit_free(zebkit_pdf_text(ocr_pdf, 0, NULL));
+    zebkit_free(zebkit_pdf_text(ocr_pdf, 0, NULL));
+    check_text(ocr_calls == 1, "OCR cache avoids repeat calls", NULL);
+    zebkit_pdf_redact(ocr_pdf, 0, "[[150,150,180,180]]", 0, NULL);
+    zebkit_free(zebkit_pdf_text(ocr_pdf, 0, NULL));
+    check_text(ocr_calls == 2, "OCR cache invalidated by redact", NULL);
+    zebkit_pdf_flatten(ocr_pdf, 0, false, NULL);
+    zebkit_free(zebkit_pdf_text(ocr_pdf, 0, NULL));
+    check_text(ocr_calls == 3, "OCR cache invalidated by flatten", NULL);
+    zebkit_pdf_page_rotate(ocr_pdf, 0, 90, NULL);
+    zebkit_free(zebkit_pdf_text(ocr_pdf, 0, NULL));
+    check_text(ocr_calls == 4, "OCR cache invalidated by page_rotate", NULL);
+    zebkit_pdf_close(ocr_pdf);
 }
 
 static zebkit_pdf_trust trust_it(zebkit_pdf *pdf, const char *signature, const uint8_t *contents, size_t size, void *data) {
@@ -1093,6 +1159,7 @@ int main(int argc, char **argv) {
     test_providers();
     test_layers();
     test_other_providers();
+    test_layer_reentrancy_and_ocr();
     free(font_bytes);
     return summary();
 }

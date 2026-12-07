@@ -18,6 +18,7 @@
 
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/json/json_writer.h"
 #include "base/memory/weak_ptr.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
@@ -263,6 +264,10 @@ void Window::SetOverlayRegions(std::vector<gfx::Rect> regions) {
 void Window::WebContentsDestroyed() {
   if (!attached_as_inner_)
     return;
+  if (WebContents* contents = web_contents()) {
+    contents->RemoveUserData(WindowOfContents::UserDataKey());
+    contents->SetDelegate(nullptr);
+  }
   inner_web_contents_ = nullptr;
   Observe(nullptr);
   // Destroy the empty shell Window after WebContentsDestroyed finishes
@@ -754,36 +759,38 @@ void Window::RequestKeyboardLock(WebContents* web_contents, bool esc_key_locked)
 
 void Window::Close() {
   // While attached as an owned inner WebContents, ownership belongs to the
-  // outer WebContents's FrameTreeNode. Ask the outer document to remove the
-  // host <iframe> slot so Chromium destroys the inner WebContents and triggers
-  // Window::WebContentsDestroyed() cleanly.
+  // outer WebContents's FrameTreeNode. GetOuterWebContentsFrame() already returns
+  // the host document's RenderFrameHost that contains the <iframe> slot.
   if (attached_as_inner_ && inner_web_contents_) {
-    if (RenderFrameHost* outer_rfh =
-            inner_web_contents_->GetOuterWebContentsFrame()) {
-      if (RenderFrameHost* parent_rfh = outer_rfh->GetParent()) {
-        if (!inner_frame_name_.empty() && parent_rfh->IsRenderFrameLive()) {
-          // Escape frame name as JSON string literal safely.
-          std::string escaped;
-          escaped.reserve(inner_frame_name_.size() + 2);
-          escaped.push_back('"');
-          for (char c : inner_frame_name_) {
-            if (c == '\\' || c == '"')
-              escaped.push_back('\\');
-            escaped.push_back(c);
-          }
-          escaped.push_back('"');
-          std::u16string js = base::UTF8ToUTF16(
-              "(() => { const n = " + escaped +
-              "; for (const el of document.querySelectorAll('iframe')) { "
-              "if (el.name === n) { el.remove(); break; } } })();");
-          parent_rfh->ExecuteJavaScriptInIsolatedWorld(
-              js, base::NullCallback(),
-              content::ISOLATED_WORLD_ID_CONTENT_END + 1);
-          return;
-        }
-      }
+    if (RenderFrameHost* host_rfh =
+            inner_web_contents_->GetOuterWebContentsFrame();
+        host_rfh && !inner_frame_name_.empty() &&
+        host_rfh->IsRenderFrameLive()) {
+      std::string escaped =
+          base::WriteJson(base::Value(inner_frame_name_)).value_or("\"\"");
+      base::ReplaceSubstringsAfterOffset(&escaped, 0, "\xe2\x80\xa8",
+                                         "\\u2028");
+      base::ReplaceSubstringsAfterOffset(&escaped, 0, "\xe2\x80\xa9",
+                                         "\\u2029");
+      std::u16string js = base::UTF8ToUTF16(
+          "(() => { const n = " + escaped +
+          "; const visit = (root) => { if (!root) return false; "
+          "for (const el of root.querySelectorAll('iframe')) { "
+          "if (el.name === n) { el.remove(); return true; } } "
+          "for (const host of root.querySelectorAll('*')) { "
+          "if (host.shadowRoot && visit(host.shadowRoot)) return true; } "
+          "return false; }; visit(document); })();");
+      host_rfh->ExecuteJavaScriptInIsolatedWorld(
+          js, base::NullCallback(),
+          content::ISOLATED_WORLD_ID_CONTENT_END + 1);
+      return;
     }
-    return;
+    // Parent renderer is gone or frame reference is unavailable: detach from
+    // the inner WebContents before destroying this shell Window so it cannot leak.
+    inner_web_contents_->RemoveUserData(WindowOfContents::UserDataKey());
+    inner_web_contents_->SetDelegate(nullptr);
+    inner_web_contents_ = nullptr;
+    Observe(nullptr);
   }
   // A window owns itself, and goes with its platform's window when it has one.
   if (!platform_->Destroy(this))
@@ -927,12 +934,15 @@ void Window::SetTitle(std::optional<std::u16string> title) {
 }
 
 void WindowPlatform::Activate(Window* window) {
-  window->web_contents()->Focus();
+  if (window->web_contents())
+    window->web_contents()->Focus();
 }
 
 WindowGeometry WindowPlatform::Geometry(Window* window) {
   WindowGeometry geometry;
-  if (auto* view = window->web_contents()->GetRenderWidgetHostView())
+  if (auto* view = window->web_contents()
+                       ? window->web_contents()->GetRenderWidgetHostView()
+                       : nullptr)
     geometry.content = view->GetViewBounds().size();
   geometry.bounds = gfx::Rect(geometry.content);
   return geometry;
@@ -941,6 +951,13 @@ WindowGeometry WindowPlatform::Geometry(Window* window) {
 bool WindowPlatform::PerformAction(Window* window, WindowAction action, std::string* error) {
   *error = std::string("unsupported: ") + WindowActionName(action) + " needs a window of the system's";
   return false;
+}
+
+void Window::SetSizeLimits(const gfx::Size& minimum, bool resizable) {
+  options_.minimum = minimum;
+  options_.resizable = resizable;
+  platform_->SetSizeLimits(this, options_.minimum, options_.resizable);
+  PlatformChanged();
 }
 
 void Window::SetOptions(WindowOptions options) {
@@ -954,15 +971,20 @@ void Window::SetOptions(WindowOptions options) {
   if (title)
     UpdateTitle();
   platform_->OptionsChanged(this);
+  options_.position_specified = false;
   // Where regions come from: the page's, while allowed, or the application's.
   if (source != options_.drag_source || origins != options_.drag_origins) {
-    web_contents()->SetSupportsDraggableRegions(CssRegionsAllowed());
-    if (options_.drag_source != WindowOptions::DragSource::kHost) {
+    if (web_contents())
+      web_contents()->SetSupportsDraggableRegions(CssRegionsAllowed());
+    if (source != options_.drag_source ||
+        options_.drag_source != WindowOptions::DragSource::kHost) {
       drag_regions_.clear();
       platform_->DragRegionsChanged(this);
     }
   }
-  web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->SynchronizeVisualProperties();
+  if (web_contents()) {
+    web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->SynchronizeVisualProperties();
+  }
   PlatformChanged();
 }
 
@@ -1055,6 +1077,8 @@ void Window::PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) {
 }
 
 void Window::UpdateTitlebarArea(const WindowGeometry& geometry) {
+  if (!web_contents())
+    return;
   const gfx::Rect area = options_.frame == WindowOptions::Frame::kOverlay ? geometry.titlebar : gfx::Rect();
   if (area == titlebar_area_)
     return;

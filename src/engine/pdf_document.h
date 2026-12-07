@@ -38,6 +38,7 @@ struct zebkit_pdf {
   };
   std::map<int, CachedPage> page_cache;
   uint64_t page_cache_tick = 0;
+  uint64_t page_cache_generation = 0;
   // How many calls with hooks are running; a hook that closes the document
   // only marks it, and the outermost call ends it.
   int depth = 0;
@@ -60,6 +61,13 @@ void DestroyDocument(zebkit_pdf* pdf);
 // Evicts one cached page (@page_index >= 0) or all cached pages (-1).
 // Must be called while holding PdfiumLock().
 void ClearPageCache(zebkit_pdf* pdf, int page_index = -1);
+
+// Opens a local file on behalf of an authorized page; fails closed unless a
+// global "open" before-hook executes and returns CONTINUE.
+zebkit_pdf* OpenFileForPage(const std::string& path,
+                            const char* password,
+                            const std::string& origin,
+                            char** error);
 
 // Around a call that runs hooks: a hook may close the document, which then
 // goes when the outermost call is done with it. Declared before any lock.

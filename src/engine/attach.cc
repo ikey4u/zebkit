@@ -23,6 +23,8 @@
 #include "third_party/skia/include/core/SkColor.h"
 #include "ui/aura/window.h"
 #include "ui/aura/window_targeter.h"
+#include "ui/color/color_id.h"
+#include "ui/color/color_provider.h"
 #include "ui/events/event.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "zebkit/engine/window.h"
@@ -34,6 +36,7 @@
 #include "ui/views/view_targeter_delegate.h"
 #include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
+#include "ui/views/widget/widget_delegate.h"
 #if BUILDFLAG(IS_LINUX)
 #include "ui/aura/window_tree_host.h"
 #include "ui/linux/linux_ui_delegate.h"
@@ -74,10 +77,30 @@ struct Attached {
   std::unique_ptr<views::ViewTracker> own;
   // True when attached underneath the parent's page (attachedOrder: "below").
   bool below = false;
+  gfx::Rect clip;
+  int32_t z_index = 0;
+  uint64_t order_seq = 0;
 };
+
+uint64_t g_next_order_seq = 0;
 
 std::map<const zebkit_view*, Attached>& AttachedViews() {
   return AttachedViewsOf<Attached>();
+}
+
+struct ParentUnderlayState {
+  bool view_targeter = false;
+  bool aura_targeter = false;
+};
+
+std::map<const zebkit_view*, ParentUnderlayState>& ParentUnderlayStates() {
+  static base::NoDestructor<std::map<const zebkit_view*, ParentUnderlayState>>
+      states;
+  return *states;
+}
+
+SkColor SafeRwhvColor(SkColor color) {
+  return SkColorGetA(color) == SK_AlphaOPAQUE ? color : SK_ColorTRANSPARENT;
 }
 
 struct BatchState {
@@ -94,6 +117,16 @@ views::Widget* WidgetOf(zebkit_view* view) {
   Window* window = view ? view->window() : nullptr;
   return window ? views::Widget::GetWidgetForNativeWindow(window->native_window())
                 : nullptr;
+}
+
+views::View* ContentsContainerOf(views::Widget* widget) {
+  if (!widget)
+    return nullptr;
+  if (widget->widget_delegate()) {
+    if (views::View* contents = widget->widget_delegate()->GetContentsView())
+      return contents;
+  }
+  return widget->GetContentsView();
 }
 
 void ReorderParentIfReady(zebkit_view* parent) {
@@ -135,7 +168,16 @@ bool ShouldPassThroughToUnderlay(zebkit_view* parent, const gfx::Point& point) {
     if (!entry.below || entry.parent.get() != parent)
       continue;
     views::View* host = entry.host ? entry.host->view() : nullptr;
-    if (host && host->GetVisible() && host->bounds().Contains(point))
+    if (!host || !host->GetVisible())
+      continue;
+    gfx::Rect active = host->bounds();
+    if (!entry.clip.IsEmpty()) {
+      gfx::Rect clipped(active.x() + entry.clip.x(),
+                        active.y() + entry.clip.y(),
+                        entry.clip.width(), entry.clip.height());
+      active.Intersect(clipped);
+    }
+    if (active.Contains(point))
       return true;
   }
   return false;
@@ -207,15 +249,105 @@ void EnsureParentUnderlay(zebkit_view* parent, views::View* contents) {
       WebViewShowing(contents, parent->web_contents());
   if (!parent_web_view || !parent_web_view->holder())
     return;
+  ParentUnderlayState& state = ParentUnderlayStates()[parent];
   if (!parent_web_view->targeter()) {
     parent_web_view->SetEventTargeter(std::make_unique<views::ViewTargeter>(
         std::make_unique<UnderlayViewTargeterDelegate>(parent->GetWeakPtr())));
+    state.view_targeter = true;
   }
   aura::Window* container = parent_web_view->holder()->GetNativeViewContainer();
   if (container && !container->targeter()) {
     container->SetEventTargeter(
         std::make_unique<UnderlayPassThroughTargeter>(parent->GetWeakPtr()));
+    state.aura_targeter = true;
   }
+}
+
+void RestoreParentUnderlayIfNone(zebkit_view* parent) {
+  if (!parent)
+    return;
+  if (!parent->window() || !parent->web_contents()) {
+    ParentUnderlayStates().erase(parent);
+    return;
+  }
+  if (HasAttachedBelowWindow(parent->window()))
+    return;
+
+  views::Widget* widget = WidgetOf(parent);
+  views::View* contents = ContentsContainerOf(widget);
+  const std::optional<SkColor>& opt_bg = parent->window()->options().background;
+  parent->web_contents()->SetPageBaseBackgroundColor(opt_bg);
+  const SkColor color = opt_bg.value_or(
+      (widget && widget->GetColorProvider())
+          ? widget->GetColorProvider()->GetColor(ui::kColorWindowBackground)
+          : SK_ColorWHITE);
+  const SkColor rwhv_color = SafeRwhvColor(color);
+  parent->web_contents()->RemoveUserData(
+      views::WebContentsSetBackgroundColor::UserDataKey());
+  views::WebContentsSetBackgroundColor::CreateForWebContentsWithColor(
+      parent->web_contents(), rwhv_color);
+  if (content::RenderWidgetHostView* rwhv =
+          parent->web_contents()->GetRenderWidgetHostView()) {
+    rwhv->SetBackgroundColor(rwhv_color);
+  }
+  if (auto state_it = ParentUnderlayStates().find(parent);
+      state_it != ParentUnderlayStates().end()) {
+    if (contents) {
+      if (views::WebView* parent_web_view =
+              WebViewShowing(contents, parent->web_contents())) {
+        if (state_it->second.view_targeter)
+          parent_web_view->SetEventTargeter(nullptr);
+        if (state_it->second.aura_targeter && parent_web_view->holder()) {
+          if (aura::Window* container =
+                  parent_web_view->holder()->GetNativeViewContainer()) {
+            container->SetEventTargeter(nullptr);
+          }
+        }
+      }
+    }
+    ParentUnderlayStates().erase(state_it);
+  }
+}
+
+void RestackParentChildren(zebkit_view* parent) {
+  if (!parent || !parent->web_contents())
+    return;
+  views::Widget* parent_widget = WidgetOf(parent);
+  views::View* contents = ContentsContainerOf(parent_widget);
+  if (!contents)
+    return;
+  views::WebView* parent_web_view =
+      WebViewShowing(contents, parent->web_contents());
+
+  std::vector<const Attached*> below_entries;
+  std::vector<const Attached*> above_entries;
+  for (const auto& [child, entry] : AttachedViews()) {
+    if (entry.parent.get() != parent || !entry.host || !entry.host->view() ||
+        entry.host->view()->parent() != contents) {
+      continue;
+    }
+    if (entry.below)
+      below_entries.push_back(&entry);
+    else
+      above_entries.push_back(&entry);
+  }
+
+  auto by_order = [](const Attached* a, const Attached* b) {
+    if (a->z_index != b->z_index)
+      return a->z_index < b->z_index;
+    return a->order_seq < b->order_seq;
+  };
+  std::sort(below_entries.begin(), below_entries.end(), by_order);
+  std::sort(above_entries.begin(), above_entries.end(), by_order);
+
+  size_t index = 0;
+  for (const Attached* entry : below_entries)
+    contents->ReorderChildView(entry->host->view(), index++);
+  if (parent_web_view && parent_web_view->parent() == contents)
+    contents->ReorderChildView(parent_web_view, index++);
+  for (const Attached* entry : above_entries)
+    contents->ReorderChildView(entry->host->view(), index++);
+  ReorderParentIfReady(parent);
 }
 
 }  // namespace
@@ -243,14 +375,14 @@ void UpdateAttachedOrder(zebkit_view* view) {
   views::View* contents = host->parent();
   if (!contents)
     return;
+  zebkit_view* parent = it->second.parent.get();
   it->second.below = below;
-  if (below) {
-    contents->ReorderChildView(host, 0);
-    EnsureParentUnderlay(it->second.parent.get(), contents);
-  } else {
-    contents->ReorderChildView(host, contents->children().size() - 1);
-  }
-  ReorderParentIfReady(it->second.parent.get());
+  it->second.order_seq = ++g_next_order_seq;
+  RestackParentChildren(parent);
+  if (below)
+    EnsureParentUnderlay(parent, contents);
+  else
+    RestoreParentUnderlayIfNone(parent);
 }
 
 bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip) {
@@ -260,6 +392,7 @@ bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip) {
   auto* web_view = static_cast<views::WebView*>(it->second.host->view());
   if (!web_view->holder())
     return false;
+  it->second.clip = clip;
   web_view->holder()->SetNativeViewClipRect(clip);
   return true;
 }
@@ -277,6 +410,16 @@ bool SetAttachedCornerRadii(zebkit_view* view,
     return false;
   web_view->holder()->SetNativeViewCornerRadii(
       gfx::RoundedCornersF(tl, tr, br, bl));
+  return true;
+}
+
+bool SetAttachedZIndex(zebkit_view* view, int32_t z_index) {
+  auto it = AttachedViews().find(view);
+  if (it == AttachedViews().end() || !it->second.parent)
+    return false;
+  it->second.z_index = z_index;
+  it->second.order_seq = ++g_next_order_seq;
+  RestackParentChildren(it->second.parent.get());
   return true;
 }
 
@@ -304,20 +447,34 @@ void EndAttachedBatch(zebkit_view* parent) {
   }
 }
 
+void ForgetAttachedBatch(const zebkit_view* parent) {
+  if (!parent)
+    return;
+  BatchStates().erase(parent);
+  ParentUnderlayStates().erase(parent);
+}
+
 bool IsAttachedViewBelow(const zebkit_view* view) {
   auto it = AttachedViews().find(view);
   return it != AttachedViews().end() && it->second.below;
 }
 
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds) {
-  if (!view || !parent || view == parent || !view->web_contents())
+  if (!view || !parent || view == parent || !view->web_contents() ||
+      !parent->web_contents() || !view->window() || !parent->window()) {
     return false;
+  }
+  if (view->offscreen_view_ || parent->offscreen_view_ ||
+      view->window()->is_attached_as_inner() ||
+      parent->window()->is_attached_as_inner() ||
+      AttachedViews().contains(parent)) {
+    return false;
+  }
   views::Widget* parent_widget = WidgetOf(parent);
-  views::View* contents =
-      parent_widget ? parent_widget->GetContentsView() : nullptr;
+  views::View* contents = ContentsContainerOf(parent_widget);
   if (!contents)
     return false;
-  DetachViewNative(view);
+  DetachViewNative(view, /*restore=*/false);
   // Moved from one parent to another: its own window's WebView stays empty.
   std::unique_ptr<views::ViewTracker> own_web_view;
   if (auto it = AttachedViews().find(view); it != AttachedViews().end())
@@ -332,9 +489,8 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
       own_web_view = std::make_unique<views::ViewTracker>(old);
     }
   }
-  const bool below = view->window() &&
-                     view->window()->options().attached_order ==
-                         WindowOptions::AttachedOrder::kBelow;
+  const bool below = view->window()->options().attached_order ==
+                     WindowOptions::AttachedOrder::kBelow;
   auto host = std::make_unique<views::WebView>(
       view->web_contents()->GetBrowserContext());
   // Placed by bounds, whatever the window's layout does.
@@ -351,10 +507,12 @@ bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds)
   attached.host = std::make_unique<views::ViewTracker>(added);
   attached.own = std::move(own_web_view);
   attached.below = below;
-  if (below) {
+  attached.clip = gfx::Rect();
+  attached.z_index = 0;
+  attached.order_seq = ++g_next_order_seq;
+  RestackParentChildren(parent);
+  if (below)
     EnsureParentUnderlay(parent, contents);
-    ReorderParentIfReady(parent);
-  }
   return true;
 }
 
@@ -369,7 +527,7 @@ void SetAttachedVisible(zebkit_view* view, bool visible) {
   if (it != AttachedViews().end() && it->second.parent && it->second.host->view()) {
     it->second.host->view()->SetVisible(visible);
     if (visible && it->second.below)
-      ReorderParentIfReady(it->second.parent.get());
+      RestackParentChildren(it->second.parent.get());
   }
 }
 
@@ -377,19 +535,33 @@ void DetachView(zebkit_view* view, bool restore) {
   auto it = AttachedViews().find(view);
   if (it == AttachedViews().end())
     return;
+  base::WeakPtr<zebkit_view> old_parent = it->second.parent;
+  const bool was_below = it->second.below;
   // The host is gone already when its parent's window closed first.
   if (views::View* host = it->second.host->view()) {
-    static_cast<views::WebView*>(host)->SetWebContents(nullptr);
+    auto* web_view = static_cast<views::WebView*>(host);
+    if (web_view->holder()) {
+      web_view->holder()->SetNativeViewClipRect(gfx::Rect());
+      web_view->holder()->SetNativeViewCornerRadii(gfx::RoundedCornersF());
+    }
+    web_view->SetWebContents(nullptr);
     if (host->parent())
       host->parent()->RemoveChildViewT(host);
   }
   views::View* own = it->second.own ? it->second.own->view() : nullptr;
   AttachedViews().erase(it);
-  // In its own window again, which shows it.
-  if (restore && own && view->web_contents()) {
+  if (was_below && old_parent)
+    RestoreParentUnderlayIfNone(old_parent.get());
+  // Restore WebContents back into its own window's WebView whenever the view
+  // is still alive so future AttachView/AttachViewNative/Show calls work.
+  if (own && view->web_contents()) {
     static_cast<views::WebView*>(own)->SetWebContents(view->web_contents());
-    if (views::Widget* widget = own->GetWidget(); widget && !widget->IsVisible())
-      widget->ShowInactive();
+    if (views::Widget* widget = own->GetWidget()) {
+      if (restore && !widget->IsVisible())
+        widget->ShowInactive();
+      else if (!restore && widget->IsVisible())
+        widget->Hide();
+    }
   }
 }
 
@@ -640,7 +812,17 @@ bool AttachViewNative(zebkit_view* view,
     return false;
   }
 
-  DetachView(view);
+  if (view->offscreen_view_) {
+    *error = "an off-screen view has no window to parent; its frames are the "
+             "application's to draw";
+    return false;
+  }
+  if (view->window() && view->window()->is_attached_as_inner()) {
+    *error = "a frame-embedded view cannot be reparented";
+    return false;
+  }
+  DetachView(view, /*restore=*/false);
+  DetachViewNative(view, /*restore=*/false);
   NativeAttached entry;
   entry.view = view->GetWeakPtr();
   entry.window = static_cast<x11::Window>(
@@ -657,6 +839,8 @@ bool AttachViewNative(zebkit_view* view,
   }
   Natives().Add(view, entry);
   Configure(connection, entry);
+  if (!widget->IsVisible())
+    widget->ShowInactive();
   connection->Flush();
   return true;
 }
@@ -665,8 +849,13 @@ bool SetAttachedNativeBounds(zebkit_view* view, const gfx::Rect& bounds) {
   NativeAttached* entry = NativeOf(view);
   if (!entry)
     return false;
-  entry->bounds = gfx::Rect(bounds.origin(), gfx::Size(std::max(bounds.width(), 1),
-                                                       std::max(bounds.height(), 1)));
+  constexpr int kMaxCoordinate = std::numeric_limits<int16_t>::max();
+  constexpr int kMinCoordinate = std::numeric_limits<int16_t>::min();
+  entry->bounds = gfx::Rect(
+      std::clamp(bounds.x(), kMinCoordinate, kMaxCoordinate),
+      std::clamp(bounds.y(), kMinCoordinate, kMaxCoordinate),
+      std::clamp(bounds.width(), 1, kMaxCoordinate),
+      std::clamp(bounds.height(), 1, kMaxCoordinate));
   Configure(x11::Connection::Get(), *entry);
   x11::Connection::Get()->Flush();
   return true;
@@ -702,7 +891,7 @@ bool FocusAttachedNative(zebkit_view* view) {
   return true;
 }
 
-bool DetachViewNative(zebkit_view* view) {
+bool DetachViewNative(zebkit_view* view, bool restore) {
   NativeAttached* entry = NativeOf(view);
   if (!entry)
     return false;
@@ -719,7 +908,10 @@ bool DetachViewNative(zebkit_view* view) {
   if (widget) {
     if (ui::X11Extension* extension = X11ExtensionOf(widget))
       extension->SetOverrideRedirect(false);
-    widget->Show();
+    if (restore)
+      widget->Show();
+    else
+      widget->Hide();
   }
   connection->Flush();
   return true;
@@ -798,6 +990,15 @@ bool AttachViewNative(zebkit_view* view,
              "(<zebkit/offscreen.h>)";
     return false;
   }
+  if (view->offscreen_view_) {
+    *error = "an off-screen view has no window to parent; its frames are the "
+             "application's to draw";
+    return false;
+  }
+  if (view->window() && view->window()->is_attached_as_inner()) {
+    *error = "a frame-embedded view cannot be reparented";
+    return false;
+  }
   if (bounds.width() <= 0 || bounds.height() <= 0) {
     *error = "the bounds are empty";
     return false;
@@ -813,8 +1014,8 @@ bool AttachViewNative(zebkit_view* view,
     *error = "that window cannot be the parent";
     return false;
   }
-  DetachView(view);
-  DetachViewNative(view);
+  DetachView(view, /*restore=*/false);
+  DetachViewNative(view, /*restore=*/false);
   NativeAttached entry;
   entry.window = window;
   entry.parent = parent;
@@ -835,6 +1036,8 @@ bool AttachViewNative(zebkit_view* view,
   }
   Natives()[view] = entry;
   Place(entry);
+  if (!widget->IsVisible())
+    ::ShowWindow(window, SW_SHOWNOACTIVATE);
   ui::HWNDSubclass::AddFilterToTarget(window, Keyboard());
   return true;
 }
@@ -872,7 +1075,7 @@ bool FocusAttachedNative(zebkit_view* view) {
   return true;
 }
 
-bool DetachViewNative(zebkit_view* view) {
+bool DetachViewNative(zebkit_view* view, bool restore) {
   NativeAttached* entry = NativeOf(view);
   if (!entry)
     return false;
@@ -890,8 +1093,12 @@ bool DetachViewNative(zebkit_view* view) {
   ::SetWindowPos(copy.window, nullptr, screen.left, screen.top,
                  screen.right - screen.left, screen.bottom - screen.top,
                  SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-  if (views::Widget* widget = WidgetOf(view))
-    widget->Show();
+  if (views::Widget* widget = WidgetOf(view)) {
+    if (restore)
+      widget->Show();
+    else
+      widget->Hide();
+  }
   return true;
 }
 
@@ -924,7 +1131,7 @@ bool SetAttachedNativeVisible(zebkit_view* view, bool visible) {
 bool FocusAttachedNative(zebkit_view* view) {
   return false;
 }
-bool DetachViewNative(zebkit_view* view) {
+bool DetachViewNative(zebkit_view* view, bool restore) {
   return false;
 }
 void ForgetAttachedNative(zebkit_view* view) {}
@@ -932,6 +1139,12 @@ void ForgetAttachedNative(zebkit_view* view) {}
 #endif  // defined(ZEBKIT_X11), BUILDFLAG(IS_WIN)
 
 WindowOwner ViewWindowOwner(const zebkit_view* view) {
+  if (view) {
+    if (const Window* win = const_cast<zebkit_view*>(view)->window();
+        win && win->is_attached_as_inner()) {
+      return WindowOwner::kView;
+    }
+  }
   if (AttachedViews().contains(view))
     return WindowOwner::kView;
 #if defined(ZEBKIT_X11) || BUILDFLAG(IS_WIN)
@@ -991,7 +1204,8 @@ void ExportNativeWindowForView(zebkit_view* view,
   auto* widget = views::Widget::GetTopLevelWidgetForNativeView(
       view->web_contents()->GetNativeView());
   auto* delegate = ui::LinuxUiDelegate::GetInstance();
-  if (!widget || !widget->GetNativeWindow() || !delegate) {
+  if (!widget || !widget->GetNativeWindow() ||
+      !widget->GetNativeWindow()->GetHost() || !delegate) {
     std::move(done).Run(std::string());
     return;
   }

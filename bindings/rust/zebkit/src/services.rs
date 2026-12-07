@@ -263,9 +263,21 @@ pub fn decode_image(data: &[u8]) -> Result<Image, Error> {
 /// Encodes an image. `quality` 0-100 is for JPEG and lossy WebP; 101 asks
 /// WebP for lossless. PNG does not use it.
 pub fn encode_image(format: ImageFormat, image: &Image, quality: u8) -> Result<Bytes, Error> {
-    if image.rgba.len() != image.width as usize * image.height as usize * 4 {
+    let Some(expected) = (image.width as usize)
+        .checked_mul(image.height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+    else {
+        return Err(Error::new("the image dimensions overflow"));
+    };
+    if image.rgba.len() != expected {
         return Err(Error::new("the pixels are not width * height * 4 bytes"));
     }
+    let Ok(width) = c_int::try_from(image.width) else {
+        return Err(Error::new("the image width is too large"));
+    };
+    let Ok(height) = c_int::try_from(image.height) else {
+        return Err(Error::new("the image height is too large"));
+    };
     let format = match format {
         ImageFormat::Png => sys::ZEBKIT_IMAGE_PNG,
         ImageFormat::Jpeg => sys::ZEBKIT_IMAGE_JPEG,
@@ -276,8 +288,8 @@ pub fn encode_image(format: ImageFormat, image: &Image, quality: u8) -> Result<B
         let out = sys::zebkit_image_encode(
             format,
             image.rgba.as_ptr(),
-            c_int::try_from(image.width).unwrap_or(c_int::MAX),
-            c_int::try_from(image.height).unwrap_or(c_int::MAX),
+            width,
+            height,
             c_int::from(quality),
             &mut size,
             &mut error,

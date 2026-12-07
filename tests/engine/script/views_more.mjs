@@ -118,6 +118,43 @@ zebkit.app.onQuitRequest(null);
 // What they do is not to be seen here (the system's events): set and cleared
 // without an exception, and not counted as a check.
 
+const _check = typeof check === 'function' ? check : verify;
+_check(
+  zebkit.EMBED.FRAME === 1 && zebkit.EMBED_CAP.SUPPORTED === 1 && zebkit.EMBED_LAYOUT.BOUNDS === 1
+  && (zebkit.embedCapabilities(zebkit.EMBED.FRAME) & zebkit.EMBED_CAP.SUPPORTED) !== 0,
+  'Host JS EMBED constants and embedCapabilities()',
+);
+const legacyChild = new zebkit.View('about:blank', {width: 80, height: 60, window: {show: false}});
+const attachOk = legacyChild.attach(view, 5, 5, 80, 60);
+_check(attachOk === true, 'view.attach() returns true', attachOk);
+legacyChild.close();
+
+const u = new zebkit.View('about:blank', {width: 120, height: 80, window: {show: false}});
+_check(await u.embedAttach({
+  mode: zebkit.EMBED.UNDERLAY,
+  parent: view,
+  initial: {bounds: [10, 10, 120, 80], cornerRadii: 8, visible: true},
+}) === true, 'view.embedAttach UNDERLAY resolves true');
+_check(u.embedState && u.embedState.mode === zebkit.EMBED.UNDERLAY && u.embedState.attached === true,
+  'view.embedState reflects attached UNDERLAY', u.embedState);
+_check(u.embedUpdate({
+  bounds: {x: 20, y: 20, width: 140, height: 90},
+  clip: [0, 0, 100, 60],
+  cornerRadii: [4, 6, 8, 10],
+  zIndex: 2,
+  visible: true,
+}) === true, 'view.embedUpdate accepts layout object');
+view.embedBeginBatch();
+_check(view.embedSetHitExclusions([{x: 0, y: 0, width: 30, height: 30}]) === true,
+  'view.embedSetHitExclusions accepts rect object array');
+view.embedEndBatch();
+let badExclusionsThrew = false;
+try { view.embedSetHitExclusions(['bad']); } catch (e) { badExclusionsThrew = e instanceof TypeError; }
+_check(badExclusionsThrew, 'view.embedSetHitExclusions rejects invalid element with TypeError');
+_check(u.embedDetach(false) === true && u.embedState.attached === false,
+  'view.embedDetach detaches underlay cleanly', u.embedState);
+u.close();
+
 for (const v of [view, child, outside, schemeView, inside]) v.close();
 if (offscreenInside) offscreenInside.close();
 finish('JavaScript views, contexts, schemes, CDP, AES-GCM and the canvas over pixels');

@@ -397,8 +397,17 @@ func (r *Request) load() *C.zebkit_request {
 	return (*C.zebkit_request)(atomic.LoadPointer(&r.request))
 }
 
+func (r *Request) take() *C.zebkit_request {
+	request := (*C.zebkit_request)(atomic.SwapPointer(&r.request, nil))
+	if request != nil {
+		runtime.SetFinalizer(r, nil)
+	}
+	return request
+}
+
 // URL is what was asked for.
 func (r *Request) URL() string {
+	defer runtime.KeepAlive(r)
 	if request := r.load(); request != nil {
 		return goString(C.zebkit_request_url(request))
 	}
@@ -407,6 +416,7 @@ func (r *Request) URL() string {
 
 // Method is the request's method.
 func (r *Request) Method() string {
+	defer runtime.KeepAlive(r)
 	if request := r.load(); request != nil {
 		return goString(C.zebkit_request_method(request))
 	}
@@ -415,6 +425,7 @@ func (r *Request) Method() string {
 
 // Headers are the request's headers: "Name: value" lines separated by "\r\n".
 func (r *Request) Headers() string {
+	defer runtime.KeepAlive(r)
 	if request := r.load(); request != nil {
 		return goString(C.zebkit_request_headers(request))
 	}
@@ -423,6 +434,7 @@ func (r *Request) Headers() string {
 
 // Body is the body sent with the request, or nil.
 func (r *Request) Body() []byte {
+	defer runtime.KeepAlive(r)
 	request := r.load()
 	if request == nil {
 		return nil
@@ -435,7 +447,8 @@ func (r *Request) Body() []byte {
 // Respond answers with status, headers ("Name: value" lines separated by
 // "\r\n", or "") and body; ErrClosed once answered.
 func (r *Request) Respond(status int, headers string, body []byte) error {
-	request := (*C.zebkit_request)(atomic.SwapPointer(&r.request, nil))
+	defer runtime.KeepAlive(r)
+	request := r.take()
 	if request == nil {
 		return ErrClosed
 	}
@@ -448,7 +461,8 @@ func (r *Request) Respond(status int, headers string, body []byte) error {
 // RespondFile answers with the file at path, in ranges for media; ErrClosed
 // once answered.
 func (r *Request) RespondFile(path, headers string) error {
-	request := (*C.zebkit_request)(atomic.SwapPointer(&r.request, nil))
+	defer runtime.KeepAlive(r)
+	request := r.take()
 	if request == nil {
 		return ErrClosed
 	}

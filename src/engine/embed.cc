@@ -5,6 +5,7 @@
 #include "zebkit/engine/include/zebkit/embed.h"
 
 #include <algorithm>
+#include <cmath>
 #include <map>
 #include <memory>
 #include <string>
@@ -17,7 +18,14 @@
 #include "build/build_config.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
 #include "ui/gfx/geometry/rect.h"
+#if BUILDFLAG(IS_OZONE)
+#include "ui/ozone/public/ozone_platform.h"
+#endif
+#if BUILDFLAG(IS_LINUX)
+#include "ui/linux/linux_ui_delegate.h"
+#endif
 #include "zebkit/engine/c_api_util.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/view.h"
@@ -33,6 +41,8 @@ struct FrameEmbedEntry {
   std::string frame_name;
   bool ready = false;
   int cancel_id = 0;
+  zebkit_embed_ready_fn on_ready = nullptr;
+  void* user_data = nullptr;
 };
 
 std::map<const zebkit_view*, FrameEmbedEntry>& FrameEmbeds() {
@@ -44,8 +54,28 @@ bool ValidStructSize(uint32_t given, size_t expected) {
   return given == 0 || given == expected;
 }
 
-content::RenderFrameHost* FindChildFrameByName(content::WebContents* parent,
+bool HasPendingFrameForSlot(const zebkit_view* parent, const std::string& name) {
+  for (const auto& [v, entry] : FrameEmbeds()) {
+    if (!entry.ready && entry.parent.get() == parent && entry.frame_name == name)
+      return true;
+  }
+  return false;
+}
+
+bool IsDescendantWebContents(content::WebContents* potential_descendant,
+                             const content::WebContents* ancestor) {
+  for (content::WebContents* cur = potential_descendant; cur;
+       cur = cur->GetOuterWebContents()) {
+    if (cur == ancestor)
+      return true;
+  }
+  return false;
+}
+
+content::RenderFrameHost* FindChildFrameByName(zebkit_view* parent_view,
                                                const std::string& name) {
+  content::WebContents* parent =
+      parent_view ? parent_view->web_contents() : nullptr;
   if (!parent || name.empty())
     return nullptr;
   content::RenderFrameHost* found = nullptr;
@@ -53,6 +83,9 @@ content::RenderFrameHost* FindChildFrameByName(content::WebContents* parent,
     if (found)
       return;
     if (!rfh || !rfh->GetParent() || !rfh->IsRenderFrameLive())
+      return;
+    // Never look inside an already-attached inner WebContents.
+    if (content::WebContents::FromRenderFrameHost(rfh) != parent)
       return;
     if (rfh->GetFrameName() == name)
       found = rfh;
@@ -67,6 +100,7 @@ void ApplyAttachedOrder(zebkit_view* view, WindowOptions::AttachedOrder order) {
   if (window->options().attached_order == order)
     return;
   WindowOptions next = window->options();
+  next.position_specified = false;
   next.attached_order = order;
   window->SetOptions(std::move(next));
   UpdateAttachedOrder(view);
@@ -83,24 +117,26 @@ bool ApplyLayout(zebkit_view* view,
   // Surface (offscreen) views map bounds + scale to zebkit_view_set_size.
   if (zebkit_view_is_offscreen(view)) {
     if (layout.mask & (ZEBKIT_EMBED_LAYOUT_BOUNDS | ZEBKIT_EMBED_LAYOUT_SCALE)) {
-      const int w = (layout.mask & ZEBKIT_EMBED_LAYOUT_BOUNDS)
-                        ? std::max(1, layout.bounds.width)
-                        : 0;
-      const int h = (layout.mask & ZEBKIT_EMBED_LAYOUT_BOUNDS)
-                        ? std::max(1, layout.bounds.height)
-                        : 0;
-      const float scale = (layout.mask & ZEBKIT_EMBED_LAYOUT_SCALE)
-                              ? layout.scale
-                              : 0.0f;
-      if (w > 0 && h > 0)
+      const bool has_bounds = (layout.mask & ZEBKIT_EMBED_LAYOUT_BOUNDS) != 0;
+      if (has_bounds && (layout.bounds.width <= 0 || layout.bounds.height <= 0))
+        return SetError(error, "surface bounds width and height must be positive");
+      const bool has_scale = (layout.mask & ZEBKIT_EMBED_LAYOUT_SCALE) != 0;
+      if (has_scale && (!(layout.scale > 0.0f) || !std::isfinite(layout.scale)))
+        return SetError(error, "surface scale must be positive");
+      const int w = has_bounds ? layout.bounds.width : 0;
+      const int h = has_bounds ? layout.bounds.height : 0;
+      const float scale = has_scale ? layout.scale : 0.0f;
+      if ((w > 0 && h > 0) || scale > 0.0f)
         zebkit_view_set_size(view, w, h, scale);
     }
     return true;
   }
 
   // Frame-slot embeds are laid out and clipped directly by the outer <iframe> CSS.
-  if (view->window() && view->window()->is_attached_as_inner())
+  if ((view->window() && view->window()->is_attached_as_inner()) ||
+      FrameEmbeds().contains(view)) {
     return true;
+  }
 
   const WindowOwner owner = ViewWindowOwner(view);
   if (owner == WindowOwner::kApplication) {
@@ -132,6 +168,8 @@ bool ApplyLayout(zebkit_view* view,
                              layout.corner_radii[1], layout.corner_radii[2],
                              layout.corner_radii[3]);
     }
+    if (layout.mask & ZEBKIT_EMBED_LAYOUT_Z_INDEX)
+      SetAttachedZIndex(view, layout.z_index);
     if (layout.mask & ZEBKIT_EMBED_LAYOUT_VISIBLE)
       SetAttachedVisible(view, layout.visible);
     return true;
@@ -173,6 +211,9 @@ void CompleteFrameAttach(base::WeakPtr<zebkit_view> view_weak,
     fail("view is already attached to a frame slot");
     return;
   }
+  // Ensure the child was not attached elsewhere while PrepareForInnerWebContentsAttach was pending.
+  DetachView(view, /*restore=*/false);
+  DetachViewNative(view, /*restore=*/false);
 
   std::unique_ptr<content::WebContents> inner =
       view->window()->TakeWebContentsForInnerAttach(frame_name);
@@ -195,6 +236,21 @@ void ForgetEmbedView(const zebkit_view* view) {
   FrameEmbeds().erase(view);
 }
 
+bool CancelPendingFrameEmbed(zebkit_view* view, const char* reason) {
+  auto it = FrameEmbeds().find(view);
+  if (it == FrameEmbeds().end() || it->second.ready)
+    return false;
+  const int cancel_id = it->second.cancel_id;
+  const zebkit_embed_ready_fn on_ready = it->second.on_ready;
+  void* const user_data = it->second.user_data;
+  if (view)
+    view->TakeCancel(cancel_id);
+  FrameEmbeds().erase(it);
+  if (on_ready)
+    on_ready(view, false, reason, user_data);
+  return true;
+}
+
 }  // namespace zebkit
 
 uint32_t zebkit_embed_capabilities(zebkit_embed_mode mode) {
@@ -209,8 +265,43 @@ uint32_t zebkit_embed_capabilities(zebkit_embed_mode mode) {
     case ZEBKIT_EMBED_NATIVE:
       if (zebkit_is_headless())
         return 0;
+#if BUILDFLAG(IS_LINUX)
+#if defined(ZEBKIT_X11)
+#if BUILDFLAG(IS_OZONE)
+      if (ui::OzonePlatform::IsInitialized() &&
+          ui::OzonePlatform::GetPlatformNameForTest() != "x11") {
+        return 0;
+      }
+#endif
+      if (auto* linux_ui = ui::LinuxUiDelegate::GetInstance();
+          linux_ui && linux_ui->GetBackend() == ui::LinuxUiBackend::kWayland) {
+        return 0;
+      }
+#else
+      return 0;
+#endif
+#elif !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
+      return 0;
+#endif
       return ZEBKIT_EMBED_CAP_SUPPORTED | ZEBKIT_EMBED_CAP_REPARENT;
     case ZEBKIT_EMBED_SURFACE:
+#if BUILDFLAG(IS_WIN)
+      if (!zebkit_is_headless())
+        return 0;
+#elif BUILDFLAG(IS_LINUX)
+      if (!zebkit_is_headless()) {
+#if BUILDFLAG(IS_OZONE)
+        if (ui::OzonePlatform::IsInitialized() &&
+            ui::OzonePlatform::GetPlatformNameForTest() == "wayland") {
+          return 0;
+        }
+#endif
+        if (auto* linux_ui = ui::LinuxUiDelegate::GetInstance();
+            linux_ui && linux_ui->GetBackend() == ui::LinuxUiBackend::kWayland) {
+          return 0;
+        }
+      }
+#endif
       return ZEBKIT_EMBED_CAP_SUPPORTED | ZEBKIT_EMBED_CAP_ZERO_COPY_GPU;
     case ZEBKIT_EMBED_NONE:
     default:
@@ -247,18 +338,32 @@ bool zebkit_embed_attach(zebkit_view* view,
       zebkit_view* parent = target->parent;
       if (!LiveView(parent) || parent == view || !parent->web_contents())
         return SetError(error, "a distinct live parent view is required");
+      if (IsDescendantWebContents(parent->web_contents(), view->web_contents()))
+        return SetError(error, "cannot create a cyclic frame attachment");
       if (!target->frame_name || !target->frame_name[0])
         return SetError(error, "frame_name is required for ZEBKIT_EMBED_FRAME");
 
       const std::string frame_name(target->frame_name);
+      if (HasPendingFrameForSlot(parent, frame_name))
+        return SetError(error, "target iframe slot already has a pending frame attach");
       content::RenderFrameHost* rfh =
-          FindChildFrameByName(parent->web_contents(), frame_name);
+          FindChildFrameByName(parent, frame_name);
       if (!rfh)
         return SetError(error, "no live child iframe found with frame_name");
+      for (content::WebContents* inner :
+           parent->web_contents()->GetInnerWebContents()) {
+        if (!inner)
+          continue;
+        Window* inner_win = Window::FromWebContents(inner);
+        if (inner_win && inner_win->inner_frame_name() == frame_name &&
+            inner->GetOuterWebContentsFrame() == rfh->GetParent()) {
+          return SetError(error, "target iframe slot already hosts an embedded view");
+        }
+      }
 
       // Detach from any previous underlay/overlay/native host first.
       DetachView(view, /*restore=*/false);
-      DetachViewNative(view);
+      DetachViewNative(view, /*restore=*/false);
 
       base::WeakPtr<zebkit_view> view_weak = view->GetWeakPtr();
       int cancel_id = view->AddCancel(base::BindOnce(
@@ -270,12 +375,15 @@ bool zebkit_embed_attach(zebkit_view* view,
           },
           view, on_ready, user_data));
 
-      FrameEmbeds()[view] =
-          FrameEmbedEntry{parent->GetWeakPtr(), frame_name, false, cancel_id};
+      FrameEmbeds()[view] = FrameEmbedEntry{
+          parent->GetWeakPtr(), frame_name, false, cancel_id, on_ready, user_data};
 
-      rfh->PrepareForInnerWebContentsAttach(base::BindOnce(
-          &CompleteFrameAttach, view_weak, parent->GetWeakPtr(), frame_name,
-          cancel_id, on_ready, user_data));
+      rfh->PrepareForInnerWebContentsAttach(
+          mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+              base::BindOnce(&CompleteFrameAttach, view_weak,
+                             parent->GetWeakPtr(), frame_name, cancel_id,
+                             on_ready, user_data),
+              static_cast<content::RenderFrameHost*>(nullptr)));
       return true;
     }
 
@@ -286,8 +394,21 @@ bool zebkit_embed_attach(zebkit_view* view,
       if (view->window()->is_attached_as_inner())
         return SetError(error, "a frame-embedded view cannot be reparented");
       zebkit_view* parent = target->parent;
-      if (!LiveView(parent) || parent == view)
+      if (!LiveView(parent) || parent == view || !parent->window() ||
+          !parent->web_contents()) {
         return SetError(error, "a distinct live parent view is required");
+      }
+      if (zebkit_view_is_offscreen(parent) ||
+          parent->window()->is_attached_as_inner()) {
+        return SetError(error, "parent cannot host attached views");
+      }
+      CancelPendingFrameEmbed(view, "superseded by another embed attach");
+      if (!LiveView(view) || !LiveView(parent) || !view->window() ||
+          !view->web_contents() || !parent->window() ||
+          !parent->web_contents()) {
+        return SetError(error, "view closed during cancel callback");
+      }
+      const auto previous_order = view->window()->options().attached_order;
       const auto order = (target->mode == ZEBKIT_EMBED_UNDERLAY)
                              ? WindowOptions::AttachedOrder::kBelow
                              : WindowOptions::AttachedOrder::kAbove;
@@ -298,11 +419,16 @@ bool zebkit_embed_attach(zebkit_view* view,
                           std::max(1, target->initial.bounds.width),
                           std::max(1, target->initial.bounds.height))
               : gfx::Rect(0, 0, 1, 1);
-      if (!AttachView(view, parent, bounds))
+      if (!AttachView(view, parent, bounds)) {
+        ApplyAttachedOrder(view, previous_order);
         return SetError(error, "parent has no window to attach into");
+      }
       if (target->initial.mask != 0 &&
-          !ApplyLayout(view, target->initial, error))
+          !ApplyLayout(view, target->initial, error)) {
+        DetachView(view, /*restore=*/false);
+        ApplyAttachedOrder(view, previous_order);
         return false;
+      }
       if (on_ready)
         on_ready(view, true, nullptr, user_data);
       return true;
@@ -313,18 +439,30 @@ bool zebkit_embed_attach(zebkit_view* view,
         return SetError(error, "off-screen views cannot attach natively");
       if (view->window()->is_attached_as_inner())
         return SetError(error, "a frame-embedded view cannot be reparented");
+      if (!target->native_parent)
+        return SetError(error, "native_parent is required for ZEBKIT_EMBED_NATIVE");
+      if ((target->initial.mask & ZEBKIT_EMBED_LAYOUT_BOUNDS) &&
+          (target->initial.bounds.width <= 0 ||
+           target->initial.bounds.height <= 0)) {
+        return SetError(error, "native bounds width and height must be positive");
+      }
+      CancelPendingFrameEmbed(view, "superseded by another embed attach");
+      if (!LiveView(view) || !view->window() || !view->web_contents())
+        return SetError(error, "view closed during cancel callback");
       const gfx::Rect bounds =
           (target->initial.mask & ZEBKIT_EMBED_LAYOUT_BOUNDS)
               ? gfx::Rect(target->initial.bounds.x, target->initial.bounds.y,
-                          std::max(1, target->initial.bounds.width),
-                          std::max(1, target->initial.bounds.height))
+                          target->initial.bounds.width,
+                          target->initial.bounds.height)
               : gfx::Rect(0, 0, 1, 1);
       std::string message;
       if (!AttachViewNative(view, target->native_parent, bounds, &message))
         return SetError(error, message);
       if (target->initial.mask != 0 &&
-          !ApplyLayout(view, target->initial, error))
+          !ApplyLayout(view, target->initial, error)) {
+        DetachViewNative(view, /*restore=*/false);
         return false;
+      }
       if (on_ready)
         on_ready(view, true, nullptr, user_data);
       return true;
@@ -369,11 +507,8 @@ bool zebkit_embed_detach(zebkit_view* view, bool restore_window, char** error) {
     return true;
   }
 
-  if (auto it = FrameEmbeds().find(view); it != FrameEmbeds().end()) {
-    view->TakeCancel(it->second.cancel_id);
-    FrameEmbeds().erase(it);
+  if (CancelPendingFrameEmbed(view, "detached before frame attach completed"))
     return true;
-  }
 
   const WindowOwner owner = ViewWindowOwner(view);
   if (owner == WindowOwner::kView) {
@@ -381,7 +516,7 @@ bool zebkit_embed_detach(zebkit_view* view, bool restore_window, char** error) {
     return true;
   }
   if (owner == WindowOwner::kApplication) {
-    if (!DetachViewNative(view))
+    if (!DetachViewNative(view, restore_window))
       return SetError(error, "failed to detach native view");
     return true;
   }

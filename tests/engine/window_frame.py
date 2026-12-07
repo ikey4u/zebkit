@@ -322,6 +322,22 @@ def windowed(base, other):
         drag(xid, 50, 10)
         check(outside == 0 and moves.count(xid) == 1 and [50, 100] in presses(hidden),
               "the application's regions are the window's, and only they", (outside, moves.count(xid)))
+        if caps["position"]:
+            xdotool("windowmove", xid, "200", "150")
+            if wait(lambda: abs(hidden.window["bounds"]["x"] - 200) <= 5 and abs(hidden.window["bounds"]["y"] - 150) <= 5, 3):
+                hidden.set_window({"title": "HiddenTitleOnly"})
+                pump(0.15)
+                moved = hidden.window["bounds"]
+                check(abs(moved["x"] - 200) <= 5 and abs(moved["y"] - 150) <= 5,
+                      "updating title without x/y preserves window position", moved)
+            else:
+                hidden.set_window({"x": 180, "y": 130})
+                wait(lambda: abs(hidden.window["bounds"]["x"] - 180) <= 2 and abs(hidden.window["bounds"]["y"] - 130) <= 2, 5)
+                hidden.set_window({"title": "HiddenTitleOnly"})
+                pump(0.15)
+                moved = hidden.window["bounds"]
+                check(abs(moved["x"] - 180) <= 2 and abs(moved["y"] - 130) <= 2,
+                      "updating title without x/y preserves window position", moved)
     if moves:
         moves.close()
     hidden.close()

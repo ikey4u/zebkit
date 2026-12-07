@@ -77,6 +77,18 @@ bool Field(const base::DictValue& dict, std::string_view key, std::string* error
   return nested ? true : SetError(error, std::string(key) + ": expected an object");
 }
 
+void MergeGivenDict(base::DictValue& target, const base::DictValue& patch) {
+  for (auto [key, value] : patch) {
+    if (const base::DictValue* sub_patch = value.GetIfDict()) {
+      if (base::DictValue* sub_target = target.FindDict(key)) {
+        MergeGivenDict(*sub_target, *sub_patch);
+        continue;
+      }
+    }
+    target.Set(key, value.Clone());
+  }
+}
+
 bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std::string* error) {
   for (auto [key, value] : dict) {
     if (!IsCreationField(key) && !IsRuntimeField(key))
@@ -180,6 +192,7 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
     if (!integer("x", -kMaxDimension, kMaxDimension, &x) || !integer("y", -kMaxDimension, kMaxDimension, &y))
       return false;
     options->position = gfx::Point(x, y);
+    options->position_specified = true;
   }
   if (const base::Value* title = dict.Find("title")) {
     if (title->is_none())
@@ -327,6 +340,7 @@ WindowOptions& WindowOptions::operator=(const WindowOptions& other) {
   visible_on_all_workspaces = other.visible_on_all_workspaces;
   shadow = other.shadow;
   position = other.position;
+  position_specified = other.position_specified;
   title = other.title;
   controls_height = other.controls_height;
   controls_color = other.controls_color;
@@ -356,10 +370,10 @@ bool ParseWindowOptions(std::string_view json, bool at_creation, const WindowOpt
         return SetError(error, "requires-recreate: " + key + " is fixed when the window is made");
   }
   WindowOptions options = base;
+  options.position_specified = false;
   if (!Apply(dict, false, &options, error))
     return false;
-  for (auto [key, value] : dict)
-    options.given.Set(key, value.Clone());
+  MergeGivenDict(options.given, dict);
   *out = std::move(options);
   return true;
 }

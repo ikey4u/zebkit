@@ -102,6 +102,8 @@ func libraries() {
 		"missing": zebkit.LibraryNoFunction, "badResult": zebkit.LibraryBadResult} {
 		check(codeOf(call(lib, function, "", nil, 0)) == code, "library: "+function+" is "+code.String())
 	}
+	_, emptyErr := lib.Call("", nil, nil, 0, func(zebkit.LibraryResult) {})
+	check(emptyErr != nil, "library: empty function name is refused", emptyErr)
 	_, first, _ := lib.CallChan("later", json.RawMessage(`[1, 200]`), nil, 0)
 	queued, queuedResult, _ := lib.CallChan("double", json.RawMessage(`[1]`), nil, 0)
 	lib.Cancel(queued)

@@ -219,8 +219,11 @@ bool PresentContextMenu(zebkit_view* view, const CapturedContextMenu& menu,
             // A default command runs against what was captured; anything else
             // is the application's.
             if (const CapturedContextMenu* menu = FindContextMenu(view.get(), id);
-                menu && RunContextCommand(view.get(), *menu, item))
+                menu && RunContextCommand(view.get(), *menu, item)) {
+              if (chosen)
+                std::move(chosen).Run(std::string());
               return;
+            }
             if (chosen)
               std::move(chosen).Run(std::move(item));
           },
@@ -304,16 +307,26 @@ bool zebkit_view_context_menu_show(zebkit_view* view, uint64_t menu_id, const ch
     }
   }
   base::OnceCallback<void(std::string)> chosen;
+  int cancel_id = 0;
   if (func) {
+    cancel_id = view->AddCancel(base::BindOnce(
+        [](zebkit_view* raw_view, zebkit_context_menu_item_func func, void* data) {
+          func(raw_view, "", data);
+        },
+        base::Unretained(view), func, data));
     chosen = base::BindOnce(
-        [](base::WeakPtr<zebkit_view> view, zebkit_context_menu_item_func func, void* data, std::string item) {
-          if (view)
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, zebkit_context_menu_item_func func, void* data,
+           std::string item) {
+          if (view && view->TakeCancel(cancel_id))
             func(view.get(), item.c_str(), data);
         },
-        view->GetWeakPtr(), func, data);
+        view->GetWeakPtr(), cancel_id, func, data);
   }
-  if (!zebkit::PresentContextMenu(view, *menu, std::move(entries), std::move(chosen)))
+  if (!zebkit::PresentContextMenu(view, *menu, std::move(entries), std::move(chosen))) {
+    if (cancel_id)
+      view->TakeCancel(cancel_id);
     return fail("unsupported: no window to show a menu in");
+  }
   return true;
 }
 

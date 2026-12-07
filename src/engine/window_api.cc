@@ -26,6 +26,18 @@ namespace zebkit {
 
 namespace {
 
+void MergeDictInto(base::DictValue& target, const base::DictValue& patch) {
+  for (auto [key, value] : patch) {
+    if (const base::DictValue* sub_patch = value.GetIfDict()) {
+      if (base::DictValue* sub_target = target.FindDict(key)) {
+        MergeDictInto(*sub_target, *sub_patch);
+        continue;
+      }
+    }
+    target.Set(key, value.Clone());
+  }
+}
+
 base::DictValue RectValue(const gfx::Rect& rect) {
   base::DictValue value;
   value.Set("x", rect.x());
@@ -194,7 +206,7 @@ bool zebkit_view_set_window(zebkit_view* view, const char* options_json, char** 
   std::string message;
   if (!ParseWindowOptions(options_json ? options_json : "{}", false, window->options(), &options, &message))
     return SetError(error, message);
-  if (options.position != window->options().position && options.position &&
+  if (options.position_specified && options.position &&
       !window->Capabilities().position && !zebkit_is_headless())
     return SetError(error, "unsupported: x and y; this system's windows are placed by its compositor");
   if (std::string unsupported = UnsupportedOption(window->Capabilities(), options);
@@ -202,8 +214,7 @@ bool zebkit_view_set_window(zebkit_view* view, const char* options_json, char** 
     return SetError(error, unsupported);
   // What was given before and now, as given.
   base::DictValue given = window->options().given.Clone();
-  for (auto [key, value] : options.given)
-    given.Set(key, value.Clone());
+  MergeDictInto(given, options.given);
   options.given = std::move(given);
   const auto previous_attached_order = window->options().attached_order;
   window->SetOptions(std::move(options));
@@ -221,7 +232,7 @@ bool zebkit_view_window_action(zebkit_view* view, const char* action, char** err
   auto parsed = WindowActionNamed(action ? action : "");
   if (!parsed)
     return SetError(error, "unknown action; one of show, hide, minimize, maximize, restore, fullscreen, "
-                       "exit-fullscreen, close");
+                       "exit-fullscreen, close, center, request-attention, cancel-attention");
   if (*parsed == WindowAction::kClose) {
     zebkit_view_request_close(view);
     return true;
@@ -273,9 +284,27 @@ bool zebkit_view_set_popup_window_options(zebkit_view* view, const char* options
   std::string message;
   if (!ParsePopupWindowOptions(options_json, &options, &message))
     return SetError(error, message);
-  if (std::string unsupported = UnsupportedOption(PlatformFor(Window::Kind::kNative)->Capabilities(nullptr), options);
-      !unsupported.empty() && !zebkit_is_headless())
-    return SetError(error, unsupported);
+  const bool popup_has_window =
+      view->window()->kind() != Window::Kind::kOffscreen && !zebkit_is_headless();
+  if (popup_has_window) {
+    const WindowCapabilities capabilities =
+        PlatformFor(Window::Kind::kNative)->Capabilities(nullptr);
+    const bool frame_ok =
+        options.frame == WindowOptions::Frame::kSystem ||
+        (options.frame == WindowOptions::Frame::kOverlay && capabilities.overlay) ||
+        (options.frame == WindowOptions::Frame::kNone && capabilities.none);
+    if (!frame_ok && !options.fallback_to_system) {
+      return SetError(error, std::string("unsupported: frame ") + FrameName(options.frame) +
+                                 " on this system; \"fallback\": \"system\" takes the system's frame instead");
+    }
+    if (options.position && !capabilities.position) {
+      return SetError(error, "unsupported: x and y; this system's windows are placed by its compositor");
+    }
+    if (std::string unsupported = UnsupportedOption(capabilities, options);
+        !unsupported.empty()) {
+      return SetError(error, unsupported);
+    }
+  }
   view->window()->SetPopupOptions(std::move(options));
   return true;
 }

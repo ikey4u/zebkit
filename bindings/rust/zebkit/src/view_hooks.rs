@@ -320,7 +320,7 @@ impl NetworkRequest {
         if raw.is_null() {
             return Err(unsafe { crate::take_error(error, "the request was not answered") });
         }
-        Ok(NetworkStream { raw: Cell::new(raw), writable: Box::default(), _thread: std::marker::PhantomData })
+        Ok(NetworkStream { raw: Cell::new(raw), writable: Rc::default(), _thread: std::marker::PhantomData })
     }
 }
 
@@ -328,8 +328,8 @@ impl NetworkRequest {
 /// cut short does not look whole to the page.
 pub struct NetworkStream {
     raw: Cell<*mut sys::zebkit_network_stream>,
-    // Boxed: the engine has its address.
-    writable: Box<Slot<dyn FnMut()>>,
+    // Ref-counted: a writable callback may drop or replace the stream mid-call.
+    writable: Rc<Slot<dyn FnMut()>>,
     _thread: std::marker::PhantomData<Rc<()>>,
 }
 impl NetworkStream {
@@ -341,13 +341,15 @@ impl NetworkStream {
     /// Once after a write that returned false: it fits, or `is_open` is false.
     pub fn on_writable<F: FnMut() + 'static>(&self, function: F) {
         unsafe extern "C" fn trampoline(_: *mut sys::zebkit_network_stream, data: *mut c_void) {
-            let slot = &*data.cast_const().cast::<Slot<dyn FnMut()>>();
+            let ptr = data.cast_const().cast::<Slot<dyn FnMut()>>();
+            Rc::increment_strong_count(ptr);
+            let slot = Rc::from_raw(ptr);
             slot.call(|function| function());
         }
         let raw = self.raw.get();
         if raw.is_null() { return; }
         self.writable.set(Some(Box::new(function)));
-        let data = (&*self.writable as *const Slot<dyn FnMut()>).cast_mut().cast::<c_void>();
+        let data = Rc::as_ptr(&self.writable).cast_mut().cast::<c_void>();
         unsafe { sys::zebkit_network_stream_on_writable(raw, Some(trampoline), data) };
     }
     pub fn is_open(&self) -> bool {

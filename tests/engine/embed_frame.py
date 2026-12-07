@@ -292,6 +292,68 @@ def main():
             )
             guest2.embed_detach(restore_window=False)
             guest2.close()
+
+            # 10) EMBED_FRAME detach (iframe removal + on_close), pending attach cancel, and z_index ordering
+            ev(parent, """(() => {
+              const f = document.createElement('iframe');
+              f.name = 'lirra-slot-2';
+              f.style.cssText = 'position:fixed;left:160px;top:40px;width:480px;height:440px;border:0;';
+              document.body.appendChild(f);
+            })()""")
+            guest_detach = zebkit.View(guest_url, 480, 440, options={"show": False})
+            loaded(guest_detach, guest_url)
+            detach_ready = []
+            detach_closed = [False]
+            guest_detach.on_close(lambda: detach_closed.__setitem__(0, True))
+            guest_detach.embed_attach_frame(
+                parent, "lirra-slot-2",
+                on_ready=lambda ok, err: detach_ready.append((ok, err)),
+            )
+            check(wait(lambda: detach_ready == [(True, None)], 8),
+                  "second EMBED_FRAME attaches cleanly", detach_ready)
+            guest_detach.embed_detach(restore_window=False)
+            check(
+                wait(lambda: detach_closed[0], 5)
+                and wait(lambda: ev(parent, "document.querySelector('iframe[name=\"lirra-slot-2\"]') === null") is True, 5),
+                "EMBED_FRAME embed_detach removes host iframe and fires on_close",
+                detach_closed[0],
+            )
+
+            ev(parent, """(() => {
+              const f = document.createElement('iframe');
+              f.name = 'lirra-slot-cancel';
+              f.style.cssText = 'position:fixed;left:0;top:0;width:100px;height:100px;border:0;';
+              document.body.appendChild(f);
+            })()""")
+            guest_cancel = zebkit.View(guest_url, 100, 100, options={"show": False})
+            loaded(guest_cancel, guest_url)
+            cancel_ready = []
+            guest_cancel.embed_attach_frame(
+                parent, "lirra-slot-cancel",
+                on_ready=lambda ok, err: cancel_ready.append((ok, err)),
+            )
+            guest_cancel.embed_detach(restore_window=False)
+            check(len(cancel_ready) == 1 and cancel_ready[0][0] is False,
+                  "cancelling pending EMBED_FRAME invokes on_ready(False, ...)", cancel_ready)
+            guest_cancel.close()
+
+            red_url = "data:text/html,<style>html,body{margin:0;background:%23e02020}</style>"
+            blue_url = "data:text/html,<style>html,body{margin:0;background:%232040e0}</style>"
+            ov1 = zebkit.View(red_url, 120, 120, options={"show": False})
+            ov2 = zebkit.View(blue_url, 120, 120, options={"show": False})
+            loaded(ov1, red_url)
+            loaded(ov2, blue_url)
+            ov1.embed_attach(zebkit.EMBED_OVERLAY, parent=parent, bounds=(200, 120, 120, 120), z_index=1, visible=True)
+            ov2.embed_attach(zebkit.EMBED_OVERLAY, parent=parent, bounds=(200, 120, 120, 120), z_index=2, visible=True)
+            check(wait(lambda: close_to(x11.sample_rgb(win, 260, 180), (32, 64, 224)), 5),
+                  "sibling EMBED_OVERLAY with higher z_index stacks on top (blue)", x11.sample_rgb(win, 260, 180))
+            ov1.embed_update(z_index=5)
+            check(wait(lambda: close_to(x11.sample_rgb(win, 260, 180), (224, 32, 32)), 5),
+                  "raising sibling EMBED_OVERLAY z_index restacks it on top (red)", x11.sample_rgb(win, 260, 180))
+            ov1.embed_detach(restore_window=False)
+            ov2.embed_detach(restore_window=False)
+            ov1.close()
+            ov2.close()
             parent.close()
         finally:
             zebkit.shutdown()

@@ -5,6 +5,8 @@
 #include <stdlib.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -95,15 +97,34 @@ zebkit_pdf_render_options RenderOptions(const base::Value* given,
     return value && (value->is_int() || value->is_double()) ? value->GetDouble()
                                                             : fallback;
   };
-  options.scale = static_cast<float>(number("scale", 1));
-  options.rotation = static_cast<int>(number("rotation", 0));
-  options.flags = static_cast<unsigned>(number("flags", options.flags));
+  auto to_int = [](double v, int fallback) {
+    if (!std::isfinite(v) ||
+        v < static_cast<double>(std::numeric_limits<int>::min()) ||
+        v > static_cast<double>(std::numeric_limits<int>::max())) {
+      return fallback;
+    }
+    return static_cast<int>(v);
+  };
+  auto to_u32 = [](double v, uint32_t fallback) {
+    if (!std::isfinite(v) || v < 0.0 ||
+        v > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+      return fallback;
+    }
+    return static_cast<uint32_t>(v);
+  };
+  const double raw_scale = number("scale", 1);
+  options.scale = (!std::isfinite(raw_scale) ||
+                   raw_scale > static_cast<double>(std::numeric_limits<float>::max()))
+                      ? std::numeric_limits<float>::infinity()
+                      : static_cast<float>(raw_scale);
+  options.rotation = to_int(number("rotation", 0), 1);
+  options.flags = to_u32(number("flags", options.flags), options.flags);
   options.background =
-      static_cast<uint32_t>(number("background", options.background));
-  options.x = static_cast<int>(number("x", 0));
-  options.y = static_cast<int>(number("y", 0));
-  options.width = static_cast<int>(number("width", 0));
-  options.height = static_cast<int>(number("height", 0));
+      to_u32(number("background", options.background), options.background);
+  options.x = to_int(number("x", 0), 0);
+  options.y = to_int(number("y", 0), 0);
+  options.width = to_int(number("width", 0), 0);
+  options.height = to_int(number("height", 0), 0);
   return options;
 }
 
@@ -457,10 +478,15 @@ Result PdfWork(zebkit_pdf* pdf,
     std::string areas;
     if (args.size() > 1 && args[1].is_list())
       areas = base::WriteJson(args[1]).value_or("[]");
-    const uint32_t fill =
-        args.size() > 2 && (args[2].is_int() || args[2].is_double())
-            ? static_cast<uint32_t>(args[2].GetDouble())
-            : 0x000000ff;
+    uint32_t fill = 0x000000ff;
+    if (args.size() > 2 && (args[2].is_int() || args[2].is_double())) {
+      const double raw = args[2].GetDouble();
+      if (!std::isfinite(raw) || raw < 0.0 ||
+          raw > static_cast<double>(std::numeric_limits<uint32_t>::max())) {
+        return Error("redact fill must be a 32-bit RGBA integer");
+      }
+      fill = static_cast<uint32_t>(raw);
+    }
     const int redacted = zebkit_pdf_redact(
         pdf, IntArg(args, 0), areas.empty() ? nullptr : areas.c_str(), fill,
         &error);

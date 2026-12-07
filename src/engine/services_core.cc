@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include <atomic>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -490,6 +491,10 @@ uint8_t* zebkit_image_encode(zebkit_image_format format,
                              char** error) {
   if (!rgba || width <= 0 || height <= 0)
     return Fail(error, "no pixels");
+  if (width > std::numeric_limits<int>::max() / 4 ||
+      static_cast<int64_t>(width) * height > (1 << 28)) {
+    return Fail(error, "the image is too large");
+  }
   if (quality < 0)
     quality = 90;
   switch (format) {

@@ -305,6 +305,35 @@ def main():
                 ev(guest, "window.guestMoves"),
             )
 
+            # 6) Detaching the last underlay restores parent's opaque background.
+            guest.embed_detach(restore_window=False)
+            check(
+                wait(lambda: close_to(x11.sample_rgb(win, 500, 300), (32, 48, 64)), 5),
+                "detaching last underlay restores parent opaque background (#203040)",
+                x11.sample_rgb(win, 500, 300),
+            )
+            # Re-attach underlay and switch order to "above" -> keeps parent opaque and overlay on top.
+            guest.embed_attach(zebkit.EMBED_UNDERLAY, parent=parent, bounds=(160, 40, 480, 440), visible=True)
+            check(
+                wait(lambda: close_to(x11.sample_rgb(win, 500, 300), (0, 200, 83)), 5),
+                "re-attaching underlay restores live guest rendering",
+                x11.sample_rgb(win, 500, 300),
+            )
+            guest.set_window({"attachedOrder": "above"})
+            pump(0.15)
+            check(
+                close_to(x11.sample_rgb(win, 500, 300), (0, 200, 83))
+                and close_to(x11.sample_rgb(win, 50, 200), (32, 48, 64)),
+                "switching attachedOrder to above keeps guest visible and sidebar intact",
+                (x11.sample_rgb(win, 500, 300), x11.sample_rgb(win, 50, 200)),
+            )
+            guest.embed_detach(restore_window=False)
+            check(
+                wait(lambda: close_to(x11.sample_rgb(win, 500, 300), (32, 48, 64)), 5),
+                "detaching overlay after order flip leaves parent opaque background intact",
+                x11.sample_rgb(win, 500, 300),
+            )
+
             guest.close()
             parent.close()
         finally:

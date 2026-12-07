@@ -282,6 +282,54 @@ try {
   const signed = await blank();
   await signed.use({trust: () => true});
   check((await signed.signatures()).length === 0, 'hooks: trust with nothing signed');
+
+  // Before open hook path rewrite for zebkit.pdf.open(path).
+  const workDir = zebkit.args.length > 1 ? zebkit.args[0] : '/tmp';
+  const baseDir = workDir.replace(/[\\/]+$/, '');
+  const realPath = `${baseDir}/pdf-plugin-open-target.pdf`;
+  const fakePath = `${baseDir}/pdf-plugin-open-missing.pdf`;
+  const targetDoc = await blank(200, 200);
+  await targetDoc.addAnnotation(0, {type: 'square', rect: [10, 10, 50, 50], interiorColor: [0, 255, 0], border: 0});
+  const targetBytes = await targetDoc.save();
+  await targetDoc.close();
+  await zebkit.fs.writeFile(realPath, targetBytes);
+  let openHookCalls = 0;
+  const removeOpen = zebkit.pdf.use({
+    before: {
+      open: (op) => {
+        if (op.path === fakePath) {
+          openHookCalls++;
+          return {...op, path: realPath};
+        }
+        return op;
+      },
+    },
+  });
+  const openedByHook = await zebkit.pdf.open(fakePath);
+  check(openHookCalls === 1 && (await openedByHook.annotations(0)).length === 1,
+        'plugin: before open hook rewrites path', openHookCalls);
+  await openedByHook.close();
+  removeOpen();
+  await zebkit.fs.remove(realPath);
+
+  // OCR cache invalidation across redact(), flatten(), and rotatePage().
+  let ocrCount = 0;
+  const ocrDoc = await blank();
+  await ocrDoc.use({
+    ocr: () => {
+      ocrCount++;
+      return [{text: `ocr pass ${ocrCount}`, box: [10, 10, 80, 20]}];
+    },
+  });
+  check(await ocrDoc.text(0) === 'ocr pass 1' && ocrCount === 1, 'plugin: OCR initial run');
+  check(await ocrDoc.text(0) === 'ocr pass 1' && ocrCount === 1, 'plugin: OCR cached result reused');
+  await ocrDoc.redact(0, [[150, 150, 180, 180]], 0);
+  check(await ocrDoc.text(0) === 'ocr pass 2' && ocrCount === 2, 'plugin: redact() invalidates OCR cache');
+  await ocrDoc.flatten(0);
+  check(await ocrDoc.text(0) === 'ocr pass 3' && ocrCount === 3, 'plugin: flatten() invalidates OCR cache');
+  await ocrDoc.rotatePage(0, 90);
+  check(await ocrDoc.text(0) === 'ocr pass 4' && ocrCount === 4, 'plugin: rotatePage() invalidates OCR cache');
+  await ocrDoc.close();
 }
 } catch (e) {
   check(false, 'an exception', e.stack || String(e));

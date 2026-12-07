@@ -18,6 +18,23 @@ const (
 	EmbedSurface  EmbedMode = C.ZEBKIT_EMBED_SURFACE
 )
 
+const (
+	EmbedCapSupported      uint32 = C.ZEBKIT_EMBED_CAP_SUPPORTED
+	EmbedCapReparent       uint32 = C.ZEBKIT_EMBED_CAP_REPARENT
+	EmbedCapDomCompositing uint32 = C.ZEBKIT_EMBED_CAP_DOM_COMPOSITING
+	EmbedCapClipRounded    uint32 = C.ZEBKIT_EMBED_CAP_CLIP_ROUNDED
+	EmbedCapZeroCopyGpu    uint32 = C.ZEBKIT_EMBED_CAP_ZERO_COPY_GPU
+)
+
+const (
+	EmbedLayoutBounds       uint32 = C.ZEBKIT_EMBED_LAYOUT_BOUNDS
+	EmbedLayoutClip         uint32 = C.ZEBKIT_EMBED_LAYOUT_CLIP
+	EmbedLayoutCornerRadii  uint32 = C.ZEBKIT_EMBED_LAYOUT_CORNER_RADII
+	EmbedLayoutVisible      uint32 = C.ZEBKIT_EMBED_LAYOUT_VISIBLE
+	EmbedLayoutZIndex       uint32 = C.ZEBKIT_EMBED_LAYOUT_Z_INDEX
+	EmbedLayoutScale        uint32 = C.ZEBKIT_EMBED_LAYOUT_SCALE
+)
+
 // EmbedLayout updates an embedded view's geometry, clip, rounded corners,
 // visibility, z-index, or scale.
 type EmbedLayout struct {

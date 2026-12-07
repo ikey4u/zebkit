@@ -995,6 +995,7 @@ class Tray:
 
     def __init__(self, png, tooltip=""):
         _require_thread("Tray()")
+        png = _bytes(png)
         error = _P()
         self._handle = _tray_new(png, len(png), tooltip.encode(), ctypes.byref(error))
         if not self._handle:
@@ -1010,6 +1011,7 @@ class Tray:
         return self._handle
 
     def set_icon(self, png):
+        png = _bytes(png)
         error = _P()
         if not _tray_set_icon(self._check(), png, len(png), ctypes.byref(error)):
             _raise(error, "the icon was refused")
@@ -1035,6 +1037,7 @@ class Tray:
         self._callbacks["click"] = callback
 
     def close(self):
+        _require_thread("Tray.close()")
         if self._handle:
             _tray_close(self._handle)
             self._handle = None
@@ -1070,6 +1073,7 @@ def main(ready, argv=None):
         return _main(len(argv), array, callback, None)
     finally:
         _alive.discard(callback)
+        _engine_thread = None
 
 
 def init(argv=None, *, settings=None):
@@ -1112,7 +1116,8 @@ def set_engine_settings(settings):
 def engine_settings():
     """{"explicit": ..., "effective": ...}."""
     _require_thread("engine_settings()")
-    return json.loads(_string(_get_engine_settings()))
+    value = _string(_get_engine_settings())
+    return json.loads(value) if value else None
 
 
 def pump():
@@ -1412,6 +1417,7 @@ class Request:
 
     def __init__(self, handle):
         self._handle = handle
+        self._lock = threading.Lock()
         self.url = _text(_request_url(handle))
         self.method = _text(_request_method(handle))
         self.headers = {}
@@ -1424,16 +1430,34 @@ class Request:
         self.body = ctypes.string_at(body, size.value) if body else None
 
     def _take(self):
-        handle, self._handle = self._handle, None
+        with self._lock:
+            handle, self._handle = self._handle, None
         if not handle:
             raise Error("the request is answered already")
         return handle
 
+    @property
+    def answered(self):
+        with self._lock:
+            return self._handle is None
+
     def __del__(self):
         # Nobody answered it, and nobody can now: not found, so that the page
         # does not wait for good.
-        if getattr(self, "_handle", None):
-            _request_respond(self._take(), 404, None, b"", 0)
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                handle, self._handle = getattr(self, "_handle", None), None
+        else:
+            handle, self._handle = getattr(self, "_handle", None), None
+        if handle:
+            try:
+                if _engine_thread is None or threading.get_ident() == _engine_thread:
+                    _request_respond(handle, 404, None, b"", 0)
+                else:
+                    post(lambda h=handle: _request_respond(h, 404, None, b"", 0))
+            except Exception:  # noqa: BLE001 - interpreter shutdown
+                pass
 
     def respond(self, status=200, body=b"", headers=None):
         body = _bytes(body)
@@ -1447,6 +1471,7 @@ class Request:
 
 def scheme_register(scheme, flags=SCHEME_STANDARD | SCHEME_SECURE | SCHEME_FETCH):
     """Makes scheme one of the application's: before main()."""
+    _require_thread("scheme_register()")
     return bool(_scheme_register(scheme.encode(), flags))
 
 
@@ -1464,8 +1489,11 @@ def scheme_handle(scheme, function):
         try:
             function(request)
         except Exception:  # noqa: BLE001
-            if request._handle:
-                request.respond(500, b"the application's handler failed", {"Content-Type": "text/plain"})
+            if not request.answered:
+                try:
+                    request.respond(500, b"the application's handler failed", {"Content-Type": "text/plain"})
+                except Error:
+                    pass
             raise
     callback = _SCHEME(_guard(handle)) if function is not None else _SCHEME()
     _scheme_handle(scheme.encode(), callback, None)
@@ -1986,12 +2014,22 @@ class PdfHooks:
                 reason[0] = _give(f"a hook failed: {e}")
                 return 1
         thunk = _BEFORE(call)
-        return _register_before(self._handle, event.encode(), thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_before(self._handle, event.encode(), thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def after(self, event, function):
         """function(operation), with "inverse" when it can be undone."""
         thunk = _AFTER(_guard(lambda pdf, operation, data: function(json.loads(operation))))
-        return _register_after(self._handle, event.encode(), thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_after(self._handle, event.encode(), thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def appearance(self, type_name, function):
         """function(canvas, annotation, width, height) -> True when drawn. The
@@ -2002,7 +2040,12 @@ class PdfHooks:
             except Exception:  # noqa: BLE001
                 return False
         thunk = _APPEARANCE(call)
-        return _register_appearance(self._handle, type_name.encode(), thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_appearance(self._handle, type_name.encode(), thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def kind(self, name, prefix, subtype=None, schema=None, check=None, draw=None, hit_test=None):
         """A kind of annotation of the application's own."""
@@ -2045,7 +2088,12 @@ class PdfHooks:
             _lent(canvas, lambda lent: function(lent, page, {"width": i.width, "height": i.height, "scale": i.scale,
                                                              "rotation": i.rotation, "matrix": list(i.matrix)}))
         thunk = _LAYER(_guard(call))
-        return _register_layer(self._handle, 1 if above else 0, thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_layer(self._handle, 1 if above else 0, thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def ocr(self, function):
         """function(page, width, height, rgba, scale) -> [{"text", "box"}] or None."""
@@ -2056,7 +2104,12 @@ class PdfHooks:
                 return None
             return _give(json.dumps(lines)) if lines else None
         thunk = _OCR(call)
-        return _register_ocr(self._handle, thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_ocr(self._handle, thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def font(self, function):
         """function(family) -> a font's bytes, or None. "" is for what the standard fonts lack."""
@@ -2067,10 +2120,16 @@ class PdfHooks:
                 return None
             if not bytes_:
                 return None
+            bytes_ = bytes(bytes_)
             size[0] = len(bytes_)
             return _pdf_bytes(bytes_, len(bytes_))
         thunk = _FONT(call)
-        return _register_font(self._handle, thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_font(self._handle, thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def trust(self, function):
         """function(signature, pkcs7) -> True, False or None."""
@@ -2081,7 +2140,12 @@ class PdfHooks:
                 return 0
             return 1 if answer is True else -1 if answer is False else 0
         thunk = _TRUST(call)
-        return _register_trust(self._handle, thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_trust(self._handle, thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def action(self, function):
         """function(action) -> True when the application has done it."""
@@ -2091,7 +2155,12 @@ class PdfHooks:
             except Exception:  # noqa: BLE001
                 return False
         thunk = _ACTION(call)
-        return _register_action(self._handle, thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_action(self._handle, thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
     def input(self, tool, function):
         """function(points) -> new points, or None for no change."""
@@ -2102,7 +2171,12 @@ class PdfHooks:
                 return None
             return _give(json.dumps(changed)) if changed is not None else None
         thunk = _INPUT(call)
-        return _register_input(self._handle, tool.encode(), thunk, _keep(thunk), _hook_destroy)
+        kept = _keep(thunk)
+        hook = _register_input(self._handle, tool.encode(), thunk, kept, _hook_destroy)
+        if hook < 0:
+            _hook_keep.pop(kept, None)
+            raise Error("the hook cannot be registered")
+        return hook
 
 
 pdf_hooks = PdfHooks()
@@ -2244,6 +2318,7 @@ class Context:
     closes its views."""
 
     def __init__(self):
+        _require_thread("Context()")
         self._handle = _context_new()
         if not self._handle:
             raise Error("cannot create a context")
@@ -2255,6 +2330,7 @@ class Context:
         return self._handle
 
     def close(self):
+        _require_thread("Context.close()")
         handle, self._handle = self._handle, None
         if handle:
             _context_close(handle)
@@ -2271,11 +2347,13 @@ class Script:
     zebkit.* is there, without a page. Engine thread only."""
 
     def __init__(self, args=()):
-        argv = [b"zebkit"] + [str(a).encode() for a in args]
-        array = (ctypes.c_char_p * len(argv))(*argv)
+        _require_thread("Script()")
+        argv = [str(a).encode() for a in args]
+        array = (ctypes.c_char_p * len(argv))(*argv) if argv else None
         self._handle = _script_new(len(argv), array)
         if not self._handle:
             raise Error("cannot create a script runtime")
+        self._idle = _Alive()
 
     def _check(self):
         _require_thread("a script runtime")
@@ -2313,13 +2391,21 @@ class Script:
         handle = self._check()
         def idle(data):
             _alive.discard(callback)
+            self._idle.discard(callback)
             function()
         callback = _TASK(_guard(idle))
         _alive.add(callback)
+        self._idle.add(callback)
         _script_on_idle(handle, callback, None)
 
     def close(self):
+        _require_thread("Script.close()")
         handle, self._handle = self._handle, None
+        for callback in list(getattr(self, "_idle", {}).values()):
+            _alive.discard(callback)
+            _retire(callback)
+        if hasattr(self, "_idle"):
+            self._idle.clear()
         if handle:
             _script_destroy(handle)
 
@@ -2469,6 +2555,7 @@ _embed_get_state = _declare("zebkit_embed_get_state", _B, _V, ctypes.POINTER(_Em
 
 def embed_capabilities(mode):
     """Supported EMBED_CAP_* bitmask for mode (<zebkit/embed.h>)."""
+    _require_thread("embed_capabilities()")
     return int(_embed_capabilities(int(mode)))
 
 
@@ -2523,17 +2610,30 @@ class _ViewEmbed:
         target.native_parent = int(native_parent)
         target.initial = _make_embed_layout(bounds, clip, corner_radii, visible, z_index, scale)
         cb = _EMBED_READY()
+        previous = self._callbacks.get("embed-ready")
         if on_ready is not None:
             def done(v, ok, err, d):
                 _alive.discard(cb)
+                if getattr(self, "_callbacks", None) and self._callbacks.get("embed-ready") is cb:
+                    self._callbacks.pop("embed-ready", None)
+                _retire(cb)
                 on_ready(bool(ok), _text(err) if err is not None else None)
             cb = _EMBED_READY(_guard(done))
             _alive.add(cb)
+            self._callbacks["embed-ready"] = cb
+        else:
+            self._callbacks.pop("embed-ready", None)
         error = _P()
         if not _embed_attach(handle, ctypes.byref(target), cb, None, ctypes.byref(error)):
             if on_ready is not None:
                 _alive.discard(cb)
+            if previous is not None:
+                self._callbacks["embed-ready"] = previous
+            elif "embed-ready" in self._callbacks:
+                self._callbacks.pop("embed-ready", None)
             _raise(error, "embed attach refused")
+        if previous is not None:
+            _retire(previous)
 
     def embed_detach(self, restore_window=False):
         error = _P()
@@ -2547,9 +2647,10 @@ class _ViewEmbed:
             _raise(error, "embed update refused")
 
     def embed_set_hit_exclusions(self, rects):
+        rects = list(rects)
         arr = (_Rect * len(rects))(*(_Rect(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rects))
         error = _P()
-        if not _embed_set_hit_exclusions(self._check(), arr if len(rects) else None, len(rects), ctypes.byref(error)):
+        if not _embed_set_hit_exclusions(self._check(), arr if rects else None, len(rects), ctypes.byref(error)):
             _raise(error, "embed hit exclusions refused")
 
     def embed_begin_batch(self):
@@ -2651,6 +2752,7 @@ class Frame:
     application holds as many as set_max_frames_in_flight allows."""
 
     def __init__(self, pointer):
+        self._lock = threading.Lock()
         self._pointer = pointer
         frame = pointer.contents
         self.sequence = frame.sequence
@@ -2672,33 +2774,46 @@ class Frame:
     def pixels(self):
         """The shared memory frame's pixels, copied: stride bytes a row,
         format BGRA8 or RGBA8; None for a GPU buffer or once released."""
-        if not self._pointer:
-            return None
-        frame = self._pointer.contents
-        if frame.kind != FRAME_SHARED_MEMORY or not frame.pixels or frame.height <= 0:
-            return None
-        return ctypes.string_at(frame.pixels, frame.stride * (frame.height - 1) + frame.width * 4)
+        with self._lock:
+            pointer = self._pointer
+            if not pointer:
+                return None
+            frame = pointer.contents
+            if frame.kind != FRAME_SHARED_MEMORY or not frame.pixels or frame.height <= 0:
+                return None
+            return ctypes.string_at(frame.pixels, frame.stride * (frame.height - 1) + frame.width * 4)
 
     def memory(self):
         """The shared memory frame's pixels without a copy, as pixels()
         has them: a read-only memoryview valid until release(), which must
         not be used after it; None for a GPU buffer or once released."""
-        if not self._pointer:
-            return None
-        frame = self._pointer.contents
-        if frame.kind != FRAME_SHARED_MEMORY or not frame.pixels or frame.height <= 0:
-            return None
-        size = frame.stride * (frame.height - 1) + frame.width * 4
-        return memoryview((ctypes.c_char * size).from_address(frame.pixels)).toreadonly()
+        with self._lock:
+            pointer = self._pointer
+            if not pointer:
+                return None
+            frame = pointer.contents
+            if frame.kind != FRAME_SHARED_MEMORY or not frame.pixels or frame.height <= 0:
+                return None
+            size = frame.stride * (frame.height - 1) + frame.width * 4
+            return memoryview((ctypes.c_char * size).from_address(frame.pixels)).toreadonly()
 
     def iosurface_mach_port(self):
         """macOS: a send right to the frame's IOSurface, for another process; 0 elsewhere."""
-        return _frame_mach_port(self._pointer) if self._pointer else 0
+        with self._lock:
+            return _frame_mach_port(self._pointer) if self._pointer else 0
 
     def release(self):
-        pointer, self._pointer = self._pointer, None
+        lock = getattr(self, "_lock", None)
+        if lock is not None:
+            with lock:
+                pointer, self._pointer = getattr(self, "_pointer", None), None
+        else:
+            pointer, self._pointer = getattr(self, "_pointer", None), None
         if pointer:
-            _frame_release(pointer)
+            try:
+                _frame_release(pointer)
+            except Exception:  # noqa: BLE001 - interpreter shutdown
+                pass
 
     def __enter__(self):
         return self
@@ -3117,6 +3232,7 @@ class MediaCapture:
         return json.loads(value) if value else None
 
     def close(self):
+        _require_thread("MediaCapture.close()")
         handle, self._handle = getattr(self, "_handle", None), None
         if handle:
             _media_capture_free(handle)
@@ -3998,6 +4114,7 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
         return bool(_view_authentication_ui(self._check(), bool(enabled)))
 
     def close(self):
+        _require_thread("View.close()")
         if not self._closed:
             _view_close(self._handle)
 

@@ -1071,6 +1071,8 @@ fn libraries() {
             let outcome = block_on(lib.call(function, Value::Null));
             note(outcome.as_ref().is_err_and(|e| e.code == code), &format!("js: {function} is {}", code.name()), format!("{outcome:?}"));
         }
+        let empty_fn = block_on(lib.call("", Value::Null));
+        note(empty_fn.as_ref().is_err_and(|e| e.code == Code::BadArguments), "js: empty function name is BAD_ARGUMENTS", format!("{empty_fn:?}"));
         let first = lib.call("later", Value::parse("[1, 200]").unwrap());
         let queued = lib.call("double", Value::parse("[1]").unwrap());
         queued.cancel();

@@ -247,7 +247,9 @@ unsafe extern "C" fn host_called(
     part_count: usize,
     data: *mut c_void,
 ) {
-    let state = &*data.cast::<HostState>();
+    let state_ptr = data.cast_const().cast::<HostState>();
+    Arc::increment_strong_count(state_ptr);
+    let state = Arc::from_raw(state_ptr);
     let name = if name.is_null() { String::new() } else { CStr::from_ptr(name).to_string_lossy().into_owned() };
     let text = if args_json.is_null() { "[]".into() } else { CStr::from_ptr(args_json).to_string_lossy() };
     let args = Reply { value: Value::parse(&text).unwrap_or_default(), parts: copy_parts(parts, part_count) };
@@ -417,13 +419,8 @@ unsafe extern "C" fn told(
 pub struct Library {
     handle: Arc<Handle>,
     ready: Arc<Shared>,
-    host: *mut HostState,
+    host: Option<Arc<HostState>>,
 }
-
-// SAFETY: `host` is used on the engine's thread only: made at load, freed at
-// close (Drop, which posts itself there).
-unsafe impl Send for Library {}
-unsafe impl Sync for Library {}
 
 impl Library {
     /// Loads the library at `path` (a folder with `index.mjs`, or one `.mjs`
@@ -459,11 +456,19 @@ impl Library {
             return Err(unsafe { take_error(error, "the library was not loaded") });
         }
         let handle = Arc::new(Handle { raw: RwLock::new(raw) });
-        let mut state = ptr::null_mut();
-        if !host.functions.is_empty() {
-            state = Box::into_raw(Box::new(HostState { handle: handle.clone(), functions: host.functions }));
-            unsafe { sys::zebkit_library_set_host(raw, Some(host_called), state.cast()) }
-        }
+        let state = if host.functions.is_empty() {
+            None
+        } else {
+            let state = Arc::new(HostState { handle: handle.clone(), functions: host.functions });
+            unsafe {
+                sys::zebkit_library_set_host(
+                    raw,
+                    Some(host_called),
+                    Arc::as_ptr(&state).cast_mut().cast(),
+                )
+            }
+            Some(state)
+        };
         Ok(Library { handle, ready, host: state })
     }
 
@@ -484,6 +489,15 @@ impl Library {
     /// Arguments are copied before it returns. Any thread.
     pub fn call_with(&self, function: &str, args: &Value, parts: &[&[u8]], timeout: Option<Duration>) -> Call {
         let shared = Arc::new(Shared::default());
+        if function.is_empty() {
+            shared.finish(Err(LibraryError {
+                code: Code::BadArguments,
+                message: "function name must not be empty".into(),
+                name: String::new(),
+                stack: String::new(),
+            }));
+            return Call { shared, handle: self.handle.clone(), id: 0 };
+        }
         let function = c_string(function);
         let args = if args.is_null() { None } else { Some(c_string(&args.to_json())) };
         let list: Vec<sys::zebkit_part> = parts.iter().map(|part| sys::zebkit_part { data: part.as_ptr(), size: part.len() }).collect();
@@ -535,8 +549,7 @@ impl Library {
 impl Drop for Library {
     fn drop(&mut self) {
         let handle = self.handle.clone();
-        // The address only: Send, and freed on the engine's thread.
-        let host = self.host as usize;
+        let host = self.host.take();
         let close = move || {
             let mut raw = handle.raw.write().unwrap_or_else(|poisoned| poisoned.into_inner());
             if !raw.is_null() {
@@ -544,10 +557,7 @@ impl Drop for Library {
                 *raw = ptr::null_mut();
             }
             drop(raw);
-            // No request reaches it after close.
-            if host != 0 {
-                drop(unsafe { Box::from_raw(host as *mut HostState) });
-            }
+            drop(host);
         };
         if on_engine_thread() {
             close();

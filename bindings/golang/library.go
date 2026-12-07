@@ -157,11 +157,12 @@ func goZkLibraryHost(request C.uint64_t, name *C.char, args *C.char, parts *C.ze
 	if !ok {
 		return
 	}
-	function, known := host.functions[goString(name)]
+	funcName := goString(name)
+	function, known := host.functions[funcName]
 	argsCopy, partsCopy := json.RawMessage(goString(args)), copyParts(parts, count)
 	go func() {
 		if !known {
-			host.library.answer(uint64(request), nil, nil, fmt.Errorf("the application has no function %q", goString(name)))
+			host.library.answer(uint64(request), nil, nil, fmt.Errorf("the application has no function %q", funcName))
 			return
 		}
 		value, valueParts, err := function(argsCopy, partsCopy)
@@ -311,6 +312,9 @@ var ErrLibraryClosed = &Error{"the library is closed"}
 // engine's thread. The call's number is for Cancel. Any goroutine.
 func (l *Library) Call(function string, args json.RawMessage, parts [][]byte, timeout time.Duration,
 	done func(LibraryResult)) (uint64, error) {
+	if function == "" {
+		return 0, &Error{"function name must not be empty"}
+	}
 	l.mu.RLock()
 	defer l.mu.RUnlock()
 	if l.closed {

@@ -493,7 +493,15 @@ impl Document {
 
     /// The document as a file, whole or with its changes appended.
     pub fn save(&mut self, incremental: bool) -> Result<Bytes, Error> {
-        let flags = if incremental { sys::ZEBKIT_PDF_SAVE_INCREMENTAL } else { 0 };
+        self.save_with(incremental, false)
+    }
+
+    /// Saves the document, optionally stripping encryption/security dictionaries.
+    pub fn save_with(&mut self, incremental: bool, no_security: bool) -> Result<Bytes, Error> {
+        let mut flags = if incremental { sys::ZEBKIT_PDF_SAVE_INCREMENTAL } else { 0 };
+        if no_security {
+            flags |= sys::ZEBKIT_PDF_SAVE_NO_SECURITY;
+        }
         let (mut size, mut error) = (0, std::ptr::null_mut());
         unsafe {
             let data = sys::zebkit_pdf_save(self.raw, flags, &mut size, &mut error);
@@ -892,25 +900,136 @@ pub fn hook_kind<F>(document: Option<&Document>, kind: Kind<'_, F>) -> Result<Ho
 where
     F: Fn(&mut Canvas, &str, f64, f64) -> bool + Send + Sync + 'static,
 {
+    hook_kind_with(
+        document,
+        KindWith {
+            name: kind.name,
+            prefix: kind.prefix,
+            subtype: kind.subtype,
+            schema: kind.schema,
+            draw: kind.draw,
+            check: None::<fn(&str) -> Option<String>>,
+            hit_test: None::<fn(&str, f64, f64) -> bool>,
+        },
+    )
+}
+
+/// Full specification of a custom annotation kind, including optional `check` and
+/// `hit_test` callbacks ([`hook_kind_with`]).
+pub struct KindWith<'a, F, C, H> {
+    pub name: &'a str,
+    pub prefix: &'a str,
+    pub subtype: Option<&'a str>,
+    pub schema: Option<&'a str>,
+    pub draw: F,
+    pub check: Option<C>,
+    pub hit_test: Option<H>,
+}
+
+struct KindCallbacks<F, C, H> {
+    draw: F,
+    check: Option<C>,
+    hit_test: Option<H>,
+}
+
+unsafe extern "C" fn kind_draw_trampoline<F, C, H>(
+    canvas: *mut sys::zebkit_canvas,
+    _pdf: *mut sys::zebkit_pdf,
+    _page: c_int,
+    _index: c_int,
+    annotation: *const c_char,
+    width: f64,
+    height: f64,
+    data: *mut c_void,
+) -> bool
+where
+    F: Fn(&mut Canvas, &str, f64, f64) -> bool + 'static,
+{
+    let callbacks = &*data.cast::<KindCallbacks<F, C, H>>();
+    let text = string_from(annotation).unwrap_or_default();
+    let raw = canvas;
+    let mut canvas = Canvas::borrowed(raw);
+    let drawn = catch_unwind(AssertUnwindSafe(|| (callbacks.draw)(&mut canvas, &text, width, height)))
+        .unwrap_or(false);
+    kept_or_abort(canvas.is(raw));
+    drawn
+}
+
+unsafe extern "C" fn kind_check_trampoline<F, C, H>(
+    data_json: *const c_char,
+    data: *mut c_void,
+) -> *mut c_char
+where
+    C: Fn(&str) -> Option<String> + 'static,
+{
+    let callbacks = &*data.cast::<KindCallbacks<F, C, H>>();
+    let Some(ref check) = callbacks.check else {
+        return std::ptr::null_mut();
+    };
+    let text = string_from(data_json).unwrap_or_default();
+    match catch_unwind(AssertUnwindSafe(|| check(&text))) {
+        Ok(Some(problem)) if !problem.is_empty() => give_string(&problem),
+        Ok(_) => std::ptr::null_mut(),
+        Err(_) => give_string("a kind check panicked"),
+    }
+}
+
+unsafe extern "C" fn kind_hit_test_trampoline<F, C, H>(
+    _pdf: *mut sys::zebkit_pdf,
+    _page: c_int,
+    _index: c_int,
+    annotation: *const c_char,
+    x: f64,
+    y: f64,
+    data: *mut c_void,
+) -> bool
+where
+    H: Fn(&str, f64, f64) -> bool + 'static,
+{
+    let callbacks = &*data.cast::<KindCallbacks<F, C, H>>();
+    let Some(ref hit_test) = callbacks.hit_test else {
+        return false;
+    };
+    let text = string_from(annotation).unwrap_or_default();
+    catch_unwind(AssertUnwindSafe(|| hit_test(&text, x, y))).unwrap_or(false)
+}
+
+/// Registers a kind with optional validation (`check`) and `hit_test` callbacks.
+pub fn hook_kind_with<F, C, H>(
+    document: Option<&Document>,
+    kind: KindWith<'_, F, C, H>,
+) -> Result<Hook, Error>
+where
+    F: Fn(&mut Canvas, &str, f64, f64) -> bool + Send + Sync + 'static,
+    C: Fn(&str) -> Option<String> + Send + Sync + 'static,
+    H: Fn(&str, f64, f64) -> bool + Send + Sync + 'static,
+{
     let name = c_string(kind.name);
     let prefix = c_string(kind.prefix);
     let subtype = kind.subtype.map(c_string);
     let schema = kind.schema.map(c_string);
+    let has_check = kind.check.is_some();
+    let has_hit_test = kind.hit_test.is_some();
+    let raw_data = boxed(KindCallbacks {
+        draw: kind.draw,
+        check: kind.check,
+        hit_test: kind.hit_test,
+    });
     let raw = sys::zebkit_pdf_kind {
         name: name.as_ptr(),
         prefix: prefix.as_ptr(),
         subtype: subtype.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
         schema: schema.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
-        check: None,
-        draw: Some(appearance_trampoline::<F>),
-        hit_test: None,
-        data: boxed(kind.draw),
-        destroy: Some(destroy_boxed::<F>),
+        check: if has_check { Some(kind_check_trampoline::<F, C, H>) } else { None },
+        draw: Some(kind_draw_trampoline::<F, C, H>),
+        hit_test: if has_hit_test { Some(kind_hit_test_trampoline::<F, C, H>) } else { None },
+        data: raw_data,
+        destroy: Some(destroy_boxed::<KindCallbacks<F, C, H>>),
     };
     let mut error = std::ptr::null_mut();
     let id = unsafe { sys::zebkit_pdf_hook_kind(Document::raw_or_null(document), &raw, &mut error) };
     if id <= 0 {
-        unsafe { destroy_boxed::<F>(raw.data) };
+        unsafe { destroy_boxed::<KindCallbacks<F, C, H>>(raw.data) };
         return Err(unsafe { take_error(error, "the kind cannot be registered") });
     }
     Ok(Hook(id))

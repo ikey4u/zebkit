@@ -32,6 +32,13 @@
 #include "zebkit/engine/path_utf8.h"
 #include "zebkit/engine/pdf_script.h"
 
+namespace zebkit::pdf {
+zebkit_pdf* OpenFileForPage(const std::string& path,
+                            const char* password,
+                            const std::string& origin,
+                            char** error);
+}
+
 namespace {
 
 // The page's side, before the page's own script: @post sends a string to the
@@ -186,15 +193,32 @@ struct zebkit_viewer {
     return it == grants.end() ? nullptr : &it->second;
   }
 
-  zebkit::page_api::Result Pdf(const std::string& method,
+  zebkit::page_api::Result Pdf(const std::string& origin,
+                               const std::string& method,
                                base::ListValue args) {
     using zebkit::page_api::Error;
     using zebkit::page_api::Ok;
-    if (method == "open" || method == "create") {
+    if (method == "open" || method == "openFile" || method == "create") {
+      if (documents.size() >= 128)
+        return Error("too many open documents");
       char* error = nullptr;
       zebkit_pdf* pdf = nullptr;
       if (method == "create") {
         pdf = zebkit_pdf_new(&error);
+      } else if (method == "openFile") {
+        const base::Value* source = args.empty() ? nullptr : &args[0];
+        if (!source || !source->is_string() || source->GetString().empty() ||
+            source->GetString().find('\0') != std::string::npos) {
+          return Error("openFile() takes a file path");
+        }
+        const std::string password = args.size() > 1 && args[1].is_string()
+                                         ? args[1].GetString()
+                                         : std::string();
+        if (password.find('\0') != std::string::npos)
+          return Error("invalid password");
+        pdf = zebkit::pdf::OpenFileForPage(
+            source->GetString(), password.empty() ? nullptr : password.c_str(),
+            origin, &error);
       } else {
         // A page gives bytes; a string from a page is not a path.
         const base::Value* source = args.empty() ? nullptr : &args[0];
@@ -215,7 +239,14 @@ struct zebkit_viewer {
         free(error);
         return Error(message);
       }
-      const int id = next_document++;
+      int id = next_document++;
+      if (next_document <= 0)
+        next_document = 1;
+      while (documents.contains(id)) {
+        id = next_document++;
+        if (next_document <= 0)
+          next_document = 1;
+      }
       documents[id] = pdf;
       return Ok(base::Value(id));
     }
@@ -351,7 +382,7 @@ char* zebkit_viewer_handle(zebkit_viewer* viewer,
                  ? Error("zebkit.url.registrableDomain needs zebkit's engine")
                  : zebkit::page_api::UrlParse(*method, list);
   } else if (*module == "pdf") {
-    result = viewer->Pdf(*method, std::move(list));
+    result = viewer->Pdf(from, *method, std::move(list));
   } else if (*module == "fs") {
     const std::string path =
         !list.empty() && list[0].is_string() ? list[0].GetString() : "";
