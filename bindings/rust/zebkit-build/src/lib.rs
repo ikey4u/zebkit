@@ -7,10 +7,10 @@
 //!
 //! ```toml
 //! [dependencies]
-//! zebkit = "0.8.0"
+//! zebkit = "0.8.1"
 //!
 //! [build-dependencies]
-//! zebkit-build = "0.8.0"
+//! zebkit-build = "0.8.1"
 //! ```
 //!
 //! ```no_run

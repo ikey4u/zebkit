@@ -4,9 +4,9 @@
 #
 # Written by scripts/release.sh. The build script refuses an archive whose
 # checksum is not the one here.
-0.8.0 aarch64-apple-darwin 7500ebf2c2089827c2719c52a4cda2b54198974bd0cd00d96f0060c8c4851dd1
-0.8.0 android bae490a0681f6ab17eefefde4e2308ad4062f3c92d0e44ff9cbecee0150a7314
-0.8.0 ios c98c77cf2acda1655868f2f7e4d83c26a6b8216b309b8d7a9e002aa7e5a927d0
-0.8.0 x86_64-apple-darwin 812fdfe47ecadd208a7a7058aa4e1ce8f9fc5f8c6b801faf382ed0bfce7737cd
-0.8.0 x86_64-pc-windows-msvc 73198718af04c9fb5c2e7df95e0fb59f6f7748d3a333b323c9a82bf0e0cfdfd3
-0.8.0 x86_64-unknown-linux-gnu 9ce3eafcae0a1ffb45c8d010378baf80b726b9ede629f3bbed9b438afae1cd9e
+0.8.1 aarch64-apple-darwin c1c29b74855dfc09c9b519f6b50fd8888e793ff825ca4ba3a82f64ca9a40bd5d
+0.8.1 android 74f3ce112aedafa7586a1ad407a12a0c5246b96fd78ab17d85d59967f578c7ef
+0.8.1 ios af2e70b7a95184126f3cdc4cca5826ea12270388f11330a522fdd4ac8f076c54
+0.8.1 x86_64-apple-darwin 740966fe16db3c75acfcf93e1bc7415bf1af298583b9c8b0fe6a10db42b46f2a
+0.8.1 x86_64-pc-windows-msvc 7d628f82ddd37474e4bf6fdf49f3cd716639a575528b00bff45d36a1a71a0d26
+0.8.1 x86_64-unknown-linux-gnu 856b747343616d00e4642646241b8f542006213a9a705e97a5b84578d6194539
