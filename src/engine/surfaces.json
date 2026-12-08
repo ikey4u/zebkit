@@ -440,6 +440,10 @@
      "surface": "clipboard",
      "zebkit": false
     },
+    "IsCrossOriginSubframeAllowedToShowFilePicker": {
+     "surface": "dialog.file-system-access",
+     "zebkit": true
+    },
     "IsFileSystemAccessApiFilePickerAllowed": {
      "surface": "dialog.file-system-access",
      "zebkit": false
@@ -624,7 +628,6 @@
     "IsBuiltinComponent",
     "IsClearWindowNameForNewBrowsingContextGroupAllowed",
     "IsClipboardAllowedForServiceWorker",
-    "IsCrossOriginSubframeAllowedToShowFilePicker",
     "IsDataSaverEnabled",
     "IsDataUrlInWebWorkerOpaqueOriginEnabled",
     "IsDragAllowedByPolicy",

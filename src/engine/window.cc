@@ -829,7 +829,7 @@ JavaScriptDialogManager* Window::GetJavaScriptDialogManager(
 bool Window::HandleKeyboardEvent(WebContents* source,
                                 const input::NativeWebKeyboardEvent& event) {
   if (const KeyboardEventHandler& handler = KeyboardEventHandlerForEmbedder();
-      handler && handler.Run(this, event)) {
+      handler && handler.Run(this, source, event)) {
     return true;
   }
   return false;

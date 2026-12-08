@@ -11,11 +11,16 @@
 
 #include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
+#include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/file_select_listener.h"
 #include "net/base/directory_lister.h"
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom-forward.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
+
+#if BUILDFLAG(IS_WIN)
+#include "base/win/windows_types.h"
+#endif
 
 namespace content {
 class RenderFrameHost;
@@ -92,6 +97,9 @@ class FileSelectHelper
   // the caller.
   void ConvertToFileChooserFileInfoList(
       const std::vector<ui::SelectedFileInfo>& files);
+#if BUILDFLAG(IS_WIN)
+  void RestoreWinDisabledRoot();
+#endif
 
   // The enumeration root directory for EnumerateDirectory() and
   // RunFileChooser with kUploadFolder.
@@ -121,6 +129,11 @@ class FileSelectHelper
   // The mode of file dialog last shown.
   blink::mojom::FileChooserParams::Mode dialog_mode_ =
       blink::mojom::FileChooserParams::Mode::kOpen;
+
+#if BUILDFLAG(IS_WIN)
+  // Top-level GA_ROOT owner disabled while a child HWND hosts a file dialog.
+  HWND win_disabled_root_ = nullptr;
+#endif
 };
 
 }  // namespace zebkit

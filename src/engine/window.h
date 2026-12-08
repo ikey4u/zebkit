@@ -139,6 +139,7 @@ class Window : public content::WebContentsDelegate,
   // returns true when it takes it (the application menu's keys).
   using KeyboardEventHandler = base::RepeatingCallback<bool(
       Window* window,
+      content::WebContents* source,
       const input::NativeWebKeyboardEvent& event)>;
   static void SetKeyboardEventHandler(KeyboardEventHandler handler);
 

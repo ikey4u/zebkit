@@ -57,9 +57,6 @@ bool ShowViewsJavaScriptDialog(content::WebContents* contents, const std::u16str
   // window anyone sees: the dialog would wait for no one.
   if (HasNoDisplay(contents))
     return false;
-  gfx::NativeWindow window = contents->GetTopLevelNativeWindow();
-  if (!window || !views::Widget::GetWidgetForNativeWindow(window))
-    return false;
   auto answer = std::make_shared<Answer>();
   answer->callback = std::move(callback);
   auto* box = new views::MessageBoxView(message);
@@ -86,8 +83,11 @@ bool ShowViewsJavaScriptDialog(content::WebContents* contents, const std::u16str
       answer, box, type));
   delegate->SetCancelCallback(base::BindOnce([](std::shared_ptr<Answer> answer) { answer->Run(false, {}); }, answer));
   delegate->SetCloseCallback(base::BindOnce([](std::shared_ptr<Answer> answer) { answer->Run(false, {}); }, answer));
-  views::Widget* widget = views::DialogDelegate::CreateDialogWidget(std::move(delegate), gfx::NativeWindow(),
-                                                                   window);
+  views::Widget* widget = CreateDialogWidgetForContents(contents, std::move(delegate));
+  if (!widget) {
+    callback = std::move(answer->callback);
+    return false;
+  }
   widget->Show();
   Prune();
   Shown().emplace(contents, widget->GetWeakPtr());

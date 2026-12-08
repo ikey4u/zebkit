@@ -1068,12 +1068,14 @@ def main(ready, argv=None):
     array = (ctypes.c_char_p * (len(argv) + 1))(*[a.encode() for a in argv], None)
     callback = _TASK(_guard(lambda data: ready()))
     _alive.add(callback)
-    _engine_thread = threading.get_ident()
+    previous_thread = _engine_thread
+    if previous_thread is None:
+        _engine_thread = threading.get_ident()
     try:
         return _main(len(argv), array, callback, None)
     finally:
         _alive.discard(callback)
-        _engine_thread = None
+        _engine_thread = previous_thread
 
 
 def init(argv=None, *, settings=None):

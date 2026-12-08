@@ -21,8 +21,6 @@ base::OnceClosure ShowSignInDialog(content::WebContents* contents, const std::u1
   if (HasNoDisplay(contents))
     return base::OnceClosure();
   NSWindow* window = contents->GetTopLevelNativeWindow().GetNativeNSWindow();
-  if (!window)
-    return base::OnceClosure();
   NSAlert* alert = [[NSAlert alloc] init];
   alert.messageText = base::SysUTF16ToNSString(title);
   alert.informativeText = base::SysUTF16ToNSString(message);
@@ -38,27 +36,19 @@ base::OnceClosure ShowSignInDialog(content::WebContents* contents, const std::u1
   alert.accessoryView = fields;
   alert.window.initialFirstResponder = username;
   auto shared = std::make_shared<SignInAnswer>(std::move(answer));
-  // A sheet: it answers after this returns, as the views dialog does.
-  [alert beginSheetModalForWindow:window
-                completionHandler:^(NSModalResponse response) {
-                  if (!*shared)
-                    return;
-                  if (response == NSAlertFirstButtonReturn)
-                    std::move(*shared).Run(std::make_pair(base::SysNSStringToUTF16(username.stringValue),
-                                                          base::SysNSStringToUTF16(password.stringValue)));
-                  else
-                    std::move(*shared).Run(std::nullopt);
-                }];
-  // Closed unanswered: the answer is dropped first, so that the completion
-  // handler ending the sheet runs nothing.
-  __weak NSWindow* weak_window = window;
-  __weak NSAlert* weak_alert = alert;
-  return base::BindOnce(^{
-    shared->Reset();
-    NSAlert* shown = weak_alert;
-    if (shown && weak_window)
-      [weak_window endSheet:shown.window returnCode:NSModalResponseAbort];
-  });
+  return PresentMacAlert(
+      alert, window,
+      base::BindOnce(^(NSModalResponse response) {
+        if (!*shared)
+          return;
+        if (response == NSAlertFirstButtonReturn) {
+          std::move(*shared).Run(std::make_pair(
+              base::SysNSStringToUTF16(username.stringValue),
+              base::SysNSStringToUTF16(password.stringValue)));
+        } else {
+          std::move(*shared).Run(std::nullopt);
+        }
+      }));
 }
 
 }  // namespace zebkit

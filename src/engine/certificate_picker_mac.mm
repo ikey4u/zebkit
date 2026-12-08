@@ -21,8 +21,6 @@ base::OnceClosure ShowCertificatePicker(content::WebContents* contents, const st
   if (HasNoDisplay(contents) || names.empty())
     return base::OnceClosure();
   NSWindow* window = contents->GetTopLevelNativeWindow().GetNativeNSWindow();
-  if (!window)
-    return base::OnceClosure();
   NSAlert* alert = [[NSAlert alloc] init];
   alert.messageText = @"Choose a certificate";
   alert.informativeText = base::SysUTF16ToNSString(host + u" asks for a certificate.");
@@ -33,25 +31,17 @@ base::OnceClosure ShowCertificatePicker(content::WebContents* contents, const st
     [list addItemWithTitle:base::SysUTF16ToNSString(name)];
   alert.accessoryView = list;
   auto shared = std::make_shared<CertificateAnswer>(std::move(answer));
-  [alert beginSheetModalForWindow:window
-                completionHandler:^(NSModalResponse response) {
-                  if (!*shared)
-                    return;
-                  if (response == NSAlertFirstButtonReturn && list.indexOfSelectedItem >= 0)
-                    std::move(*shared).Run(static_cast<size_t>(list.indexOfSelectedItem));
-                  else
-                    std::move(*shared).Run(std::nullopt);
-                }];
-  // Closed unanswered: the answer is dropped first, so that the completion
-  // handler ending the sheet runs nothing.
-  __weak NSWindow* weak_window = window;
-  __weak NSAlert* weak_alert = alert;
-  return base::BindOnce(^{
-    shared->Reset();
-    NSAlert* shown = weak_alert;
-    if (shown && weak_window)
-      [weak_window endSheet:shown.window returnCode:NSModalResponseAbort];
-  });
+  return PresentMacAlert(
+      alert, window,
+      base::BindOnce(^(NSModalResponse response) {
+        if (!*shared)
+          return;
+        if (response == NSAlertFirstButtonReturn && list.indexOfSelectedItem >= 0) {
+          std::move(*shared).Run(static_cast<size_t>(list.indexOfSelectedItem));
+        } else {
+          std::move(*shared).Run(std::nullopt);
+        }
+      }));
 }
 
 }  // namespace zebkit

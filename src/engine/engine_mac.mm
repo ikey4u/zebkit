@@ -23,7 +23,9 @@
 #include "base/path_service.h"
 #include "base/strings/string_util.h"
 #include "base/strings/sys_string_conversions.h"
+#include "base/task/current_thread.h"
 #include "base/task/single_thread_task_runner.h"
+#include "components/input/native_web_keyboard_event.h"
 #include "content/public/browser/context_factory.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
@@ -33,6 +35,8 @@
 #include "sandbox/mac/seatbelt_exec.h"
 #include "services/device/public/cpp/geolocation/geolocation_system_permission_manager.h"
 #include "services/device/public/cpp/geolocation/system_geolocation_source_apple.h"
+#include "third_party/blink/public/common/input/web_input_event.h"
+#include "ui/events/keycodes/keyboard_codes.h"
 #include "ui/views/layout/layout_provider.h"
 #include "ui/views/views_delegate.h"
 #include "zebkit/engine/app.h"
@@ -207,7 +211,7 @@ SEL RoleAction(const std::string& role) {
       {"cut", @selector(cut:)},
       {"copy", @selector(copy:)},
       {"paste", @selector(paste:)},
-      {"pasteAndMatchStyle", @selector(pasteAsPlainText:)},
+      {"pasteAndMatchStyle", @selector(pasteAndMatchStyle:)},
       {"selectAll", @selector(selectAll:)},
       {"minimize", @selector(performMiniaturize:)},
       {"zoom", @selector(performZoom:)},
@@ -361,6 +365,11 @@ void SetUpMenuBar() {
     [edit addItem:NewMenuItem(@"Cut", @selector(cut:), @"x")];
     [edit addItem:NewMenuItem(@"Copy", @selector(copy:), @"c")];
     [edit addItem:NewMenuItem(@"Paste", @selector(paste:), @"v")];
+    NSMenuItem* paste_plain =
+        NewMenuItem(@"Paste and Match Style", @selector(pasteAndMatchStyle:), @"v");
+    paste_plain.keyEquivalentModifierMask =
+        NSEventModifierFlagOption | NSEventModifierFlagShift | NSEventModifierFlagCommand;
+    [edit addItem:paste_plain];
     [edit addItem:NewMenuItem(@"Select All", @selector(selectAll:), @"a")];
     NSMenu* window = Submenu(main, @"Window");
     [window addItem:NewMenuItem(@"Minimize", @selector(performMiniaturize:), @"m")];
@@ -905,6 +914,8 @@ bool AttachViewNative(zebkit_view* view,
   [container addSubview:page positioned:NSWindowAbove relativeTo:nil];
   page.frame = Frame(container, bounds);
   page.hidden = NO;
+  if (container.window && container.window.visible && view->web_contents())
+    view->web_contents()->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
   if (own_window && own_window != container.window)
     [own_window orderOut:nil];
   Attached attached;
@@ -1055,6 +1066,179 @@ void SetUpViews() {
     static base::NoDestructor<ViewsDelegate> delegate;
   if (!views::LayoutProvider::Get())
     static base::NoDestructor<views::LayoutProvider> layout;
+}
+
+bool CanMacWindowHostSheet(NSWindow* window) {
+  return window && window.visible &&
+         (window.styleMask & NSWindowStyleMaskTitled) &&
+         window.level == NSNormalWindowLevel;
+}
+
+base::OnceClosure PresentMacAlert(
+    NSAlert* alert,
+    NSWindow* parent,
+    base::OnceCallback<void(NSModalResponse)> on_end) {
+  struct State {
+    base::OnceCallback<void(NSModalResponse)> on_end;
+    bool cancelled = false;
+    bool running_modal = false;
+  };
+  auto state = std::make_shared<State>();
+  state->on_end = std::move(on_end);
+  if (CanMacWindowHostSheet(parent)) {
+    [alert beginSheetModalForWindow:parent
+                  completionHandler:^(NSModalResponse response) {
+                    if (state->cancelled || !state->on_end)
+                      return;
+                    std::move(state->on_end).Run(response);
+                  }];
+    __weak NSWindow* weak_window = parent;
+    __weak NSAlert* weak_alert = alert;
+    return base::BindOnce(^{
+      state->cancelled = true;
+      state->on_end.Reset();
+      NSAlert* shown = weak_alert;
+      NSWindow* host = weak_window;
+      if (shown && host)
+        [host endSheet:shown.window returnCode:NSModalResponseAbort];
+    });
+  }
+  __weak NSWindow* weak_parent = parent;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(^{
+        if (state->cancelled || !state->on_end)
+          return;
+        NSWindow* p = weak_parent;
+        alert.window.level =
+            p ? std::max<NSInteger>(p.level + 1, NSModalPanelWindowLevel)
+              : NSModalPanelWindowLevel;
+        state->running_modal = true;
+        NSModalResponse response;
+        {
+          base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
+          response = [alert runModal];
+        }
+        state->running_modal = false;
+        if (state->cancelled || !state->on_end)
+          return;
+        std::move(state->on_end).Run(response);
+      }));
+  return base::BindOnce(^{
+    state->cancelled = true;
+    state->on_end.Reset();
+    if (state->running_modal)
+      [NSApp stopModalWithCode:NSModalResponseAbort];
+  });
+}
+
+namespace {
+
+bool HasCustomAppMenuShortcut(const std::vector<MenuItem>& items,
+                              ui::KeyboardCode key_code,
+                              int modifiers) {
+  if (key_code < ui::VKEY_A || key_code > ui::VKEY_Z)
+    return false;
+  const char expected_key = static_cast<char>('a' + (key_code - ui::VKEY_A));
+  for (const MenuItem& item : items) {
+    if (!item.items.empty()) {
+      if (HasCustomAppMenuShortcut(item.items, key_code, modifiers))
+        return true;
+      continue;
+    }
+    if (item.separator || !item.enabled || !item.role.empty() ||
+        item.id.empty() || item.key.size() != 1) {
+      continue;
+    }
+    if (base::ToLowerASCII(item.key[0]) == expected_key &&
+        item.modifiers == modifiers) {
+      return true;
+    }
+  }
+  return false;
+}
+
+ui::KeyboardCode ResolveMacCommandKeyCode(
+    const input::NativeWebKeyboardEvent& event) {
+  if (event.windows_key_code >= ui::VKEY_A &&
+      event.windows_key_code <= ui::VKEY_Z) {
+    return static_cast<ui::KeyboardCode>(event.windows_key_code);
+  }
+  NSEvent* ns_event = event.os_event.Get();
+  if (!ns_event || ns_event.type != NSEventTypeKeyDown)
+    return ui::VKEY_UNKNOWN;
+  NSString* chars = [ns_event charactersIgnoringModifiers];
+  if (chars.length != 1)
+    return ui::VKEY_UNKNOWN;
+  const unichar ch = [chars characterAtIndex:0];
+  if (ch >= 'a' && ch <= 'z')
+    return static_cast<ui::KeyboardCode>(ui::VKEY_A + (ch - 'a'));
+  if (ch >= 'A' && ch <= 'Z')
+    return static_cast<ui::KeyboardCode>(ui::VKEY_A + (ch - 'A'));
+  return ui::VKEY_UNKNOWN;
+}
+
+bool TryPerformMacMenuKeyEquivalent(NSEvent* ns_event) {
+  static bool dispatching = false;
+  if (dispatching || !ns_event || ns_event.type != NSEventTypeKeyDown ||
+      !NSApp.mainMenu) {
+    return false;
+  }
+  struct ScopedFlag {
+    bool* flag;
+    ~ScopedFlag() { *flag = false; }
+  } guard{&dispatching};
+  dispatching = true;
+  return [NSApp.mainMenu performKeyEquivalent:ns_event] == YES;
+}
+
+}  // namespace
+
+bool DispatchUnhandledMacKey(content::WebContents* source,
+                             const input::NativeWebKeyboardEvent& event) {
+  if (event.GetType() != blink::WebInputEvent::Type::kRawKeyDown ||
+      event.skip_if_unhandled) {
+    return false;
+  }
+  const int mods = event.GetModifiers();
+  const bool cmd = (mods & blink::WebInputEvent::kMetaKey) != 0;
+  const bool ctrl = (mods & blink::WebInputEvent::kControlKey) != 0;
+  const bool shift = (mods & blink::WebInputEvent::kShiftKey) != 0;
+  const bool alt = (mods & blink::WebInputEvent::kAltKey) != 0;
+  const int menu_mods = (shift ? kMenuShift : 0) | (alt ? kMenuAlt : 0) |
+                        (ctrl ? kMenuCtrl : 0);
+
+  const ui::KeyboardCode key_code = ResolveMacCommandKeyCode(event);
+  if (cmd && !ctrl && source && !HasCustomAppMenuShortcut(AppMenu(), key_code, menu_mods)) {
+    if (!shift && !alt) {
+      switch (key_code) {
+        case ui::VKEY_C:
+          source->Copy();
+          return true;
+        case ui::VKEY_X:
+          source->Cut();
+          return true;
+        case ui::VKEY_V:
+          source->Paste();
+          return true;
+        case ui::VKEY_A:
+          source->SelectAll();
+          return true;
+        case ui::VKEY_Z:
+          source->Undo();
+          return true;
+        default:
+          break;
+      }
+    } else if (shift && !alt && key_code == ui::VKEY_Z) {
+      source->Redo();
+      return true;
+    } else if (shift && alt && key_code == ui::VKEY_V) {
+      source->PasteAndMatchStyle();
+      return true;
+    }
+  }
+
+  return TryPerformMacMenuKeyEquivalent(event.os_event.Get());
 }
 
 }  // namespace zebkit

@@ -6,9 +6,13 @@
 
 #include "build/build_config.h"
 
+#include <algorithm>
+#include <set>
+
 #include "base/functional/bind.h"
 #include "base/logging.h"
 #include "base/memory/scoped_refptr.h"
+#include "base/no_destructor.h"
 #include "base/strings/string_util.h"
 #include "base/strings/utf_string_conversions.h"
 #include "content/public/browser/render_frame_host.h"
@@ -19,6 +23,17 @@
 #include "ui/base/l10n/l10n_util.h"
 #include "ui/shell_dialogs/select_file_policy.h"
 #include "ui/shell_dialogs/selected_file_info.h"
+#include "zebkit/engine/engine.h"
+#include "zebkit/engine/view.h"
+
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+
+#include "ui/aura/window.h"
+#include "ui/aura/window_tree_host.h"
+#include "ui/shell_dialogs/execute_select_file_win.h"
+#include "ui/shell_dialogs/select_file_dialog_win.h"
+#endif
 
 #if defined(ZEBKIT_USE_DBUS)
 #include "components/dbus/thread_linux/dbus_thread_linux.h"
@@ -119,6 +134,13 @@ void WarnWithoutPortal() {
 #endif
 #endif
 
+#if BUILDFLAG(IS_WIN)
+std::set<HWND>& ActiveWinFileRoots() {
+  static base::NoDestructor<std::set<HWND>> roots;
+  return *roots;
+}
+#endif
+
 }  // namespace
 
 struct FileSelectHelper::ActiveDirectoryEnumeration {
@@ -139,6 +161,7 @@ namespace {
 // delivers every entry, and the end, in one task, so there is no stopping it
 // part way; what it bounds is the copy kept here and what the page is sent.
 constexpr size_t kMaxDirectoryFiles = 100000;
+
 }  // namespace
 
 // static
@@ -173,6 +196,9 @@ FileSelectHelper::~FileSelectHelper() {
   if (select_file_dialog_) {
     select_file_dialog_->ListenerDestroyed();
   }
+#if BUILDFLAG(IS_WIN)
+  RestoreWinDisabledRoot();
+#endif
 }
 
 void FileSelectHelper::RunFileChooser(
@@ -184,8 +210,63 @@ void FileSelectHelper::RunFileChooser(
   DCHECK(!listener_);
   DCHECK(!select_file_dialog_);
 
+  content::WebContents* contents =
+      render_frame_host
+          ? content::WebContents::FromRenderFrameHost(render_frame_host)
+          : nullptr;
+  if (!contents) {
+    listener->FileSelectionCanceled();
+    return;
+  }
+
+  content::WebContents* outermost = contents->GetOutermostWebContents();
+  gfx::NativeWindow owning_window =
+      (outermost ? outermost : contents)->GetTopLevelNativeWindow();
+#if BUILDFLAG(IS_WIN)
+  HWND win_child =
+      (owning_window && owning_window->GetRootWindow() &&
+       owning_window->GetHost())
+          ? owning_window->GetHost()->GetAcceleratedWidget()
+          : nullptr;
+  HWND win_root = win_child ? ::GetAncestor(win_child, GA_ROOT) : nullptr;
+  if (win_root && win_root != win_child) {
+    if (ActiveWinFileRoots().contains(win_root)) {
+      listener->FileSelectionCanceled();
+      return;
+    }
+    ActiveWinFileRoots().insert(win_root);
+    ::EnableWindow(win_root, FALSE);
+    win_disabled_root_ = win_root;
+    select_file_dialog_ = ui::CreateWinSelectFileDialog(
+        this, nullptr,
+        base::BindRepeating(
+            [](HWND root_owner,
+               ui::SelectFileDialog::Type type,
+               const std::u16string& title,
+               const base::FilePath& default_path,
+               const std::vector<ui::FileFilterSpec>& filter,
+               int file_type_index,
+               const std::wstring& default_extension,
+               HWND /*unused*/,
+               ui::OnSelectFileExecutedCallback on_executed) {
+              ui::ExecuteSelectFile(type, title, default_path, filter,
+                                    file_type_index, default_extension,
+                                    root_owner, std::move(on_executed));
+            },
+            win_root));
+    // BeginRun(nullptr) avoids Chromium's GA_ROOT DCHECK and DisableOwner on
+    // a WS_CHILD HWND while our bound ExecuteSelectFile receives win_root.
+    owning_window = gfx::NativeWindow();
+  } else {
+    select_file_dialog_ = ui::SelectFileDialog::Create(this, nullptr);
+  }
+#else
   select_file_dialog_ = ui::SelectFileDialog::Create(this, nullptr);
+#endif
   if (!select_file_dialog_) {
+#if BUILDFLAG(IS_WIN)
+    RestoreWinDisabledRoot();
+#endif
 #if BUILDFLAG(IS_LINUX)
     WarnNoDialog(" (this build has no D-Bus, nor GTK or Qt)");
 #endif
@@ -197,8 +278,7 @@ void FileSelectHelper::RunFileChooser(
 #endif
 
   listener_ = std::move(listener);
-  web_contents_ = content::WebContents::FromRenderFrameHost(render_frame_host)
-                      ->GetWeakPtr();
+  web_contents_ = contents->GetWeakPtr();
 
   select_file_types_ = GetFileTypesFromAcceptType(params->accept_types);
   select_file_types_->allowed_paths =
@@ -233,7 +313,13 @@ void FileSelectHelper::RunFileChooser(
       NOTREACHED();
   }
 
-  gfx::NativeWindow owning_window = web_contents_->GetTopLevelNativeWindow();
+#if BUILDFLAG(IS_LINUX)
+  if (zebkit_view* view = ViewOf(web_contents_.get());
+      view && ViewWindowOwner(view) == WindowOwner::kApplication) {
+    // Do not export a reparented X11 child window to xdg-desktop-portal.
+    owning_window = gfx::NativeWindow();
+  }
+#endif
   select_file_dialog_->SelectFile(dialog_type_, params->title,
                                   params->default_file_name, select_file_types_.get(),
                                   file_type_index, base::FilePath::StringType(),
@@ -261,6 +347,20 @@ void FileSelectHelper::EnumerateDirectoryImpl(
   StartNewEnumeration(path);
 }
 
+#if BUILDFLAG(IS_WIN)
+void FileSelectHelper::RestoreWinDisabledRoot() {
+  if (!win_disabled_root_)
+    return;
+  HWND root = win_disabled_root_;
+  win_disabled_root_ = nullptr;
+  ActiveWinFileRoots().erase(root);
+  if (::IsWindow(root)) {
+    ::EnableWindow(root, TRUE);
+    ::SetActiveWindow(root);
+  }
+}
+#endif
+
 void FileSelectHelper::RunFileChooserEnd() {
   if (listener_) {
     listener_->FileSelectionCanceled();
@@ -271,6 +371,9 @@ void FileSelectHelper::RunFileChooserEnd() {
     select_file_dialog_->ListenerDestroyed();
     select_file_dialog_.reset();
   }
+#if BUILDFLAG(IS_WIN)
+  RestoreWinDisabledRoot();
+#endif
   Release();
 }
 

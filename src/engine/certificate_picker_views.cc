@@ -71,7 +71,11 @@ base::OnceClosure ShowCertificatePicker(content::WebContents* contents, const st
   delegate->SetCancelCallback(base::BindOnce(cancel, shared));
   delegate->SetCloseCallback(base::BindOnce(cancel, shared));
   delegate->SetContentsView(std::move(form));
-  views::Widget* widget = views::DialogDelegate::CreateDialogWidget(std::move(delegate), gfx::NativeWindow(), window);
+  views::Widget* widget = CreateDialogWidgetForContents(contents, std::move(delegate));
+  if (!widget) {
+    answer = std::move(*shared);
+    return base::OnceClosure();
+  }
   widget->Show();
   // Closed unanswered: the answer is dropped first, so that closing runs nothing.
   return base::BindOnce(

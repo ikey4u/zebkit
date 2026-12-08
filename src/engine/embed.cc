@@ -222,8 +222,16 @@ void CompleteFrameAttach(base::WeakPtr<zebkit_view> view_weak,
     return;
   }
 
+  content::WebContents* inner_raw = inner.get();
   parent->web_contents()->AttachInnerWebContents(
       std::move(inner), prepared_rfh, /*is_full_page=*/false);
+  // Sync visibility from the outer container: views created hidden (or
+  // detached from their shell widget) would otherwise stay Visibility::HIDDEN
+  // and silently drop file choosers or external <select> popups.
+  if (inner_raw) {
+    inner_raw->UpdateWebContentsVisibility(
+        parent->web_contents()->GetVisibility());
+  }
   if (auto it = FrameEmbeds().find(view); it != FrameEmbeds().end())
     it->second.ready = true;
   if (on_ready)

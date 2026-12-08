@@ -94,6 +94,12 @@
 #include "sandbox/linux/services/credentials.h"
 #include "ui/linux/linux_ui.h"
 #include "ui/linux/linux_ui_factory.h"
+#if defined(ZEBKIT_X11)
+#include "base/strings/stringprintf.h"
+#include "ui/gfx/x/connection.h"
+#include "ui/linux/linux_ui_delegate.h"
+#include "ui/ozone/public/ozone_platform.h"
+#endif
 #include "sandbox/policy/switches.h"
 #endif
 #if BUILDFLAG(IS_WIN)
@@ -1340,14 +1346,19 @@ void BrowserClient::RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
 namespace {
 
 // A key the page did not take: the application menu's, where windows have
-// no menu bar (app.h).
+// no menu bar (app.h), or macOS editing/menu shortcuts.
 bool HandleKey(Window* window,
+               content::WebContents* source,
                const input::NativeWebKeyboardEvent& event) {
+#if BUILDFLAG(IS_MAC)
+  return DispatchUnhandledMacKey(source, event);
+#else
   const std::string id = MenuItemForKey(event);
   if (id.empty())
     return false;
   RunMenuItem(id);
   return true;
+#endif
 }
 
 }  // namespace
@@ -1374,6 +1385,33 @@ scoped_refptr<base::SingleThreadTaskRunner>& EngineRunner() {
   static base::NoDestructor<scoped_refptr<base::SingleThreadTaskRunner>> runner;
   return *runner;
 }
+
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+class X11LinuxUiDelegate : public ui::LinuxUiDelegate {
+ public:
+  ui::LinuxUiBackend GetBackend() const override {
+    return ui::LinuxUiBackend::kX11;
+  }
+
+  void SetTransientWindowForParent(gfx::AcceleratedWidget parent,
+                                   gfx::AcceleratedWidget transient) override {
+    if (!parent || !transient)
+      return;
+    x11::Connection::Get()->SetProperty(
+        static_cast<x11::Window>(transient), x11::Atom::WM_TRANSIENT_FOR,
+        x11::Atom::WINDOW, static_cast<x11::Window>(parent));
+  }
+
+  void ExportWindowHandle(
+      gfx::AcceleratedWidget window_id,
+      base::OnceCallback<void(std::string)> callback) override {
+    std::move(callback).Run(
+        window_id
+            ? base::StringPrintf("x11:%#x", static_cast<unsigned>(window_id))
+            : std::string());
+  }
+};
+#endif
 
 }  // namespace
 
@@ -1405,6 +1443,15 @@ void BrowserMainParts::PostCreateMainMessageLoop() {
 void BrowserMainParts::ToolkitInitialized() {
 #if BUILDFLAG(IS_LINUX)
   ui::LinuxUi::SetInstance(ui::GetDefaultLinuxUi());
+#if defined(ZEBKIT_X11)
+  // OzonePlatformX11 only installs LinuxUiDelegateX11 when use_gtk=true; provide
+  // a lightweight X11 delegate so XDG portals receive x11:<XID> parent handles.
+  if (!zebkit_is_headless() && !ui::LinuxUiDelegate::GetInstance() &&
+      ui::OzonePlatform::IsInitialized() &&
+      ui::OzonePlatform::GetPlatformNameForTest() == "x11") {
+    x11_linux_ui_delegate_ = std::make_unique<X11LinuxUiDelegate>();
+  }
+#endif
 #if defined(ZEBKIT_USE_DBUS)
   InstallIBusInputMethod();
 #endif
@@ -1504,6 +1551,7 @@ void BrowserMainParts::PostMainMessageLoopRun() {
   // The private profile directory is deleted later, once Chromium has shut
   // down (zebkit_main(), zebkit_shutdown()): its child processes may hold files.
 #if BUILDFLAG(IS_LINUX)
+  x11_linux_ui_delegate_.reset();
   ui::LinuxUi::SetInstance(nullptr);
 #endif
   performance_manager_lifetime_.reset();

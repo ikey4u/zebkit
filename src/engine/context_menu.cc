@@ -91,6 +91,8 @@ std::vector<ContextMenuEntry> DefaultContextMenu(content::WebContents* contents,
     entries.push_back(Entry("cut", "Cut", Has(params, Flags::kCanCut)));
     entries.push_back(Entry("copy", "Copy", Has(params, Flags::kCanCopy)));
     entries.push_back(Entry("paste", "Paste", Has(params, Flags::kCanPaste)));
+    entries.push_back(Entry("pasteAndMatchStyle", "Paste and Match Style",
+                            Has(params, Flags::kCanPaste)));
     entries.push_back(Entry("selectAll", "Select All", Has(params, Flags::kCanSelectAll)));
   } else if (!params.selection_text.empty()) {
     add_separator();
@@ -166,9 +168,16 @@ bool RunContextCommand(zebkit_view* view, const CapturedContextMenu& menu, std::
   } else if (command == "cut") {
     contents->Cut();
   } else if (command == "copy") {
-    contents->Copy();
+    if (!params.is_editable && !params.selection_text.empty() &&
+        (!frame || contents->GetFocusedFrame() != frame)) {
+      Copy(params.selection_text);
+    } else {
+      contents->Copy();
+    }
   } else if (command == "paste") {
     contents->Paste();
+  } else if (command == "pasteAndMatchStyle") {
+    contents->PasteAndMatchStyle();
   } else if (command == "selectAll") {
     contents->SelectAll();
   } else if (command == "copyLink") {

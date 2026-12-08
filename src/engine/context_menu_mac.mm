@@ -34,8 +34,19 @@ namespace zebkit {
 
 bool PresentNativeMenu(zebkit_view* view, content::RenderFrameHost* frame, const gfx::Point& point,
                        std::vector<ContextMenuEntry> entries, base::OnceCallback<void(std::string)> chosen) {
-  content::RenderWidgetHostView* host = frame->GetView();
+  // ContextMenuParams coordinates are already relative to the outermost root view.
+  content::RenderFrameHost* outer_frame =
+      frame->GetOutermostMainFrameOrEmbedder();
+  content::RenderWidgetHostView* host =
+      outer_frame ? outer_frame->GetView() : frame->GetView();
   NSView* page = host ? host->GetNativeView().GetNativeNSView() : nil;
+  if (!page && view->web_contents()) {
+    content::WebContents* outermost =
+        view->web_contents()->GetOutermostWebContents();
+    page = (outermost ? outermost : view->web_contents())
+               ->GetNativeView()
+               .GetNativeNSView();
+  }
   if (!page || !page.window || entries.empty())
     return false;
   ZebkitContextMenuTarget* target = [[ZebkitContextMenuTarget alloc] init];

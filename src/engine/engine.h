@@ -28,6 +28,10 @@
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
 
+#if BUILDFLAG(IS_MAC) && defined(__OBJC__)
+#import <AppKit/AppKit.h>
+#endif
+
 namespace base {
 class FilePath;
 }
@@ -53,6 +57,21 @@ class PerformanceManagerLifetime;
 struct zebkit_context {
   std::unique_ptr<zebkit::Profile> profile;
 };
+
+namespace input {
+struct NativeWebKeyboardEvent;
+}
+
+namespace views {
+class DialogDelegate;
+class Widget;
+}
+
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+namespace ui {
+class LinuxUiDelegate;
+}
+#endif
 
 namespace zebkit {
 
@@ -214,6 +233,10 @@ class BrowserClient : public content::ContentBrowserClient {
   void RegisterBrowserInterfaceBindersForFrame(
       content::RenderFrameHost* render_frame_host,
       mojo::BinderMapWithContext<content::RenderFrameHost*>* map) override;
+  void RegisterBrowserInterfaceBindersForServiceWorker(
+      content::BrowserContext* browser_context,
+      const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+      mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>* map) override;
   void OpenURL(content::SiteInstance* site_instance,
                const content::OpenURLParams& params,
                base::OnceCallback<void(content::WebContents*)> callback) override;
@@ -363,6 +386,9 @@ class BrowserClient : public content::ContentBrowserClient {
   void RegisterAssociatedInterfaceBindersForRenderFrameHost(
       content::RenderFrameHost& render_frame_host,
       blink::AssociatedInterfaceRegistry& associated_registry) override;
+  bool IsCrossOriginSubframeAllowedToShowFilePicker(
+      content::RenderFrameHost* rfh,
+      const url::Origin& origin) override;
   bool ShouldUseSpareRenderProcessHost(
       content::BrowserContext* browser_context,
       const GURL& site_url,
@@ -401,6 +427,9 @@ class BrowserMainParts : public content::BrowserMainParts {
   std::unique_ptr<Profile> off_the_record_browser_context_;
   std::unique_ptr<performance_manager::PerformanceManagerLifetime>
       performance_manager_lifetime_;
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+  std::unique_ptr<ui::LinuxUiDelegate> x11_linux_ui_delegate_;
+#endif
 };
 
 // The directory libzebkit is in, which has the engine's data files.
@@ -426,6 +455,13 @@ void SetUpWindowsMainParams(int argc, char** argv, content::ContentMainParams* p
 #endif
 
 #if BUILDFLAG(IS_MAC)
+#ifdef __OBJC__
+bool CanMacWindowHostSheet(NSWindow* window);
+base::OnceClosure PresentMacAlert(
+    NSAlert* alert,
+    NSWindow* parent,
+    base::OnceCallback<void(NSModalResponse)> on_end);
+#endif
 // engine_mac.mm: the framework as the bundle Chromium finds its files in;
 // the helper's sandbox; the application's menu and its place in the Dock;
 // the views delegate; views without windows.
@@ -441,6 +477,18 @@ void RegisterApplication();
 void HookHostAccessibility(bool on);
 // The resource pack in the framework.
 base::FilePath ResourcePackPath();
+// Dispatches unhandled macOS editing/menu shortcuts from the page's window.
+bool DispatchUnhandledMacKey(content::WebContents* source,
+                             const input::NativeWebKeyboardEvent& event);
+#endif
+
+#if !BUILDFLAG(IS_MAC)
+// Owners and creation for Views dialogs across standalone and embedded views.
+void SetNativeEmbeddedDialogOwner(views::Widget* dialog_widget,
+                                  content::WebContents* contents);
+views::Widget* CreateDialogWidgetForContents(
+    content::WebContents* contents,
+    std::unique_ptr<views::DialogDelegate> delegate);
 #endif
 
 // The browser context views are created in.

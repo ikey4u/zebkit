@@ -9,10 +9,13 @@
 #include "base/check.h"
 #include "base/command_line.h"
 #include "base/containers/flat_map.h"
+#include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/ptr_util.h"
+#include "base/memory/weak_ptr.h"
 #include "base/task/sequenced_task_runner.h"
 #include "build/build_config.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/aura/client/window_parenting_client.h"
@@ -68,6 +71,7 @@
 #endif
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
+#include "zebkit/engine/view.h"
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/window_platform.h"
 
@@ -467,9 +471,37 @@ class StateObserver : public views::WidgetObserver {
   // What a window's system has only of a window shown: its taskbar button,
   // and on X11 the window manager's states.
   void set_on_shown(base::RepeatingClosure on_shown) { on_shown_ = std::move(on_shown); }
+  uint64_t BumpFocusGeneration() {
+    pending_inner_focus_.reset();
+    return ++focus_generation_;
+  }
+  uint64_t focus_generation() const { return focus_generation_; }
+  base::WeakPtr<StateObserver> GetWeakPtr() {
+    return weak_factory_.GetWeakPtr();
+  }
+  void set_pending_inner_focus(base::WeakPtr<content::WebContents> contents) {
+    pending_inner_focus_ = std::move(contents);
+  }
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override {
-    if (active)
+    if (active) {
       Shown(widget);
+      if (pending_inner_focus_) {
+        base::WeakPtr<content::WebContents> inner =
+            std::move(pending_inner_focus_);
+        const uint64_t gen = focus_generation_;
+        base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](base::WeakPtr<content::WebContents> target,
+                   base::WeakPtr<StateObserver> observer, uint64_t expected) {
+                  if (target && (!observer || observer->focus_generation() == expected) &&
+                      !target->ContainsOrIsFocusedWebContents()) {
+                    target->Focus();
+                  }
+                },
+                std::move(inner), weak_factory_.GetWeakPtr(), gen));
+      }
+    }
     Changed(widget);
   }
   void OnWidgetBoundsChanged(views::Widget* widget, const gfx::Rect& bounds) override { Changed(widget); }
@@ -501,6 +533,9 @@ class StateObserver : public views::WidgetObserver {
   }
   raw_ptr<Window> window_;
   base::RepeatingClosure on_shown_;
+  base::WeakPtr<content::WebContents> pending_inner_focus_;
+  uint64_t focus_generation_ = 0;
+  base::WeakPtrFactory<StateObserver> weak_factory_{this};
 };
 
 class NativePlatform : public WindowPlatform {
@@ -582,6 +617,8 @@ class NativePlatform : public WindowPlatform {
     if (window->options().show) {
       data.widget->GetNativeWindow()->GetHost()->Show();
       data.widget->Show();
+      if (window->web_contents())
+        window->web_contents()->Focus();
     }
     window->PlatformChanged();
   }
@@ -634,9 +671,72 @@ class NativePlatform : public WindowPlatform {
   }
 
   void BringToFront(Window* window) override {
-    if (!window->is_attached_as_inner()) {
-      if (Data* data = Find(window))
-        data->widget->Activate();
+    auto observer_for = [&](views::Widget* target) -> StateObserver* {
+      if (!target)
+        return nullptr;
+      for (auto& [w, d] : windows_) {
+        if (d.widget.get() == target && d.observer)
+          return d.observer.get();
+      }
+      return nullptr;
+    };
+    if (window->is_attached_as_inner()) {
+      content::WebContents* inner = window->web_contents();
+      content::WebContents* outer =
+          inner ? inner->GetOutermostWebContents() : nullptr;
+      views::Widget* host =
+          outer ? views::Widget::GetWidgetForNativeWindow(
+                      outer->GetTopLevelNativeWindow())
+                : nullptr;
+      StateObserver* host_observer = observer_for(host);
+      const uint64_t gen =
+          host_observer ? host_observer->BumpFocusGeneration() : 0;
+      const bool outer_was_focused =
+          outer && outer->GetRenderWidgetHostView() &&
+          outer->GetRenderWidgetHostView()->HasFocus();
+      if (host && !host->IsActive()) {
+        if (host_observer && inner)
+          host_observer->set_pending_inner_focus(inner->GetWeakPtr());
+        host->Activate();
+      }
+      if (inner)
+        inner->Focus();
+      if (!outer_was_focused && outer && inner && outer->GetPrimaryMainFrame()) {
+        outer->GetPrimaryMainFrame()->InsertVisualStateCallback(base::BindOnce(
+            [](base::WeakPtr<content::WebContents> target,
+               base::WeakPtr<StateObserver> observer, uint64_t expected,
+               bool /*success*/) {
+              if (target &&
+                  (!observer || observer->focus_generation() == expected) &&
+                  !target->ContainsOrIsFocusedWebContents()) {
+                target->Focus();
+              }
+            },
+            inner->GetWeakPtr(),
+            host_observer ? host_observer->GetWeakPtr() : nullptr, gen));
+      }
+      return;
+    }
+    if (zebkit_view* view = zebkit::ViewOf(window->web_contents());
+        view && ViewWindowOwner(view) == WindowOwner::kApplication) {
+      FocusAttachedNative(view);
+      if (window->web_contents())
+        window->web_contents()->Focus();
+      return;
+    }
+    views::Widget* host_widget =
+        window->web_contents()
+            ? views::Widget::GetTopLevelWidgetForNativeView(
+                  window->web_contents()->GetNativeView())
+            : nullptr;
+    if (host_widget) {
+      if (StateObserver* obs = observer_for(host_widget))
+        obs->BumpFocusGeneration();
+      host_widget->Activate();
+    } else if (Data* data = Find(window)) {
+      if (data->observer)
+        data->observer->BumpFocusGeneration();
+      data->widget->Activate();
     }
     if (window->web_contents())
       window->web_contents()->Focus();

@@ -25,6 +25,8 @@ check(zebkit.onDisplaysChanged(() => {}) === true && zebkit.onDisplaysChanged(nu
       'display events: set and cleared');
 
 const view = new zebkit.View('');
+let processGone = null;
+view.onProcessGone(info => { processGone = info; });
 const loaded = new Promise(resolve => view.on('load', (event, url) => { if (event === 'finished' && url === base + '/') resolve(); }));
 view.load(base + '/');
 await within(loaded, 15000, base + '/');
@@ -54,5 +56,41 @@ const usb = await asked("navigator.usb.requestDevice({filters: []}).then(() => '
 check(usb === 'NotFoundError' && chooser && chooser.kind === 'usb' && Array.isArray(chooser.devices),
       "navigator.usb.requestDevice() answered with none by the view's function", {usb, chooser});
 check(unlisted === false, 'a device not listed is not taken', unlisted);
+
+const frameBadge = await within(
+  view.evaluate("navigator.setAppBadge(3).then(() => navigator.clearAppBadge()).then(() => 'frame-badge-ok')"),
+  5000, 'frame BadgeService');
+await new Promise(resolve => setTimeout(resolve, 150));
+const frameAlive = await within(view.evaluate('1 + 1'), 5000, 'frame alive after BadgeService');
+check(frameBadge === 'frame-badge-ok' && processGone === null && frameAlive === 2,
+      'Frame BadgeService does not terminate renderer', {frameBadge, processGone, frameAlive});
+
+const swBadge = await within(
+  view.evaluate(`(async () => {
+    const reg = await navigator.serviceWorker.register('/badge-sw.js');
+    const sw = reg.installing || reg.waiting || reg.active;
+    if (sw.state !== 'activated') {
+      await new Promise((ok, bad) => {
+        const timer = setTimeout(() => bad(new Error('sw activate timeout')), 8000);
+        sw.addEventListener('statechange', () => {
+          if (sw.state === 'activated') { clearTimeout(timer); ok(); }
+          else if (sw.state === 'redundant') { clearTimeout(timer); bad(new Error('sw became redundant')); }
+        });
+      });
+    }
+    const reply = await new Promise((ok, bad) => {
+      const timer = setTimeout(() => bad(new Error('sw message timeout')), 8000);
+      navigator.serviceWorker.addEventListener('message', (e) => { clearTimeout(timer); ok(e.data); }, {once: true});
+      sw.postMessage('badge');
+    });
+    await reg.unregister();
+    return reply;
+  })()`),
+  15000, 'ServiceWorker BadgeService');
+await new Promise(resolve => setTimeout(resolve, 150));
+const swAlive = await within(view.evaluate('2 + 2'), 5000, 'renderer alive after ServiceWorker BadgeService');
+check(swBadge === 'sw-badge-ok' && processGone === null && swAlive === 4,
+      'ServiceWorker BadgeService does not terminate renderer', {swBadge, processGone, swAlive});
+
 view.close();
 finish('JavaScript system services, Dock and taskbar, tray, eye dropper, share and device chooser');

@@ -13,9 +13,12 @@
 #import "base/apple/foundation_util.h"
 #include "base/check_op.h"
 #include "base/containers/flat_map.h"
+#include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
 #include "base/strings/sys_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/display/screen.h"
@@ -357,15 +360,60 @@ class NativePlatform : public WindowPlatform {
   }
 
   void Activate(Window* window) override {
+    if (window->is_attached_as_inner()) {
+      content::WebContents* inner = window->web_contents();
+      content::WebContents* outer =
+          inner ? inner->GetOutermostWebContents() : nullptr;
+      const bool outer_was_focused =
+          outer && outer->GetRenderWidgetHostView() &&
+          outer->GetRenderWidgetHostView()->HasFocus();
+      if (NSWindow* outer_win =
+              outer ? outer->GetTopLevelNativeWindow().GetNativeNSWindow()
+                    : nil) {
+        [outer_win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+      }
+      if (inner) {
+        inner->Focus();
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(
+                           [](base::WeakPtr<content::WebContents> target) {
+                             if (target && !target->ContainsOrIsFocusedWebContents())
+                               target->Focus();
+                           },
+                           inner->GetWeakPtr()));
+        if (!outer_was_focused && outer && outer->GetPrimaryMainFrame()) {
+          outer->GetPrimaryMainFrame()->InsertVisualStateCallback(base::BindOnce(
+              [](base::WeakPtr<content::WebContents> target, bool /*success*/) {
+                if (target && !target->ContainsOrIsFocusedWebContents())
+                  target->Focus();
+              },
+              inner->GetWeakPtr()));
+        }
+      }
+      return;
+    }
+    NSView* page = window->web_contents()
+                       ? window->web_contents()->GetNativeView().GetNativeNSView()
+                       : nil;
+    NSWindow* own_window =
+        windows_.contains(window) ? windows_[window].window : nil;
+    NSWindow* host_window = page ? page.window : nil;
+    if (host_window && host_window != own_window) {
+      [host_window makeKeyAndOrderFront:nil];
+      [host_window makeFirstResponder:page];
+      [NSApp activateIgnoringOtherApps:YES];
+      window->web_contents()->Focus();
+      return;
+    }
     // This focuses the main frame's widget in the window, but does not make
     // the window itself active.
     if (window->web_contents())
       window->web_contents()->Focus();
-    if (window->is_attached_as_inner())
-      return;
     // The active window of the application, and with an active application the
     // window's widgets are active.
-    [windows_[window].window makeKeyAndOrderFront:nil];
+    if (own_window)
+      [own_window makeKeyAndOrderFront:nil];
     // The application active, so that focus can move between windows and the
     // page gets focus and blur events.
     [NSApp activateIgnoringOtherApps:YES];

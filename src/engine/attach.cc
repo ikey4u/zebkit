@@ -26,6 +26,7 @@
 #include "ui/color/color_id.h"
 #include "ui/color/color_provider.h"
 #include "ui/events/event.h"
+#include "ui/base/mojom/ui_base_types.mojom-shared.h"
 #include "ui/gfx/geometry/rounded_corners_f.h"
 #include "zebkit/engine/window.h"
 #include "ui/views/controls/native/native_view_host.h"
@@ -37,6 +38,8 @@
 #include "ui/views/view_tracker.h"
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
+#include "ui/views/window/dialog_delegate.h"
+#include "ui/views/window/non_client_view.h"
 #if BUILDFLAG(IS_LINUX)
 #include "ui/aura/window_tree_host.h"
 #include "ui/linux/linux_ui_delegate.h"
@@ -1035,9 +1038,15 @@ bool AttachViewNative(zebkit_view* view,
     return false;
   }
   Natives()[view] = entry;
+  if (aura::Window* native = widget->GetNativeWindow()) {
+    if (aura::WindowTreeHost* host = native->GetHost())
+      host->Show();
+    native->Show();
+  }
+  ::ShowWindow(window, SW_SHOWNOACTIVATE);
   Place(entry);
-  if (!widget->IsVisible())
-    ::ShowWindow(window, SW_SHOWNOACTIVATE);
+  if (view->web_contents())
+    view->web_contents()->UpdateWebContentsVisibility(content::Visibility::VISIBLE);
   ui::HWNDSubclass::AddFilterToTarget(window, Keyboard());
   return true;
 }
@@ -1062,8 +1071,25 @@ bool SetAttachedNativeVisible(zebkit_view* view, bool visible) {
   NativeAttached* entry = NativeOf(view);
   if (!entry)
     return false;
+  if (views::Widget* widget = WidgetOf(view)) {
+    if (aura::Window* native = widget->GetNativeWindow()) {
+      if (visible) {
+        if (aura::WindowTreeHost* host = native->GetHost())
+          host->Show();
+        native->Show();
+      } else {
+        native->Hide();
+      }
+    }
+  }
   // Shown without taking the keyboard from the application.
   ::ShowWindow(entry->window, visible ? SW_SHOWNOACTIVATE : SW_HIDE);
+  if (visible)
+    Place(*entry);
+  if (view->web_contents()) {
+    view->web_contents()->UpdateWebContentsVisibility(
+        visible ? content::Visibility::VISIBLE : content::Visibility::HIDDEN);
+  }
   return true;
 }
 
@@ -1216,6 +1242,73 @@ void ExportNativeWindowForView(zebkit_view* view,
   // Windows has no portals: zebkit_view_get_native_window() is its handle.
   std::move(done).Run(std::string());
 #endif
+}
+
+void SetNativeEmbeddedDialogOwner(views::Widget* dialog_widget,
+                                  content::WebContents* contents) {
+  zebkit_view* view = ViewOf(contents);
+  if (!view || ViewWindowOwner(view) != WindowOwner::kApplication ||
+      !dialog_widget || !dialog_widget->GetNativeWindow() ||
+      !dialog_widget->GetNativeWindow()->GetHost()) {
+    return;
+  }
+  const zebkit_native_window host = NativeWindowForView(view);
+#if BUILDFLAG(IS_WIN)
+  if (host.kind == ZEBKIT_NATIVE_WINDOW_WIN32 && host.handle) {
+    HWND dlg_hwnd =
+        dialog_widget->GetNativeWindow()->GetHost()->GetAcceleratedWidget();
+    ::SetWindowLongPtrW(dlg_hwnd, GWLP_HWNDPARENT,
+                        static_cast<LONG_PTR>(host.handle));
+  }
+#elif defined(ZEBKIT_X11)
+  if (host.kind == ZEBKIT_NATIVE_WINDOW_X11 && host.handle) {
+    auto dlg_xid = static_cast<x11::Window>(
+        dialog_widget->GetNativeWindow()->GetHost()->GetAcceleratedWidget());
+    x11::Connection::Get()->SetProperty(
+        dlg_xid, x11::Atom::WM_TRANSIENT_FOR, x11::Atom::WINDOW,
+        static_cast<x11::Window>(host.handle));
+    x11::Connection::Get()->Flush();
+  }
+#endif
+}
+
+views::Widget* CreateDialogWidgetForContents(
+    content::WebContents* contents,
+    std::unique_ptr<views::DialogDelegate> delegate) {
+  gfx::NativeWindow window =
+      contents ? contents->GetTopLevelNativeWindow() : gfx::NativeWindow();
+  if (!window || !views::Widget::GetWidgetForNativeWindow(window))
+    return nullptr;
+  zebkit_view* view = ViewOf(contents);
+  const bool native_embedded =
+      view && ViewWindowOwner(view) == WindowOwner::kApplication;
+  if (!native_embedded) {
+    views::Widget* widget = views::DialogDelegate::CreateDialogWidget(
+        std::move(delegate), gfx::NativeWindow(), window);
+    widget->StackAtTop();
+    return widget;
+  }
+  delegate->SetModalType(ui::mojom::ModalType::kNone);
+  views::Widget* widget = views::DialogDelegate::CreateDialogWidget(
+      std::move(delegate), gfx::NativeWindow(), gfx::NativeView());
+  gfx::Size size = widget->GetWindowBoundsInScreen().size();
+  if (size.IsEmpty() && widget->GetRootView()) {
+    const gfx::Size pref = widget->GetRootView()->GetPreferredSize({});
+    size = widget->non_client_view()
+               ? widget->non_client_view()
+                     ->GetWindowBoundsForClientBounds(gfx::Rect(pref))
+                     .size()
+               : pref;
+  }
+  const gfx::Rect anchor = window->GetBoundsInScreen();
+  if (!size.IsEmpty() && !anchor.IsEmpty()) {
+    widget->SetBounds(gfx::Rect(
+        anchor.x() + (anchor.width() - size.width()) / 2,
+        anchor.y() + (anchor.height() - size.height()) / 2,
+        size.width(), size.height()));
+  }
+  SetNativeEmbeddedDialogOwner(widget, contents);
+  return widget;
 }
 
 }  // namespace zebkit

@@ -33,6 +33,7 @@
 #include "content/public/browser/generated_code_cache_settings.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_ui_data.h"
+#include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/render_frame_host.h"
@@ -44,6 +45,7 @@
 #include "content/public/common/web_identity.h"
 #include "content/public/renderer/render_thread.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
 #include "net/dns/public/dns_over_https_config.h"
@@ -52,6 +54,7 @@
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/common/loader/url_loader_throttle.h"
+#include "third_party/blink/public/mojom/badging/badging.mojom.h"
 #include "third_party/blink/public/platform/url_loader_throttle_provider.h"
 #include "third_party/blink/public/platform/web_url_error.h"
 #include "third_party/blink/public/web/modules/credentialmanagement/throttle_helper.h"
@@ -104,6 +107,30 @@ void BindNetworkHintsHandler(
   if (IsLibraryPageFrame(frame))
     return;
   network_hints::SimpleNetworkHintsHandlerImpl::Create(frame, std::move(receiver));
+}
+
+// Blink exposes navigator.setAppBadge / clearAppBadge on Window and
+// ServiceWorker contexts and requests blink.mojom.BadgeService on desktop
+// platforms. Chromium binds it only in chrome/, not content/; without a binder
+// BrowserInterfaceBroker terminates the renderer with bad_message 123.
+class NoOpBadgeService : public blink::mojom::BadgeService {
+ public:
+  void SetBadge(blink::mojom::BadgeValuePtr) override {}
+  void ClearBadge() override {}
+};
+
+void BindBadgeServiceForFrame(
+    content::RenderFrameHost*,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<NoOpBadgeService>(),
+                              std::move(receiver));
+}
+
+void BindBadgeServiceForServiceWorker(
+    const content::ServiceWorkerVersionBaseInfo&,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<NoOpBadgeService>(),
+                              std::move(receiver));
 }
 
 #if BUILDFLAG(IS_WIN)
@@ -228,9 +255,17 @@ void BrowserClient::RegisterBrowserInterfaceBindersForFrame(
       .ExposeInterfacesToRenderFrame(map);
   map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
   map->Add<blink::mojom::ShareService>(&BindShareService);
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForFrame);
 #if BUILDFLAG(IS_WIN)
   map->Add<media::mojom::MediaFoundationPreferences>(&BindMediaFoundationPreferences);
 #endif
+}
+
+void BrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
+    content::BrowserContext* browser_context,
+    const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+    mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>* map) {
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForServiceWorker);
 }
 
 void BrowserClient::OpenURL(content::SiteInstance* site_instance,
@@ -464,6 +499,21 @@ void BrowserClient::RegisterAssociatedInterfaceBindersForRenderFrameHost(
       base::BindRepeating(&BindAutomationHost, &render_frame_host));
   associated_registry.AddInterface<mojom::PageCallHost>(
       base::BindRepeating(&BindPageCallHost, &render_frame_host));
+}
+
+bool BrowserClient::IsCrossOriginSubframeAllowedToShowFilePicker(
+    content::RenderFrameHost* rfh,
+    const url::Origin& origin) {
+  if (!rfh || !rfh->IsActive())
+    return false;
+  content::WebContents* contents =
+      content::WebContents::FromRenderFrameHost(rfh);
+  if (!contents || !contents->GetOuterWebContents())
+    return false;
+  content::RenderFrameHost* main_frame = contents->GetPrimaryMainFrame();
+  return main_frame && main_frame->IsActive() &&
+         !main_frame->GetLastCommittedOrigin().opaque() &&
+         main_frame->GetLastCommittedOrigin() == origin;
 }
 
 }  // namespace zebkit

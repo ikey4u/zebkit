@@ -6,8 +6,14 @@
 
 #import <Cocoa/Cocoa.h>
 
+#include <algorithm>
+
+#include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/strings/sys_string_conversions.h"
+#include "base/task/current_thread.h"
+#include "base/task/single_thread_task_runner.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/js_dialog_manager.h"
 
 // Helper object that receives the notification that the dialog/sheet is
@@ -21,6 +27,7 @@
   NSWindow* __weak _parent;
   // Cancelled or gone: the end of the sheet answers nothing.
   BOOL _cancelled;
+  BOOL _runningModal;
 
   // Copies of the fields in JavaScriptDialog because they're private.
   raw_ptr<zebkit::JavaScriptDialogManagerImpl> _manager;
@@ -40,6 +47,7 @@
 // The dialog is deleted without being cancelled (its manager went).
 - (void)detach;
 
+- (void)showSheetOrModal;
 @end
 
 @implementation ZebkitJavaScriptDialogHelper
@@ -107,7 +115,9 @@
   _cancelled = YES;
   _dialog = nullptr;
   NSAlert* alert = _alert;
-  if (alert) {
+  if (_runningModal) {
+    [NSApp stopModalWithCode:NSModalResponseStop];
+  } else if (alert) {
     NSWindow* sheet = alert.window;
     NSWindow* parent = _parent;
     if (parent)
@@ -120,12 +130,43 @@
   }
 }
 
+- (void)showSheetOrModal {
+  if (_cancelled || !_alert)
+    return;
+  NSWindow* parent = _parent;
+  if (zebkit::CanMacWindowHostSheet(parent)) {
+    [_alert beginSheetModalForWindow:parent
+                   completionHandler:^void(NSModalResponse returnCode) {
+                     [self alertDidEndWithResult:returnCode];
+                   }];
+    return;
+  }
+  ZebkitJavaScriptDialogHelper* helper = self;
+  __weak NSWindow* weakParent = parent;
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(^{
+        if (helper->_cancelled || !helper->_alert)
+          return;
+        NSWindow* host = weakParent;
+        helper->_alert.window.level =
+            host ? std::max<NSInteger>(host.level + 1, NSModalPanelWindowLevel)
+                 : NSModalPanelWindowLevel;
+        helper->_runningModal = YES;
+        NSModalResponse response;
+        {
+          base::CurrentThread::ScopedAllowApplicationTasksInNativeNestedLoop allow;
+          response = [helper->_alert runModal];
+        }
+        helper->_runningModal = NO;
+        [helper alertDidEndWithResult:response];
+      }));
+}
+
 - (void)detach {
   _cancelled = YES;
   _dialog = nullptr;
   _manager = nullptr;
 }
-
 @end
 
 namespace zebkit {
@@ -169,13 +210,8 @@ JavaScriptDialog::JavaScriptDialog(
     other.keyEquivalent = @"\e";
   }
 
-  // A sheet on the page's window, so that each window has its own; without
-  // one, app-modal. The handler holds the helper, never this dialog.
-  ZebkitJavaScriptDialogHelper* helper = helper_;
-  [alert beginSheetModalForWindow:parent
-                completionHandler:^void(NSModalResponse returnCode) {
-                  [helper alertDidEndWithResult:returnCode];
-                }];
+  // A sheet on a normal titled visible window; otherwise an app-modal alert.
+  [helper_ showSheetOrModal];
 }
 
 JavaScriptDialog::~JavaScriptDialog() {
