@@ -523,7 +523,7 @@ void zebkit_view::ProtocolInitializationReply(const std::string& target,
     // left waiting would hold every later command and load for good.
     protocol_ready_targets_.insert(target);
     FailPending("the page initialization scripts could not be installed");
-    if (weak && web_contents()) web_contents()->Stop();
+    if (weak) Stop();
     if (weak) FlushTargetCommands(target);
     if (weak) MaybeRunDeferredLoad();
     return;
@@ -654,6 +654,14 @@ void zebkit_view::Bind(const std::string& name,
 void zebkit_view::InstallBridge() {
   if (bridge_installed_)
     return;
+  if (web_contents() && web_contents()->IsCrashed()) {
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view) {
+          if (view) view->InstallBridge();
+        },
+        GetWeakPtr()));
+    return;
+  }
   bridge_installed_ = true;
   Send("Page.enable", base::DictValue());
   SendScript(base::StrCat({"Object.defineProperty(globalThis, '__zebkit_pdf', "
@@ -664,6 +672,22 @@ void zebkit_view::InstallBridge() {
 
 void zebkit_view::AddScript(const std::string& source, Reply reply, bool all_frames,
                             bool run_immediately) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    auto held = std::make_shared<Reply>(std::move(reply));
+    const int cancel_id = AddCancel(base::BindOnce(
+        [](std::shared_ptr<Reply> held) {
+          if (*held) std::move(*held).Run(nullptr, "the view is closed");
+        },
+        held));
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, std::string source,
+           std::shared_ptr<Reply> held, bool all_frames, bool run_immediately) {
+          if (!view || !view->TakeCancel(cancel_id)) return;
+          view->AddScript(source, std::move(*held), all_frames, run_immediately);
+        },
+        GetWeakPtr(), cancel_id, source, held, all_frames, run_immediately));
+    return;
+  }
   if (all_frames) {
     protocol_all_frame_scripts_.insert(protocol_script_sources_.size());
     AttachFrames();
@@ -708,6 +732,15 @@ void zebkit_view::RefreshOtherProtocolTargets(const std::string& current) {
 
 void zebkit_view::AddWorldScript(const std::string& world, const std::string& source,
                                  bool main_frame_only) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, std::string world, std::string source,
+           bool main_frame_only) {
+          if (view) view->AddWorldScript(world, source, main_frame_only);
+        },
+        GetWeakPtr(), world, source, main_frame_only));
+    return;
+  }
   // As content scripts' all_frames: false. window and top cannot be replaced
   // by a page, and a script of a frame has them before anything else runs.
   const std::string script =
@@ -782,23 +815,174 @@ void zebkit_view::SendScript(const std::string& source, Reply reply, const std::
            weak_factory_.GetWeakPtr(), target, index, std::move(reply)));
 }
 
-void zebkit_view::LoadUrl(const GURL& url) {
-  const bool attaching = devtools_ && !protocol_attach_failed_ && web_contents() &&
-      !protocol_ready_targets_.contains(content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId());
-  if (scripts_pending_ > 0 || protocol_setups_pending_ > 0 || attaching || initial_blank_pending_) {
-    deferred_load_ = url;
+zebkit_view::ScopedNavigationGuard::ScopedNavigationGuard(zebkit_view* view)
+    : view_(view ? view->GetWeakPtr() : nullptr) {
+  if (view_)
+    ++view_->navigation_reentrancy_depth_;
+}
+
+zebkit_view::ScopedNavigationGuard::~ScopedNavigationGuard() {
+  if (view_ && view_->navigation_reentrancy_depth_ > 0)
+    --view_->navigation_reentrancy_depth_;
+}
+
+void zebkit_view::FlushCrashedSetups() {
+  if (crashed_setups_.empty() || !web_contents() || web_contents()->IsCrashed())
     return;
+  std::vector<base::OnceClosure> setups;
+  setups.swap(crashed_setups_);
+  auto weak = GetWeakPtr();
+  for (auto& setup : setups) {
+    std::move(setup).Run();
+    if (!weak)
+      return;
+  }
+}
+
+void zebkit_view::QueueNavigation(NavigationActionKind kind, const GURL& url) {
+  // A newer navigation request supersedes any older deferred URL waiting on
+  // setup completion (for example a load issued from a UA override callback).
+  deferred_load_.reset();
+  queued_navigation_ = QueuedNavigation{kind, url};
+  if (queued_navigation_posted_)
+    return;
+  queued_navigation_posted_ = true;
+  content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE, base::BindOnce(&zebkit_view::FlushQueuedNavigation, GetWeakPtr()));
+}
+
+void zebkit_view::FlushQueuedNavigation() {
+  queued_navigation_posted_ = false;
+  if (!queued_navigation_)
+    return;
+  if (navigation_reentrancy_depth_ > 0) {
+    queued_navigation_posted_ = true;
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&zebkit_view::FlushQueuedNavigation, GetWeakPtr()));
+    return;
+  }
+  QueuedNavigation action = std::move(*queued_navigation_);
+  queued_navigation_.reset();
+  switch (action.kind) {
+    case NavigationActionKind::kLoadUrl:
+      LoadUrl(action.url);
+      break;
+    case NavigationActionKind::kReload:
+      Reload();
+      break;
+    case NavigationActionKind::kGoBack:
+      GoBack();
+      break;
+    case NavigationActionKind::kGoForward:
+      GoForward();
+      break;
+    case NavigationActionKind::kStop:
+      Stop();
+      break;
+  }
+}
+
+void zebkit_view::LoadUrl(const GURL& url) {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kLoadUrl, url);
+    return;
+  }
+  const bool crashed = web_contents() && web_contents()->IsCrashed();
+  if (crashed) {
+    // A crashed renderer cannot answer FallThrough protocol setup commands
+    // (init scripts, UA overrides) or finish an initial blank commit until a
+    // new navigation swaps the RenderFrameHost. Starting the navigation breaks
+    // that deadlock.
+    initial_blank_pending_ = false;
+  } else {
+    const bool attaching = devtools_ && !protocol_attach_failed_ && web_contents() &&
+        !protocol_ready_targets_.contains(content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId());
+    if (scripts_pending_ > 0 || protocol_setups_pending_ > 0 || attaching || initial_blank_pending_) {
+      deferred_load_ = url;
+      return;
+    }
   }
   // A caller can choose a replacement navigation inside a setup completion.
   // Once it can start immediately, it supersedes any older deferred URL.
+  queued_navigation_.reset();
   deferred_load_.reset();
-  if (zebkit::Window* s = window())
+  if (zebkit::Window* s = window()) {
+    ScopedNavigationGuard guard(this);
     s->LoadURL(url);
+  }
+}
+
+void zebkit_view::Reload() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kReload);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().Reload(content::ReloadType::NORMAL, false);
+  }
+}
+
+void zebkit_view::GoBack() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kGoBack);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents() && web_contents()->GetController().CanGoBack()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().GoBack();
+  }
+}
+
+void zebkit_view::GoForward() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kGoForward);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents() && web_contents()->GetController().CanGoForward()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().GoForward();
+  }
+}
+
+void zebkit_view::Stop() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kStop);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->Stop();
+  }
 }
 
 void zebkit_view::MaybeRunDeferredLoad() {
-  if (scripts_pending_ || protocol_setups_pending_ || initial_blank_pending_ || !deferred_load_ ||
-      !web_contents()) return;
+  if (!deferred_load_ || !web_contents()) return;
+  const bool crashed = web_contents()->IsCrashed();
+  if (!crashed && (scripts_pending_ || protocol_setups_pending_ || initial_blank_pending_))
+    return;
+  if (navigation_reentrancy_depth_ > 0) {
+    if (!deferred_load_posted_) {
+      deferred_load_posted_ = true;
+      content::GetUIThreadTaskRunner({})->PostTask(
+          FROM_HERE, base::BindOnce(
+              [](base::WeakPtr<zebkit_view> view) {
+                if (!view) return;
+                view->deferred_load_posted_ = false;
+                view->MaybeRunDeferredLoad();
+              },
+              GetWeakPtr()));
+    }
+    return;
+  }
   GURL url = std::move(*deferred_load_);
   deferred_load_.reset();
   LoadUrl(url);
@@ -815,6 +999,22 @@ void zebkit_view::SetUserAgent(const char* user_agent) {
 }
 
 void zebkit_view::SetUserAgentOverride(base::DictValue params, Reply reply) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    auto held = std::make_shared<Reply>(std::move(reply));
+    const int cancel_id = AddCancel(base::BindOnce(
+        [](std::shared_ptr<Reply> held) {
+          if (*held) std::move(*held).Run(nullptr, "the view is closed");
+        },
+        held));
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, base::DictValue params,
+           std::shared_ptr<Reply> held) {
+          if (!view || !view->TakeCancel(cancel_id)) return;
+          view->SetUserAgentOverride(std::move(params), std::move(*held));
+        },
+        GetWeakPtr(), cancel_id, std::move(params), held));
+    return;
+  }
   const size_t submission = ++protocol_user_agent_submission_;
   auto saved = params.Clone();
   ++protocol_setups_pending_;
@@ -930,6 +1130,7 @@ void zebkit_view::CallApp(zebkit::PageCall call) {
 void zebkit_view::DispatchProtocolMessage(content::DevToolsAgentHost* host,
                                           base::span<const uint8_t> message) {
   if (protocol_closing_) return;
+  ScopedNavigationGuard guard(this);
   std::optional<base::Value> parsed = base::JSONReader::Read(
       std::string_view(reinterpret_cast<const char*>(message.data()),
                        message.size()),
@@ -1083,8 +1284,11 @@ void zebkit_view::OnDidAddMessageToConsole(content::RenderFrameHost* frame,
 }
 
 void zebkit_view::DidStartNavigation(content::NavigationHandle* navigation) {
+  ScopedNavigationGuard guard(this);
   if (navigation->IsInPrimaryMainFrame() && !navigation->IsSameDocument()) {
     auto weak = GetWeakPtr();
+    FlushCrashedSetups();
+    if (!weak) return;
     zebkit::CancelHttpAuthRequests(this, "navigation");
     if (!weak) return;
     zebkit::CancelCertificateRequests(this, "navigation");
@@ -1095,6 +1299,7 @@ void zebkit_view::DidStartNavigation(content::NavigationHandle* navigation) {
 }
 
 void zebkit_view::DidFinishNavigation(content::NavigationHandle* navigation) {
+  ScopedNavigationGuard guard(this);
   if (navigation->IsInPrimaryMainFrame() && !navigation->IsSameDocument()) {
     auto weak = GetWeakPtr();
     zebkit::FinishCertificateNavigation(this, navigation->GetURL());
@@ -1132,6 +1337,7 @@ void zebkit_view::RenderFrameDeleted(content::RenderFrameHost* frame) {
 
 void zebkit_view::DidFinishLoad(content::RenderFrameHost* frame,
                                 const GURL& url) {
+  ScopedNavigationGuard guard(this);
   if (frame->IsInPrimaryMainFrame()) {
     zebkit::SpareAfterLoad(web_contents()->GetBrowserContext());
     Load(ZEBKIT_LOAD_FINISHED, url);
@@ -1141,11 +1347,13 @@ void zebkit_view::DidFinishLoad(content::RenderFrameHost* frame,
 void zebkit_view::DidFailLoad(content::RenderFrameHost* frame,
                               const GURL& url,
                               int error_code) {
+  ScopedNavigationGuard guard(this);
   if (frame->IsInPrimaryMainFrame())
     Load(ZEBKIT_LOAD_FAILED, url);
 }
 
 void zebkit_view::TitleWasSet(content::NavigationEntry* entry) {
+  ScopedNavigationGuard guard(this);
   if (on_title_) {
     const std::string title = base::UTF16ToUTF8(web_contents()->GetTitle());
     on_title_(this, title.c_str(), on_title_data_);
@@ -1153,8 +1361,13 @@ void zebkit_view::TitleWasSet(content::NavigationEntry* entry) {
 }
 
 void zebkit_view::PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) {
+  ScopedNavigationGuard guard(this);
   // A hang ends with its process: told by the process event, not as an answer.
   unresponsive_ = false;
+  // If the renderer died before the initial blank committed, release any
+  // deferred load so the view does not stay stuck waiting for that blank.
+  const bool blank_gone = initial_blank_pending_;
+  initial_blank_pending_ = false;
   const char* reason = "abnormal-exit";
   switch (status) {
     case base::TERMINATION_STATUS_NORMAL_TERMINATION: reason = "clean-exit"; break;
@@ -1180,6 +1393,8 @@ void zebkit_view::PrimaryMainFrameRenderProcessGone(base::TerminationStatus stat
   event.Set("reason", reason);
   event.Set("exitCode", web_contents() ? web_contents()->GetCrashedErrorCode() : 0);
   TellProcess(false, std::move(event));
+  if (blank_gone && deferred_load_)
+    MaybeRunDeferredLoad();
 }
 
 void zebkit_view::TellProcess(bool responsiveness, base::DictValue event) {
@@ -1207,6 +1422,7 @@ void zebkit_view::TellProcess(bool responsiveness, base::DictValue event) {
 
 void zebkit_view::WebContentsDestroyed() {
   protocol_closing_ = true;
+  crashed_setups_.clear();
   zebkit::CancelHttpAuthRequests(this, "cancelled");
   zebkit::CancelNavigationRequests(this, "cancelled");
   zebkit::CancelPermissionRequests(this, "cancelled");
@@ -1861,8 +2077,7 @@ void zebkit_view_add_script(zebkit_view* view, const char* source) {
 
 void zebkit_view_stop(zebkit_view* view) {
   ZEBKIT_LIVE_VIEW_OR_RETURN(view);
-  if (view->web_contents())
-    view->web_contents()->Stop();
+  view->Stop();
 }
 
 bool zebkit_view_is_loading(zebkit_view* view) {
@@ -1953,23 +2168,17 @@ void zebkit_view_capture(zebkit_view* view,
 
 void zebkit_view_reload(zebkit_view* view) {
   ZEBKIT_LIVE_VIEW_OR_RETURN(view);
-  if (view->web_contents())
-    view->web_contents()->GetController().Reload(content::ReloadType::NORMAL,
-                                                 false);
+  view->Reload();
 }
 
 void zebkit_view_go_back(zebkit_view* view) {
   ZEBKIT_LIVE_VIEW_OR_RETURN(view);
-  if (view->web_contents() && view->web_contents()->GetController().CanGoBack())
-    view->web_contents()->GetController().GoBack();
+  view->GoBack();
 }
 
 void zebkit_view_go_forward(zebkit_view* view) {
   ZEBKIT_LIVE_VIEW_OR_RETURN(view);
-  if (view->web_contents() &&
-      view->web_contents()->GetController().CanGoForward()) {
-    view->web_contents()->GetController().GoForward();
-  }
+  view->GoForward();
 }
 
 void zebkit_view_resize(zebkit_view* view, int width, int height) {

@@ -344,6 +344,92 @@ def process_gone():
     wait(lambda: view._closed)
 
 
+def crashed_view_recovery_and_reentrancy():
+    view = opened()
+    handle = view._check()
+    # Attach the view's DevTools session (as evaluate/add_script/grant do).
+    check(ev(view, "1 + 1") == 2, "crashed-view setup: evaluate attaches DevTools")
+
+    told = []
+    on_gone = TOLD(lambda h, text, data: told.append(json.loads(text.decode())))
+    lib.zebkit_view_on_process_gone(handle, on_gone, None)
+
+    # 1. add_script() + load_url() on a crashed view must not deadlock on the dead RFH.
+    lib.zebkit_view_load_url(handle, b"chrome://crash")
+    wait(lambda: told, 20)
+    check(len(told) == 1 and told[0].get("reason") == "crashed", "crashed-view setup: crashed", told)
+    loads = []
+    view.on_load(lambda phase, u: loads.append((phase, u)))
+    view.add_script("window.__from_crashed = 42;")
+    recovered_url = "data:text/html,<title>recovered-script</title>ok"
+    lib.zebkit_view_load_url(handle, recovered_url.encode())
+    wait(lambda: any(p == zebkit.LOAD_FINISHED for p, _ in loads), 20)
+    check(any(p == zebkit.LOAD_FINISHED for p, _ in loads) and ev(view, "document.title") == "recovered-script",
+          "add_script() + load_url() on a crashed view loads instead of deadlocking", loads)
+    check(ev(view, "window.__from_crashed") == 42,
+          "init script added while crashed still runs on the recovered document")
+
+    # 2. add_script() + load_url() + reload() on a crashed view must not trip
+    # NavigationControllerImpl::DiscardPendingEntry's in_navigate_to_pending_entry_ CHECK.
+    told.clear()
+    lib.zebkit_view_load_url(handle, b"chrome://crash")
+    wait(lambda: told, 20)
+    loads.clear()
+    view.add_script("window.__from_crashed_reload = 7;")
+    lib.zebkit_view_load_url(handle, b"data:text/html,<title>superseded</title>x")
+    lib.zebkit_view_reload(handle)
+    wait(lambda: any(p == zebkit.LOAD_FINISHED for p, _ in loads), 20)
+    check(any(p == zebkit.LOAD_FINISHED for p, _ in loads),
+          "add_script() + load_url() + reload() on a crashed view does not crash", loads)
+
+    # 3. set_user_agent() + load_url() on a crashed view must not deadlock.
+    told.clear()
+    lib.zebkit_view_load_url(handle, b"chrome://crash")
+    wait(lambda: told, 20)
+    loads.clear()
+    view.set_user_agent("ZebkitCrashRecovery/1.0")
+    ua_url = "data:text/html,<title>recovered-ua</title>ok"
+    lib.zebkit_view_load_url(handle, ua_url.encode())
+    wait(lambda: any(p == zebkit.LOAD_FINISHED for p, _ in loads), 20)
+    check(any(p == zebkit.LOAD_FINISHED for p, _ in loads) and ev(view, "navigator.userAgent") == "ZebkitCrashRecovery/1.0",
+          "set_user_agent() + load_url() on a crashed view loads with the new UA", loads)
+
+    # 4. Burst of load_url() calls directly from on_process_gone().
+    told.clear()
+    loads.clear()
+    final_url = "data:text/html,<title>burst-final</title>ok"
+    def on_gone_burst(h, text, data):
+        told.append(json.loads(text.decode()))
+        lib.zebkit_view_load_url(h, b"data:text/html,<title>burst-1</title>1")
+        lib.zebkit_view_load_url(h, b"data:text/html,<title>burst-2</title>2")
+        lib.zebkit_view_load_url(h, final_url.encode())
+    burst_cb = TOLD(on_gone_burst)
+    lib.zebkit_view_on_process_gone(handle, burst_cb, None)
+    lib.zebkit_view_load_url(handle, b"chrome://crash")
+    wait(lambda: any(p == zebkit.LOAD_FINISHED and "burst-final" in u for p, u in loads), 20)
+    check(ev(view, "document.title") == "burst-final",
+          "burst of load_url() calls inside on_process_gone() recovers cleanly", loads)
+    lib.zebkit_view_on_process_gone(handle, TOLD(), None)
+
+    # 5. Reentrant load_url() inside on_load(LOAD_STARTED) must defer instead of crashing.
+    loads.clear()
+    redirected = [False]
+    reenter_target = "data:text/html,<title>reentered-ok</title>ok"
+    def on_load_reenter(phase, u):
+        loads.append((phase, u))
+        if phase == zebkit.LOAD_STARTED and "trigger-reenter" in u and not redirected[0]:
+            redirected[0] = True
+            lib.zebkit_view_load_url(handle, reenter_target.encode())
+    view.on_load(on_load_reenter)
+    lib.zebkit_view_load_url(handle, b"data:text/html,<title>trigger-reenter</title>x")
+    wait(lambda: any(p == zebkit.LOAD_FINISHED and "reentered-ok" in u for p, u in loads), 20)
+    check(ev(view, "document.title") == "reentered-ok",
+          "reentrant load_url() from on_load(LOAD_STARTED) defers and commits cleanly", loads)
+
+    view.close()
+    wait(lambda: view._closed)
+
+
 def call_freed():
     view = opened()
     handle = view._check()
@@ -409,7 +495,8 @@ def main():
         return 1
     try:
         for test in (post_task, attached_closes_with_parent, closed_view_rule, every_view_function,
-                     observers_kept_off_thread, context_closed_from_callback, title_option, process_gone, call_freed,
+                     observers_kept_off_thread, context_closed_from_callback, title_option, process_gone,
+                     crashed_view_recovery_and_reentrancy, call_freed,
                      dropped_same_names):
             try:
                 test()

@@ -187,6 +187,10 @@ struct zebkit_view : public content::WebContentsObserver,
   // Loads @url, once the scripts for new documents that were just asked
   // for (zebkit.*, zebkit_view_add_script()) are in place.
   void LoadUrl(const GURL& url);
+  void Reload();
+  void GoBack();
+  void GoForward();
+  void Stop();
 
   // A script for every new document, before the page's own; with
   // @all_frames in other sites' frames too (their own targets), as
@@ -461,8 +465,36 @@ struct zebkit_view : public content::WebContentsObserver,
     void* data = nullptr;
   };
 
+  enum class NavigationActionKind {
+    kLoadUrl,
+    kReload,
+    kGoBack,
+    kGoForward,
+    kStop,
+  };
+  struct QueuedNavigation {
+    NavigationActionKind kind = NavigationActionKind::kLoadUrl;
+    GURL url;
+  };
+  // Tracks active navigation/observer/protocol frames on the stack so
+  // NavigationController operations invoked reentrantly defer to a UI task
+  // instead of tripping Chromium's in_navigate_to_pending_entry_ CHECK.
+  class ScopedNavigationGuard {
+   public:
+    explicit ScopedNavigationGuard(zebkit_view* view);
+    ScopedNavigationGuard(const ScopedNavigationGuard&) = delete;
+    ScopedNavigationGuard& operator=(const ScopedNavigationGuard&) = delete;
+    ~ScopedNavigationGuard();
+
+   private:
+    base::WeakPtr<zebkit_view> view_;
+  };
+
   bool EnsureSession();
   void MaybeRunDeferredLoad();
+  void QueueNavigation(NavigationActionKind kind, const GURL& url = GURL());
+  void FlushQueuedNavigation();
+  void FlushCrashedSetups();
   void DispatchCommand(base::DictValue message);
   void FlushTargetCommands(const std::string& target);
   void SendTargetCommand(const std::string& target, const std::string& method,
@@ -523,6 +555,13 @@ struct zebkit_view : public content::WebContentsObserver,
   // without them.
   int scripts_pending_ = 0;
   std::optional<GURL> deferred_load_;
+  bool deferred_load_posted_ = false;
+  int navigation_reentrancy_depth_ = 0;
+  std::optional<QueuedNavigation> queued_navigation_;
+  bool queued_navigation_posted_ = false;
+  // Init scripts and UA overrides requested while the renderer is crashed;
+  // applied once a recovery navigation swaps in a live RenderFrameHost.
+  std::vector<base::OnceClosure> crashed_setups_;
   std::map<std::string, GrantEntry> grants_;
   std::map<std::string, Binding> bindings_;
   base::WeakPtrFactory<zebkit_view> weak_factory_{this};
