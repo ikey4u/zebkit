@@ -11,14 +11,18 @@ decodes VP8 and VP9 with.
 
 --- a/third_party/ffmpeg/BUILD.gn
 +++ b/third_party/ffmpeg/BUILD.gn
-@@ -2,16 +2,24 @@
+@@ -2,16 +2,28 @@
  # Use of this source code is governed by a BSD-style license that can be
  # found in the LICENSE file.
  
 -import("ffmpeg_generated.gni")
  import("ffmpeg_options.gni")
 +if (zebkit_ffmpeg) {
-+  import("//zebkit/ffmpeg/ffmpeg_generated.gni")
++  if (is_linux && current_cpu == "arm64") {
++    import("//zebkit/ffmpeg/ffmpeg_linux_arm64.gni")
++  } else {
++    import("//zebkit/ffmpeg/ffmpeg_generated.gni")
++  }
 +} else {
 +  import("ffmpeg_generated.gni")
 +}
@@ -39,7 +43,7 @@ decodes VP8 and VP9 with.
  
  has_nasm_deps =
      ffmpeg_asm_sources != [] &&
-@@ -274,6 +282,11 @@ target(link_target_type, "ffmpeg_internal") {
+@@ -274,6 +286,11 @@ target(link_target_type, "ffmpeg_internal") {
      ":ffmpeg_features",
      "//third_party/opus",
    ]

@@ -420,6 +420,7 @@ TRIPLES = {"linux": "x86_64-unknown-linux-gnu", "mac": "arm64-apple-macos13",
 # The configuration directories of zebkit's FFmpeg, by system.
 FFMPEG_CONFIGS = {"linux": "linux/x64", "mac": "mac/arm64", "win": "win/x64"}
 TARGET = "linux"
+CPU = "x64"
 
 
 def sysroot_args(sysroot):
@@ -612,6 +613,16 @@ def generate(name, spec, args):
                 f"\tb _{symbol}",
             ]
             continue
+        if CPU == "arm64":
+            asm += [
+                f".globl {entry}",
+                f".type {entry},%function",
+                ".p2align 2",
+                f"{entry}:",
+                f"\tb {symbol}",
+                f".size {entry},.-{entry}",
+            ]
+            continue
         asm += [
             f".globl {entry}",
             f".type {entry},@function",
@@ -638,6 +649,7 @@ def write_if_changed(path, text):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--target", choices=sorted(TRIPLES), default="linux")
+    parser.add_argument("--cpu", choices=["x64", "arm64", "arm64e"])
     parser.add_argument("--src", required=True)
     parser.add_argument("--clang", required=True)
     parser.add_argument("--sysroot", required=True)
@@ -647,8 +659,12 @@ def main():
     parser.add_argument("--depfile")
     parser.add_argument("libraries", nargs="+")
     args = parser.parse_args()
-    global TARGET
+    global TARGET, CPU
     TARGET = args.target
+    CPU = args.cpu or ("arm64" if TARGET == "mac" else "x64")
+    if TARGET == "linux" and CPU == "arm64":
+        TRIPLES["linux"] = "aarch64-unknown-linux-gnu"
+        FFMPEG_CONFIGS["linux"] = "linux/arm64"
     if TARGET == "win":
         # Chromium's configuration of libxml2 for Windows.
         LIBRARIES["libxml"]["roots"]["linux"] = "third_party/libxml/win32/include"

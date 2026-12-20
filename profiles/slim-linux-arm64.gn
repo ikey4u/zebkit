@@ -1,0 +1,12 @@
+# zebkit-base: slim
+# Linux aarch64, cross-compiled with Chromium's clang and arm64 sysroot.
+target_cpu = "arm64"
+
+# zebkit's relocation bootstrap supports x86-64 only.
+zebkit_pack_relocations = false
+
+# The fetched Linux Chrome PGO profile is for x86-64. CFI in slim is
+# enabled to match that profile; use ordinary optimization on arm64.
+chrome_pgo_phase = 0
+is_cfi = false
+use_cfi_icall = false

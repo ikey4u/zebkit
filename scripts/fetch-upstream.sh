@@ -165,8 +165,14 @@ recorded_sync="$(cat "$synced" 2>/dev/null || true)"
 if [[ "$recorded_sync" != "$CHROMIUM_VERSION $checkout_os" ]] \
     && ! [[ "$checkout_os" == linux && "$recorded_sync" == "$CHROMIUM_VERSION" ]]; then
     log "syncing Chromium $CHROMIUM_VERSION into $SRC_DIR"
+    # Resume an interrupted sync by commit when its tag is already local.
+    # Asking gclient for a ref makes it fetch again even with that commit present.
+    revision="refs/tags/$CHROMIUM_VERSION"
+    if local_revision="$(git -C "$SRC_DIR" rev-parse --verify "$revision^{commit}" 2>/dev/null)"; then
+        revision="$local_revision"
+    fi
     (cd "$GCLIENT_DIR" && gclient sync --no-history --nohooks --jobs 16 \
-        --revision "src@refs/tags/$CHROMIUM_VERSION")
+        --revision "src@$revision")
 fi
 echo "$CHROMIUM_VERSION $checkout_os" > "$synced"
 log "running Chromium's hooks"

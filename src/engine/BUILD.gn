@@ -130,6 +130,8 @@ action("vendor_sources") {
   args = [
            "--target",
            current_os,
+           "--cpu",
+           current_cpu,
            "--src",
            rebase_path("//", root_build_dir),
            "--clang",

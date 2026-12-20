@@ -6,6 +6,7 @@
 #
 # --no-build takes FFmpeg's builds already in the tree, from a run before;
 # FFMPEG_ONLY=<os> builds that system's and takes the others from a run before.
+# FFMPEG_ONLY=linux-arm64 generates a separate Linux arm64 source list.
 #
 # Chromium's FFmpeg has what a browser plays. Applications need more of it
 # (audio resampled for Whisper, frames scaled, files remuxed, VP8 and
@@ -39,13 +40,21 @@ FLAGS=(
     "--extra-cflags=-I$SRC_DIR/third_party/libvpx/source/libvpx"
 )
 PLATFORMS=("linux x64" "mac arm64" "win x64")
+linux_arm64=0
+if [[ "${FFMPEG_ONLY:-}" == linux-arm64 ]]; then
+    linux_arm64=1
+    FFMPEG_ONLY=linux
+    PLATFORMS=("linux arm64")
+fi
 
 ffmpeg="$SRC_DIR/third_party/ffmpeg"
 scripts="$SRC_DIR/media/ffmpeg/scripts"
 out="$ZEBKIT_ROOT/src/ffmpeg"
 work="$CACHE_DIR/ffmpeg-gen"
 [[ -d "$ffmpeg" ]] || die "no upstream tree; run scripts/fetch-upstream.sh first"
-[[ -d "$SRC_DIR/build/mac_files/xcode_binaries" ]] || die "no macOS SDK; run scripts/macos-toolchain.sh first"
+if (( ! linux_arm64 )); then
+    [[ -d "$SRC_DIR/build/mac_files/xcode_binaries" ]] || die "no macOS SDK; run scripts/macos-toolchain.sh first"
+fi
 export PATH="$SRC_DIR/third_party/llvm-build/Release+Asserts/bin:$PATH"
 
 # Whether FFmpeg can be built for Windows here, and whether a run before did.
@@ -53,7 +62,7 @@ windows_sdk=0
 [[ -f "$SDK_DIR/windows/win_toolchain.json" ]] && windows_sdk=1
 windows_built=0
 [[ -d "$ffmpeg/build.x64.win/Chrome" ]] && windows_built=1
-if (( ! windows_sdk )); then
+if (( ! windows_sdk && ! linux_arm64 )); then
     [[ "${FFMPEG_ONLY:-}" == win ]] && die "FFMPEG_ONLY=win needs the Windows SDK; run scripts/windows-toolchain.sh first"
     if (( windows_built )); then
         log "no Windows SDK: skipping FFmpeg's build for Windows, taking the one of a run before (scripts/windows-toolchain.sh sets the SDK up)"
@@ -66,8 +75,9 @@ fi
 # configure checks that libvpx links, which the engine's does in the end:
 # a library with the two entry points does for the check.
 stub_libvpx() {
-    local os="$1" dir="$CACHE_DIR/ffmpeg-vpx-stub/$1"
+    local os="$1" arch="$2" dir="$CACHE_DIR/ffmpeg-vpx-stub/$1-$2"
     local target=x86_64-unknown-linux-gnu
+    [[ "$os" == linux && "$arch" == arm64 ]] && target=aarch64-unknown-linux-gnu
     [[ "$os" == mac ]] && target=arm64-apple-macos13
     [[ "$os" == win ]] && target=x86_64-pc-windows-msvc
     mkdir -p "$dir"
@@ -87,17 +97,21 @@ for platform in "${PLATFORMS[@]}"; do
     [[ -n "${FFMPEG_ONLY:-}" && "${platform%% *}" != "$FFMPEG_ONLY" ]] && continue
     [[ "${platform%% *}" == win ]] && (( ! windows_sdk )) && continue
     log "configuring and building FFmpeg for $platform"
-    stub="$(stub_libvpx "${platform%% *}")"
+    stub="$(stub_libvpx "${platform%% *}" "${platform##* }")"
     libpath="-L$stub"
     [[ "${platform%% *}" == win ]] && libpath="/LIBPATH:$stub"
+    tools=()
+    if (( linux_arm64 )); then
+        tools=(--ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip)
+    fi
     # shellcheck disable=SC2086
     (cd "$ffmpeg" && python3 "$scripts/build_ffmpeg.py" $platform --branding Chrome -- "${FLAGS[@]}" \
-        "--extra-ldflags=$libpath")
+        "--extra-ldflags=$libpath" "${tools[@]}")
 done
 
 # Only over every system's builds: a list of two would leave Windows without sources.
 regenerate=1
-(( windows_sdk || windows_built )) || regenerate=0
+(( windows_sdk || windows_built || linux_arm64 )) || regenerate=0
 log "finding the sources of what was built"
 # The copy is laid out as in Chromium's tree, src/third_party/ffmpeg, beside
 # the license checker the script runs.
@@ -168,6 +182,9 @@ ffmpeg_c_sources += [ "libavformat/sdp.c" ]
 """
 gni.write_text(text)
 PY
+if (( linux_arm64 )); then
+    mv "$out/ffmpeg_generated.gni" "$out/ffmpeg_linux_arm64.gni"
+fi
 else
     # The list as it is.
     rm -f "$out/ffmpeg_generated.gni"
