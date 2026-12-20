@@ -14,7 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <atomic>
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <utility>
@@ -23,12 +25,16 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
+#include "base/command_line.h"
 #include "base/functional/bind.h"
 #include "base/json/json_writer.h"
 #include "base/no_destructor.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/weak_ptr.h"
 #include "base/task/single_thread_task_runner.h"
+#include "base/task/thread_pool.h"
+#include "base/memory/ptr_util.h"
+#include "base/memory/ref_counted.h"
 #include "base/threading/thread_restrictions.h"
 #include "base/time/time.h"
 #include "base/values.h"
@@ -50,6 +56,15 @@
 #include "v8/include/v8-typed-array.h"
 #include "zebkit/engine/path_utf8.h"
 #include "zebkit/engine/engine.h"
+#include "zebkit/engine/include/zebkit/automation.h"
+#include "zebkit/engine/include/zebkit/embed.h"
+#include "zebkit/engine/include/zebkit/library.h"
+#include "zebkit/engine/library_script.h"
+#include "zebkit/engine/include/zebkit/media.h"
+#include "zebkit/engine/include/zebkit/media_tap.h"
+#include "zebkit/engine/include/zebkit/media_tools.h"
+#include "zebkit/engine/include/zebkit/offscreen.h"
+#include "zebkit/engine/include/zebkit/page.h"
 #include "zebkit/engine/include/zebkit/window.h"
 #include "zebkit/engine/pdf_script.h"
 #include "zebkit/engine/ui.h"
@@ -153,31 +168,204 @@ constexpr char kBootstrap[] = R"js((function (native) {
   const ALLOW = {app: 1, fetch: 2, files: 4, compress: 8, crypto: 16, image: 32, url: 64, pdf: 128, all: 255};
 
   const VIEW_ADOPT = Symbol();
+  // A browser context of its own: cookies, storage and cache apart
+  // (zebkit_context_new); close() closes its views.
+  const contextIds = new WeakMap();
+  class Context {
+    constructor() { contextIds.set(this, native.more('context-new')); }
+    close() {
+      const id = contextIds.get(this);
+      if (id) native.more('context-close', id);
+      contextIds.set(this, 0);
+    }
+  }
+  const contextId = (context) => {
+    const id = contextIds.get(context);
+    if (!id) throw new Error('the context is closed');
+    return id;
+  };
+  // Views by their number, for what the engine hands back (automation's pages).
+  const viewIds = new WeakMap();
+  const views = new Map();
+  // Events whose engine callback is set the first time the script listens.
+  const LAZY_EVENTS = new Set(['new-window', 'drop', 'dialog', 'dialog-closed', 'drag-start', 'drag-end', 'frame',
+                               'caret', 'cursor', 'popup', 'authentication', 'automation', 'find', 'popup-blocked',
+                               'permission-result', 'navigation-result', 'console', 'window-state',
+                               'certificate-result', 'http-auth-result']);
+  // Of those, the ones told as JSON (script.cc's ZEBKIT_JSON_EVENT).
+  const TOLD_JSON_EVENTS = new Set(['popup-blocked', 'permission-result', 'navigation-result', 'console',
+                                    'window-state', 'certificate-result', 'http-auth-result']);
+  const MOUSE = {move: 0, down: 1, up: 2, leave: 3};
+  const BUTTON = {none: 0, left: 1, middle: 2, right: 3, back: 4, forward: 5};
+  const WHEEL_PHASE = {none: 0, began: 1, changed: 2, ended: 3, momentum: 4};
+  const DRAG = Object.freeze({none: 0, copy: 1, link: 2, move: 16, all: 19});
+  const MODIFIERS = Object.freeze({shift: 1, control: 2, alt: 4, meta: 8, capsLock: 16, numLock: 32,
+                                   leftButton: 64, middleButton: 128, rightButton: 256, keypad: 512, autoRepeat: 1024});
+  // An off-screen frame: the engine's until released, which happens after
+  // the 'frame' handlers return unless one calls keep().
+  const makeFrame = (info, id) => {
+    let done = false;
+    return Object.assign(info, {
+      kept: false,
+      keep() { this.kept = true; return this; },
+      // Shared memory's pixels (stride * height bytes), else null.
+      pixels() { return done ? null : native.more('frame', 'pixels', id); },
+      iosurfaceMachPort() { return done ? 0 : native.more('frame', 'mach-port', id); },
+      release() {
+        if (done) return;
+        done = true;
+        native.more('frame', 'release', id);
+      },
+    });
+  };
   class View {
     #id;
-    #handlers = {load: [], title: [], close: [], 'popup-blocked': [], 'permission-result': [], 'navigation-result': [], 'window-open': [], console: [], 'certificate-result': [], 'http-auth-result': [], 'window-state': []};
-    // {window: {...}}: <zebkit/window.h>'s options, before the window is made.
-    constructor(url = 'about:blank', {width = 0, height = 0, window = null} = {}, adoption = null) {
+    #listening = new Set();
+    #handlers = {load: [], title: [], close: [], 'popup-blocked': [], 'permission-result': [], 'navigation-result': [], 'window-open': [], console: [], 'certificate-result': [], 'http-auth-result': [], 'window-state': [],
+                 'new-window': [], drop: [], dialog: [], 'dialog-closed': [], 'drag-start': [], 'drag-end': [], frame: [], caret: [], cursor: [], popup: [], authentication: [], automation: [], find: []};
+    // {window: {...}}: <zebkit/window.h>'s options, before the window is made;
+    // {context}: a Context of its own.
+    constructor(url = 'about:blank', {width = 0, height = 0, window = null, context = null} = {}, adoption = null) {
       const options = window === null ? undefined
           : JSON.stringify({...window, ...(width ? {width} : {}), ...(height ? {height} : {})});
-      this.#id = adoption?.key === VIEW_ADOPT ? adoption.id : native.viewNew(String(url), width, height, options);
+      this.#id = adoption?.key === VIEW_ADOPT ? adoption.id
+          : context ? native.more('view-new-in', contextId(context), String(url), width, height, options)
+          : native.viewNew(String(url), width, height, options);
+      viewIds.set(this, this.#id);
+      views.set(this.#id, this);
+      // One function per name: a second 'close' would replace the first.
+      native.viewOn(this.#id, 'close', () => { views.delete(this.#id); this.#emit('close'); });
       native.viewOn(this.#id, 'load', (event, url) => this.#emit('load', event, url));
       native.viewOn(this.#id, 'title', (title) => this.#emit('title', title));
-      native.viewOn(this.#id, 'close', () => this.#emit('close'));
-      native.viewOn(this.#id, 'popup-blocked', (event) => this.#emit('popup-blocked', event));
-      native.viewOn(this.#id, 'permission-result', event => this.#emit('permission-result', event));
-      native.viewOn(this.#id, 'navigation-result', event => this.#emit('navigation-result', event));
       native.viewOn(this.#id, 'window-open', event => this.#emit('window-open', event));
-      native.viewOn(this.#id, 'console', event => this.#emit('console', event));
-      native.viewOn(this.#id, 'window-state', event => this.#emit('window-state', event));
-      native.viewOn(this.#id, 'certificate-result', event => this.#emit('certificate-result', event));
-      native.viewOn(this.#id, 'http-auth-result', event => this.#emit('http-auth-result', event));
     }
     #emit(name, ...args) { for (const fn of this.#handlers[name]) fn(...args); }
     on(name, fn) {
       if (!this.#handlers[name]) throw new Error(`a view has no event "${name}"`);
       this.#handlers[name].push(fn);
+      if (LAZY_EVENTS.has(name)) this.#listen(name);
       return this;
+    }
+    #listen(name) {
+      if (this.#listening.has(name)) return;
+      this.#listening.add(name);
+      if (name === 'frame') {
+        native.viewOn(this.#id, 'frame', (info, id) => {
+          const frame = makeFrame(info, id);
+          try { this.#emit('frame', frame); } finally { if (!frame.kept) frame.release(); }
+        });
+      } else if (TOLD_JSON_EVENTS.has(name)) {
+        // (event, view): the View the event is of, a popup's while its
+        // outcomes go to its opener (hooks.h), else this one.
+        native.viewOn(this.#id, name, (event, view) => this.#emit(name, event, view ?? this));
+      } else {
+        native.viewOn(this.#id, name, (...args) => this.#emit(name, ...args));
+      }
+      native.viewMore(this.#id, 'listen', name);
+    }
+    // A view without a window, its frames to the 'frame' event. Throws the
+    // engine's reason when it cannot be made (a closed context, the engine
+    // stopping; on Windows without --headless, on Wayland).
+    static offscreen(url = 'about:blank', {width = 800, height = 600, scale = 1, context = null} = {}) {
+      const id = native.more('offscreen-new', context ? contextId(context) : 0, String(url), width, height, scale);
+      return new View('', {}, {key: VIEW_ADOPT, id});
+    }
+    #more(kind, ...args) { return native.viewMore(this.#id, kind, ...args); }
+    // The view as a window of its own: limits, place, visibility, title.
+    get targetId() { return this.#more('target-id'); }
+    setSizeLimits(minWidth, minHeight, resizable = true) { this.#more('size-limits', minWidth, minHeight, !!resizable); }
+    attach(parent, x, y, width, height) { return this.#more('attach', parent.#id, x, y, width, height); }
+    embedAttach(target) {
+      if (!target || typeof target !== 'object')
+        throw new TypeError('embedAttach() takes a target object');
+      const parent = target.parent != null ? viewId(target.parent) : 0;
+      const nativeParent =
+          typeof target.nativeParent === 'bigint' ? String(target.nativeParent)
+          : target.nativeParent != null ? target.nativeParent
+          : typeof target.native_parent === 'bigint' ? String(target.native_parent)
+          : target.native_parent;
+      return this.#more('embed-attach', target.mode, parent,
+                        target.frameName ?? target.frame_name ?? null,
+                        nativeParent ?? null, target.initial ?? null);
+    }
+    embedDetach(restoreWindow = true) { return this.#more('embed-detach', !!restoreWindow); }
+    embedUpdate(layout) { return this.#more('embed-update', layout ?? {}); }
+    embedSetHitExclusions(rects) { return this.#more('embed-hit-exclusions', rects); }
+    embedBeginBatch() { this.#more('embed-begin-batch'); }
+    embedEndBatch() { this.#more('embed-end-batch'); }
+    get embedState() { return this.#more('embed-state'); }
+    setBounds(x, y, width, height) { this.#more('bounds', x, y, width, height); }
+    setVisible(visible) { this.#more('visible', !!visible); }
+    // A window of the application's: an X11 window id, an NSView*, an HWND,
+    // as a number or a decimal string.
+    attachNative(handle, x, y, width, height) { return this.#more('attach-native', typeof handle === 'bigint' ? String(handle) : handle, x, y, width, height); }
+    detachNative() { return this.#more('detach-native'); }
+    setTitle(title) { this.#more('title', String(title)); }
+    addScript(source) { this.#more('add-script', String(source)); }
+    stop() { this.#more('stop'); }
+    get isLoading() { return this.#more('is-loading'); }
+    setUserAgent(userAgent) { this.#more('user-agent', userAgent == null ? null : String(userAgent)); }
+    // A PNG of what the view shows.
+    capture() { return this.#more('capture'); }
+    setNavigationFailClosed(failClosed) { return this.#more('navigation-fail-closed', !!failClosed); }
+    get popupPolicy() { return this.#more('popup-policy'); }
+    // <zebkit/page.h>: dialogs ('dialog', 'dialog-closed'), closing, printing, drag and drop.
+    setDialogPolicy(policy) { return this.#more('dialog-policy', String(policy)); }
+    get dialogPolicy() { return this.#more('dialog-policy'); }
+    respondDialog(id, accept = true, promptText = null) { return this.#more('dialog-respond', Number(id), !!accept, promptText == null ? null : String(promptText)); }
+    get dialogs() { return this.#more('dialogs'); }
+    requestClose() { this.#more('request-close'); }
+    printToPdf(options = null) { return this.#more('print-to-pdf', options === null ? null : JSON.stringify(options)); }
+    get isDragging() { return this.#more('is-dragging'); }
+    dragEnter(data, x, y, operations = DRAG.all, modifiers = 0) { this.#more('drag-enter', JSON.stringify(data), x, y, operations, modifiers); }
+    dragOver(x, y, operations = DRAG.all, modifiers = 0) { return this.#more('drag-over', x, y, operations, modifiers); }
+    dragLeave() { this.#more('drag-leave'); }
+    drop(x, y, modifiers = 0) { return this.#more('drop', x, y, modifiers); }
+    dragSourceEnd(x, y, operation) { this.#more('drag-source-end', x, y, operation); }
+    // Find in page, as Chrome's find bar: results to 'find' listeners.
+    find(text, {matchCase = false, backward = false, highlightOnly = false} = {}) {
+      return this.#more('find', String(text), (matchCase ? 1 : 0) | (backward ? 2 : 0) | (highlightOnly ? 4 : 0));
+    }
+    stopFinding(action = 'clear') { this.#more('stop-finding', String(action)); }
+    get findResult() { return this.#more('find-result'); }
+    // <zebkit/offscreen.h>: size, frames ('frame'), input; 'caret', 'cursor', 'popup'.
+    get isOffscreen() { return this.#more('is-offscreen'); }
+    setSize(width, height, scale = 0) { this.#more('set-size', width, height, scale); }
+    setFrameRate(fps) { this.#more('frame-rate', fps); }
+    setMaxFramesInFlight(count) { this.#more('max-frames', count); }
+    setFrameBuffers(buffers) { this.#more('frame-buffers', String(buffers)); }
+    requestFrame() { this.#more('request-frame'); }
+    sendMouse(type, x, y, {button = 'none', clickCount = 1, modifiers = 0} = {}) {
+      this.#more('mouse', MOUSE[type] ?? 0, x, y, BUTTON[button] ?? 0, clickCount, modifiers);
+    }
+    sendWheel(x, y, deltaX, deltaY, {precise = false, phase = 'none', modifiers = 0} = {}) {
+      this.#more('wheel', x, y, deltaX, deltaY, !!precise, WHEEL_PHASE[phase] ?? 0, modifiers);
+    }
+    // {type: 'down' | 'up' | 'char', modifiers, keyCode, nativeKeyCode, code, key, text, unmodifiedText}
+    sendKey(event) { this.#more('key', event); }
+    sendKeyWithCommands(event, commands) { return this.#more('key-commands', event, commands); }
+    imeSetComposition(text, selectionStart, selectionEnd) { this.#more('ime-composition', String(text), selectionStart, selectionEnd); }
+    imeCommit(text) { this.#more('ime-commit', String(text)); }
+    imeCancel() { this.#more('ime-cancel'); }
+    setFocus(focused) { this.#more('focus-state', !!focused); }
+    setAuthenticationUi(enabled) { return this.#more('authentication-ui', !!enabled); }
+    // WebAuthn's requests ('authentication' events), answered with actions.
+    authenticationAction(action) { return this.#more('authentication-action', JSON.stringify(action)); }
+    // <zebkit/media.h>: what the page plays, saved as it plays, or tapped.
+    mediaList() { return this.#more('media-list'); }
+    mediaAt(x, y) { return this.#more('media-at', x, y); }
+    mediaCapture(mediaId, path, options = {}, {onProgress = null, onDone = null} = {}) {
+      const id = native.more('media-capture', this.#id, String(mediaId), String(path), JSON.stringify(options), onProgress, onDone);
+      return Object.freeze({
+        id,
+        stop: () => native.more('capture-stop', id),
+        get status() { return native.more('capture-status', id); },
+        free: () => native.more('capture-free', id),
+      });
+    }
+    mediaTap(mediaId, options, fn) {
+      const id = native.more('media-tap', this.#id, String(mediaId), options == null ? null : JSON.stringify(options), fn);
+      return Object.freeze({id, stop: () => native.more('tap-stop', id), free: () => native.more('tap-free', id)});
     }
     load(url) { native.viewLoad(this.#id, String(url)); }
     reload() { native.viewReload(this.#id); }
@@ -233,9 +421,16 @@ constexpr char kBootstrap[] = R"js((function (native) {
       if (fn !== null && typeof fn !== 'function') throw new TypeError(`${kind} handler must be a function or null`);
       return native.viewHook(this.#id, kind, fn === null ? null : metadata => {
         const id = metadata.id;
+        // Why the last respond() was refused (the C API's reason), else null.
+        let error = null;
         fn(Object.freeze({metadata: Object.freeze(metadata),
           get info() { return native.hookRequest(kind, 'info', id); },
-          respond(...args) { return responder(id, ...args); },
+          get error() { return error; },
+          respond(...args) {
+            const ok = responder(id, ...args);
+            error = ok ? null : native.hookRequest(kind, 'error', id);
+            return ok;
+          },
           ...more(id)
         }));
       });
@@ -261,9 +456,11 @@ constexpr char kBootstrap[] = R"js((function (native) {
         }
       });
     }
+    // fn(event, view): @view is the View the event is of, a popup's while
+    // its outcomes go to its opener (hooks.h), else this one.
     #told(kind, fn) {
       if (fn !== null && typeof fn !== 'function') throw new TypeError(`${kind} observer must be a function or null`);
-      return native.viewHook(this.#id, kind, fn);
+      return native.viewHook(this.#id, kind, fn === null ? null : (event, view) => fn(event, view ?? this));
     }
     setNetworkFilter(rules) { return native.viewHookCall(this.#id, 'network-filter', JSON.stringify(rules)); }
     setNetworkFilterForWorkers(on) { return native.viewHookCall(this.#id, 'network-filter-workers', !!on); }
@@ -285,6 +482,7 @@ constexpr char kBootstrap[] = R"js((function (native) {
     onExternalProtocol(fn) { return this.#told('external-protocol', fn); }
     onDownload(fn) { return this.#asked('download', fn, (id, action, path = null) => native.hookRequest('download', 'respond', id, String(action), path)); }
     onDownloadProgress(fn) { return this.#told('download-progress', fn); }
+    onDownloadResult(fn) { return this.#told('download-result', fn); }
     setDownloadTimeout(ms) { return native.viewHookTimeout(this.#id, 'download', ms); }
     cancelDownload(id) { return native.viewHookCall(this.#id, 'cancel-download', String(id)); }
     onClientCertificate(fn) { return this.#asked('client-certificate', fn, (id, action, certificate = null, key = null) => native.hookRequest('client-certificate', 'respond', id, String(action), certificate, key)); }
@@ -316,6 +514,8 @@ constexpr char kBootstrap[] = R"js((function (native) {
     onContextMenu(fn) { return this.#told('context-menu', fn); }
     setFullscreenPolicy(policy) { return native.viewHookCall(this.#id, 'fullscreen-policy', String(policy)); }
     onFullscreen(fn) { return this.#told('fullscreen', fn); }
+    onProcessGone(fn) { return this.#told('process-gone', fn); }
+    onResponsiveness(fn) { return this.#told('responsiveness', fn); }
     setHttpAuthTimeout(milliseconds) { return native.viewHttpAuth(this.#id, 'timeout', milliseconds); }
     onHttpAuth(fn) {
       if (fn !== null && typeof fn !== 'function') throw new TypeError('HTTP authentication handler must be a function or null');
@@ -332,9 +532,15 @@ constexpr char kBootstrap[] = R"js((function (native) {
       if (fn !== null && typeof fn !== 'function') throw new TypeError('navigation handler must be a function or null');
       return native.viewNavigation(this.#id, 'handler', fn === null ? null : metadata => {
         const id = metadata.id;
+        let error = null;
         fn(Object.freeze({metadata: Object.freeze(metadata),
           get info() { return native.navigationRequest('info', id); },
-          respond(action = 'continue', replacementUrl = null) { return native.navigationRequest('respond', id, action, replacementUrl); }
+          get error() { return error; },
+          respond(action = 'continue', replacementUrl = null) {
+            const ok = native.navigationRequest('respond', id, action, replacementUrl);
+            error = ok ? null : native.navigationRequest('error', id);
+            return ok;
+          }
         }));
       });
     }
@@ -360,6 +566,20 @@ constexpr char kBootstrap[] = R"js((function (native) {
   }
 
   native.setViewFactory(id => new View('', {}, {key: VIEW_ADOPT, id}));
+  const viewFor = (id) => views.get(id) ?? new View('', {}, {key: VIEW_ADOPT, id});
+  const viewId = (view) => {
+    const id = viewIds.get(view);
+    if (!id) throw new TypeError('a View');
+    return id;
+  };
+  // A request to one of the application's schemes, answered once.
+  const makeRequest = (raw) => Object.freeze({
+    url: raw.url, method: raw.method, headers: raw.headers, body: raw.body,
+    respond: (status = 200, headers = null, body = new Uint8Array(0)) =>
+        native.more('request', 'respond', raw.id, status, headers == null ? null : String(headers), body),
+    respondFile: (path, headers = null) =>
+        native.more('request', 'file', raw.id, String(path), headers == null ? null : String(headers)),
+  });
 
   const pdf = (__ZEBKIT_PDF__)(call);
   globalThis.zebkit = Object.freeze({
@@ -381,6 +601,9 @@ constexpr char kBootstrap[] = R"js((function (native) {
     allowSleep: (token) => native.system('allow-sleep', String(token)),
     openExternal: (url) => native.system('open-external', String(url)),
     showInFolder: (path) => native.system('show-in-folder', String(path)),
+    // Promises of how it went (zebkit_open_external_async, zebkit_show_in_folder_async).
+    openExternalAsync: (url) => native.system('open-external-async', String(url)),
+    showInFolderAsync: (path) => native.system('show-in-folder-async', String(path)),
     onNotification: (fn) => native.onSystem('notification', typeof fn === 'function' ? fn : null),
     notificationClicked: (id, action = -1) => native.system('notification-clicked', String(id), Number(action)),
     notificationClosed: (id, byUser = true) => native.system('notification-closed', String(id), !!byUser),
@@ -392,6 +615,79 @@ constexpr char kBootstrap[] = R"js((function (native) {
       setProgress: (progress) => native.system('set-progress', progress == null ? -1 : Number(progress)),
       requestAttention: (critical = false) => native.system('request-attention', !!critical),
       setDockMenu: (items, fn) => native.system('set-dock-menu', JSON.stringify(items), fn),
+      // Files the system asks the running application to open (macOS),
+      // the Dock's reopen, and the person's quit (fn decides: zebkit.quit()).
+      onOpenFiles: (fn) => native.more('app-open-files', typeof fn === 'function' ? fn : null),
+      onReopen: (fn) => native.more('app-reopen', typeof fn === 'function' ? fn : null),
+      onQuitRequest: (fn) => native.more('app-quit-request', typeof fn === 'function' ? fn : null),
+    }),
+    isHeadless: () => native.more('is-headless'),
+    Context,
+    DRAG,
+    MODIFIERS,
+    EMBED: Object.freeze({NONE: 0, FRAME: 1, UNDERLAY: 2, OVERLAY: 3, NATIVE: 4, SURFACE: 5}),
+    EMBED_CAP: Object.freeze({
+      SUPPORTED: 1,
+      REPARENT: 2,
+      DOM_COMPOSITING: 4,
+      CLIP_ROUNDED: 8,
+      ZERO_COPY_GPU: 16,
+    }),
+    EMBED_LAYOUT: Object.freeze({
+      BOUNDS: 1,
+      CLIP: 2,
+      CORNER_RADII: 4,
+      VISIBLE: 8,
+      Z_INDEX: 16,
+      SCALE: 32,
+    }),
+    embedCapabilities: (mode) => native.more('embed-capabilities', mode),
+    // CDP, as Chrome serves it (zebkit_cdp_listen): the port, 0 for any.
+    cdp: Object.freeze({
+      listen: (address = '127.0.0.1', port = 0) => native.more('cdp-listen', address == null ? null : String(address), port),
+      // The same without waiting: a promise of {port, url}.
+      listenAsync: (address = '127.0.0.1', port = 0) =>
+        native.more('cdp-listen-async', address == null ? null : String(address), port),
+      get port() { return native.more('cdp-port'); },
+      get url() { return native.more('cdp-url'); },
+      stop: () => native.more('cdp-stop'),
+    }),
+    // The application's URL schemes: registered with the switch
+    // --zebkit-scheme=NAME,standard,secure,fetch,bypass-csp (before the
+    // engine starts); handled here, each request answered once.
+    scheme: Object.freeze({
+      // A handler that throws or rejects answers 500, so that the page does
+      // not wait for ever; the error is still printed. Answered, it is not
+      // an uncaught error that fails the program (as a server's 500).
+      handle: (name, fn) => native.more('scheme-handle', String(name), typeof fn === 'function' ? (raw) => {
+        const request = makeRequest(raw);
+        const failed = (prefix) => (error) => { request.respond(500); native.print(1, prefix + format(error)); };
+        let result;
+        try { result = fn(request); } catch (error) { failed('Uncaught ')(error); }
+        if (result && typeof result.then === 'function') result.then(undefined, failed('Uncaught (in promise) '));
+      } : null),
+    }),
+    // Playwright's API inside the engine (<zebkit/automation.h>); a view's
+    // events are its 'automation' event.
+    automation: Object.freeze({
+      call: (view, method, params = {}) => native.more('automation-call', viewId(view), String(method), JSON.stringify(params)),
+      screenshotPixels: (view, method = 'Page.screenshot', params = {}) =>
+          native.more('automation-pixels', viewId(view), String(method), JSON.stringify(params)),
+      page: (pageId) => {
+        const id = native.more('automation-page', String(pageId));
+        return id === null ? null : viewFor(id);
+      },
+      pageId: (view) => native.more('automation-page-id', viewId(view)),
+      listen: (port = 0) => native.more('automation-listen', port),
+      commands: () => native.more('automation-commands'),
+    }),
+    // FFmpeg inside the engine, on a worker thread (<zebkit/media_tools.h>):
+    // a progress function that returns false cancels ffmpeg.
+    media: Object.freeze({
+      keepHistory: (keep) => native.more('media-keep-history', !!keep),
+      ffprobe: (args) => native.more('ffprobe', [...args].map(String)),
+      probe: (path) => native.more('media-probe', String(path)),
+      ffmpeg: (args, onProgress = null) => native.more('ffmpeg', [...args].map(String), typeof onProgress === 'function' ? onProgress : null),
     }),
     // A tray icon: a PNG's bytes and a tooltip; its menu takes app.setMenu()'s items.
     Tray: class Tray {
@@ -410,10 +706,12 @@ constexpr char kBootstrap[] = R"js((function (native) {
     fs: api('fs', ['readFile', 'readText', 'writeFile', 'readDir', 'stat', 'mkdir', 'remove']),
     compress: (format, bytes, level) => call('compress', 'compress', [format, bytes, level ?? -1]),
     decompress: (format, bytes) => call('compress', 'decompress', [format, bytes]),
-    crypto: api('crypto', ['digest', 'hmac', 'randomBytes']),
+    crypto: api('crypto', ['digest', 'hmac', 'randomBytes', 'aesGcmSeal', 'aesGcmOpen']),
     image: api('image', ['decode', 'encode']),
     url: api('url', ['parse', 'registrableDomain']),
     pdf,
+    // JavaScript libraries as normal libraries (<zebkit/library.h>).
+    Library: native.Library,
     canvas: pdf.canvas,
     text: pdf.text,
   });
@@ -561,6 +859,45 @@ std::string Describe(v8::Isolate* isolate,
   return Utf8(isolate, exception);
 }
 
+// The engine's thread for V8's own tasks of a script's isolate. They run with
+// the isolate entered, as a renderer's main isolate always is: a
+// FinalizationRegistry's cleanup enters only the context, and crashed the
+// program. Those still queued when the isolate goes are dropped.
+class EnteringTaskRunner : public base::SingleThreadTaskRunner {
+ public:
+  explicit EnteringTaskRunner(scoped_refptr<base::SingleThreadTaskRunner> runner)
+      : runner_(std::move(runner)) {}
+
+  void set_isolate(v8::Isolate* isolate) { isolate_ = isolate; }
+
+  bool PostDelayedTask(const base::Location& from_here, base::OnceClosure task,
+                       base::TimeDelta delay) override {
+    return runner_->PostDelayedTask(from_here, Entering(std::move(task)), delay);
+  }
+  bool PostNonNestableDelayedTask(const base::Location& from_here, base::OnceClosure task,
+                                  base::TimeDelta delay) override {
+    return runner_->PostNonNestableDelayedTask(from_here, Entering(std::move(task)), delay);
+  }
+  bool RunsTasksInCurrentSequence() const override { return runner_->RunsTasksInCurrentSequence(); }
+
+ private:
+  ~EnteringTaskRunner() override = default;
+
+  base::OnceClosure Entering(base::OnceClosure task) {
+    return base::BindOnce(
+        [](scoped_refptr<EnteringTaskRunner> self, base::OnceClosure task) {
+          if (!self->isolate_)
+            return;
+          v8::Isolate::Scope isolate_scope(self->isolate_);
+          std::move(task).Run();
+        },
+        base::WrapRefCounted(this), std::move(task));
+  }
+
+  const scoped_refptr<base::SingleThreadTaskRunner> runner_;
+  raw_ptr<v8::Isolate> isolate_ = nullptr;
+};
+
 }  // namespace
 
 struct zebkit_script {
@@ -578,6 +915,16 @@ struct zebkit_script {
     CheckIdle();
   }
 
+  // A page's call to a function the script bound (ViewBind), until the
+  // function's result settles. Unsettled, it is dropped (zebkit_call_free())
+  // when that result is collected or the script ends.
+  struct PageCall {
+    zebkit_call* call = nullptr;
+    base::WeakPtr<zebkit_script> script;
+    v8::Global<v8::Function> watch;
+  };
+  std::map<PageCall*, std::unique_ptr<PageCall>> page_calls_;
+
  private:
   // Enters the isolate and the context for a call into script. Leaving
   // the outermost one runs the promise jobs the call queued: a promise
@@ -591,8 +938,14 @@ struct zebkit_script {
       ++script->depth_;
     }
     ~Scope() {
-      if (--script->depth_ == 0)
+      // Not from inside a checkpoint: a module's code after an await runs in
+      // one, and a promise settled there gets its handler after this scope.
+      if (--script->depth_ == 0 && !script->checkpointing_) {
+        script->checkpointing_ = true;
         script->isolate()->PerformMicrotaskCheckpoint();
+        script->checkpointing_ = false;
+        script->ReportUnhandledRejections();
+      }
     }
     raw_ptr<zebkit_script> script;
     v8::Isolate::Scope isolate_scope;
@@ -614,6 +967,9 @@ struct zebkit_script {
     std::vector<std::unique_ptr<std::pair<base::WeakPtr<zebkit_script>,
                                           v8::Global<v8::Function>>>>
         bindings;
+    // The names bound: unbound when the script ends, since the view keeps
+    // the bindings' data, which the script frees.
+    std::set<std::string> bound;
   };
 
   // A promise the script waits for, settled from C++.
@@ -646,6 +1002,8 @@ struct zebkit_script {
   void CallFunction(v8::Local<v8::Function> function,
                     std::vector<v8::Local<v8::Value>> args);
   void Report(v8::TryCatch& try_catch);
+  // An error nothing caught: to stderr, and the program fails as it ends.
+  void Uncaught(const std::string& text);
 
   v8::MaybeLocal<v8::Module> LoadModule(const base::FilePath& path);
   static v8::MaybeLocal<v8::Module> Resolve(
@@ -669,6 +1027,10 @@ struct zebkit_script {
   static void SetEngineSettings(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void GetEngineSettings(const v8::FunctionCallbackInfo<v8::Value>& info);
   int WrapView(zebkit_view* view);
+  // The View an event of view @id is about when that is another view, a
+  // popup whose outcomes go to its opener (hooks.h); undefined for @id's
+  // own, which the script's View makes `this`.
+  v8::Local<v8::Value> ToldView(int id, zebkit_view* told);
   static void SetViewFactory(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewNew(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewWindow(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -684,6 +1046,39 @@ struct zebkit_script {
   std::map<std::string, v8::Global<v8::Function>> system_functions_;
   std::map<uint64_t, zebkit_tray*> trays_;
   uint64_t next_tray_ = 1;
+  // The rest of the C API (native.more, native.viewMore): contexts, schemes'
+  // requests, off-screen frames, media captures and taps, by number.
+  static void More(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void ViewListen(zebkit_script* self, ViewEntry* entry, const std::string& name);
+  // A callback's target that outlives nothing: the script, and what it is for.
+  struct Target {
+    base::WeakPtr<zebkit_script> script;
+    std::string key;
+    int id = 0;
+  };
+  Target* NewTarget(const std::string& key, int id = 0);
+  // A target no C function holds any more, and the script's function of it.
+  void ForgetTarget(const std::string& key);
+  void Deliver(const std::string& key, std::vector<v8::Local<v8::Value>> args);
+  std::map<int, zebkit_context*> contexts_;
+  int next_context_ = 1;
+  std::map<int, zebkit_request*> requests_;
+  int next_request_ = 1;
+  std::map<int, const zebkit_frame*> frames_;
+  int next_frame_ = 1;
+  std::map<int, zebkit_media_capture*> captures_;
+  std::map<int, zebkit_media_tap*> taps_;
+  int next_media_ = 1;
+  std::vector<std::string> schemes_;
+  std::vector<std::unique_ptr<Target>> targets_;
+  // Trays' menus and clicks ("tray-menu:<n>"), freed when the tray closes.
+  std::map<std::string, std::unique_ptr<Target>> tray_targets_;
+  // A network stream's onWritable: the script and the view's number, never
+  // the view's hook, which goes with the view while the stream may not.
+  std::map<uintptr_t, std::unique_ptr<Target>> stream_targets_;
+  // Why the last reply to a hook's request was refused (request.error).
+  std::string hook_error_;
   static void ViewOn(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewPermission(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void PermissionRequest(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -691,7 +1086,7 @@ struct zebkit_script {
   static void CertificateRequest(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewHttpAuth(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void HttpAuthRequest(const v8::FunctionCallbackInfo<v8::Value>& info);
-  static void DeliverHook(void* data, const char* name, const char* json);
+  static void DeliverHook(void* data, zebkit_view* told, const char* name, const char* json);
   static void ViewHookFunction(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewHookTimeout(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void ViewHookCall(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -713,6 +1108,23 @@ struct zebkit_script {
   static void UiAct(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void UiListen(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void UiCapture(const v8::FunctionCallbackInfo<v8::Value>& info);
+  // zebkit.Library (<zebkit/library.h>, library_script.h): the libraries the
+  // script loaded, and the outcomes it waits for (each holds the script).
+  static void Library(const v8::FunctionCallbackInfo<v8::Value>& info);
+  struct LibraryTold {
+    base::WeakPtr<zebkit_script> script;
+    v8::Global<v8::Function> function;
+  };
+  static void LibraryToldFunc(zebkit_library* library, zebkit_library_code code, const char* json,
+                              const zebkit_part* parts, size_t part_count, void* data);
+  // A library's host.call() to the script's function for it.
+  static void LibraryHostFunc(zebkit_library* library, uint64_t request, const char* name, const char* args_json,
+                              const zebkit_part* parts, size_t part_count, void* data);
+  std::map<int, zebkit_library*> libraries_;
+  // The script's function answering each library's host.call(), by library.
+  std::map<int, std::unique_ptr<LibraryTold>> library_hosts_;
+  int next_library_ = 1;
+  std::set<LibraryTold*> library_told_;
   zebkit::UiTree* Ui();
 
   ViewEntry* FindView(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -721,24 +1133,39 @@ struct zebkit_script {
                  std::vector<v8::Local<v8::Value>> args);
   void ViewClosed(int id);
 
+  scoped_refptr<EnteringTaskRunner> isolate_tasks_;
   std::unique_ptr<gin::IsolateHolder> holder_;
   v8::Global<v8::Context> context_;
   v8::Global<v8::Function> view_factory_;
   std::vector<std::string> args_;
 
-  std::map<int, v8::Global<v8::Module>> modules_by_hash_;
   std::map<std::string, v8::Global<v8::Module>> modules_;
-  std::map<int, std::string> module_paths_;
+  // Paths by identity hash, which two modules may share: modules_ tells.
+  std::multimap<int, std::string> module_paths_;
 
   std::map<int, Timer> timers_;
   int next_timer_ = 1;
+  struct Finished {
+    base::WeakPtr<zebkit_script> script;
+    zebkit_result_func func;
+    void* data;
+    bool as_module;
+    int id;
+  };
   std::map<int, Pending> pending_;
   int next_pending_ = 1;
+  std::map<Finished*, std::unique_ptr<Finished>> finished_;
   std::map<int, ViewEntry> views_;
   int next_view_ = 1;
 
   int holds_ = 0;
   int depth_ = 0;
+  // Promises rejected with no handler yet: reported once the promise jobs have
+  // run and none was added, as browsers and Node.js report them, so that a
+  // rejection handled in the same turn (a .then() just after) is not.
+  std::vector<std::pair<v8::Global<v8::Promise>, v8::Global<v8::Value>>> unhandled_;
+  void ReportUnhandledRejections();
+  bool checkpointing_ = false;
   // zebkit.ui's views, made when first used, and the function it hands
   // their events to.
   std::unique_ptr<zebkit::UiTree> ui_;
@@ -752,29 +1179,59 @@ struct zebkit_script {
   base::WeakPtrFactory<zebkit_script> weak_factory_{this};
 };
 
+namespace zebkit {
+
+// The application's menu and the Dock's are the process's, one of each: what
+// they call holds the script that set them last, weakly, and is never freed.
+struct MenuTarget {
+  base::WeakPtr<zebkit_script> script;
+};
+
+MenuTarget& MenuOwner(bool dock) {
+  static base::NoDestructor<MenuTarget> app_menu, dock_menu;
+  return dock ? *dock_menu : *app_menu;
+}
+
+}  // namespace zebkit
+
 zebkit_script::zebkit_script(std::vector<std::string> args)
     : args_(std::move(args)) {
   static bool initialized = false;
   if (!initialized) {
-    gin::IsolateHolder::Initialize(gin::IsolateHolder::kStrictMode,
-                                   gin::ArrayBufferAllocator::SharedInstance());
+    // --js-flags are the host script's V8's too, as Electron's main
+    // process takes them (--js-flags=--expose-gc gives it gc()).
+    gin::IsolateHolder::Initialize(
+        gin::IsolateHolder::kStrictMode, gin::ArrayBufferAllocator::SharedInstance(), nullptr,
+        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII("js-flags"));
     initialized = true;
   }
+  isolate_tasks_ = base::MakeRefCounted<EnteringTaskRunner>(
+      base::SingleThreadTaskRunner::GetCurrentDefault());
   holder_ = std::make_unique<gin::IsolateHolder>(
-      base::SingleThreadTaskRunner::GetCurrentDefault(),
-      gin::IsolateHolder::kSingleThread,
+      isolate_tasks_, gin::IsolateHolder::kSingleThread,
       gin::IsolateHolder::IsolateType::kUtility);
+  isolate_tasks_->set_isolate(isolate());
   v8::Isolate::Scope isolate_scope(isolate());
   v8::HandleScope handles(isolate());
   // Promise jobs run when an entry from C++ into script ends (Scope).
   isolate()->SetMicrotasksPolicy(v8::MicrotasksPolicy::kExplicit);
   isolate()->SetPromiseRejectCallback([](v8::PromiseRejectMessage message) {
-    if (message.GetEvent() != v8::kPromiseRejectWithNoHandler)
-      return;
     v8::Isolate* isolate = v8::Isolate::GetCurrent();
     v8::Local<v8::Context> context = isolate->GetCurrentContext();
-    fprintf(stderr, "Uncaught (in promise) %s\n",
-            Describe(isolate, context, message.GetValue()).c_str());
+    if (context.IsEmpty())
+      return;
+    auto* script = static_cast<zebkit_script*>(
+        context->GetAlignedPointerFromEmbedderData(1, v8::kEmbedderDataTypeTagDefault));
+    if (!script)
+      return;
+    auto& unhandled = script->unhandled_;
+    v8::Local<v8::Promise> promise = message.GetPromise();
+    if (message.GetEvent() == v8::kPromiseRejectWithNoHandler) {
+      unhandled.emplace_back(v8::Global<v8::Promise>(isolate, promise),
+                             v8::Global<v8::Value>(isolate, message.GetValue()));
+    } else if (message.GetEvent() == v8::kPromiseHandlerAddedAfterReject) {
+      std::erase_if(unhandled, [&](const auto& entry) { return entry.first == promise; });
+    }
   });
   v8::Local<v8::Context> context = v8::Context::New(isolate());
   context->SetAlignedPointerInEmbedderData(1, this,
@@ -791,17 +1248,47 @@ zebkit_script::~zebkit_script() {
   if (system_functions_.contains("power")) zebkit_on_power_event(nullptr, nullptr);
   if (system_functions_.contains("displays")) zebkit_on_displays_changed(nullptr, nullptr);
   if (system_functions_.contains("notification")) zebkit_on_notification(nullptr, nullptr);
-  if (system_functions_.contains("app-menu")) zebkit_app_set_menu("[]", nullptr, nullptr, nullptr);
-  if (system_functions_.contains("dock-menu")) zebkit_app_set_dock_menu("[]", nullptr, nullptr, nullptr);
+  // The menus this script set last, whether or not it gave a function.
+  if (zebkit::MenuOwner(false).script.get() == this) zebkit_app_set_menu("[]", nullptr, nullptr, nullptr);
+  if (zebkit::MenuOwner(true).script.get() == this) zebkit_app_set_dock_menu("[]", nullptr, nullptr, nullptr);
   for (const auto& [id, tray] : trays_) zebkit_tray_close(tray);
   trays_.clear();
+  tray_targets_.clear();
+  for (const auto& [stream, target] : stream_targets_)
+    zebkit_network_stream_on_writable(reinterpret_cast<zebkit_network_stream*>(stream), nullptr, nullptr);
+  stream_targets_.clear();
+  // The PDF documents it opened, which no other script may use.
+  zebkit::ClosePdfsOfScript(this);
+  // Requests of its schemes it has not answered: the page is not left waiting.
+  for (const auto& [id, request] : requests_) zebkit_request_respond(request, 503, nullptr, nullptr, 0);
+  requests_.clear();
+  // What the rest of the C API holds for it: media it captures and taps,
+  // frames it keeps, its schemes and the application's events.
+  for (const auto& [id, capture] : captures_) {
+    zebkit_media_capture_stop(capture);
+    zebkit_media_capture_free(capture);
+  }
+  captures_.clear();
+  for (const auto& [id, tap] : taps_) {
+    zebkit_media_tap_stop(tap);
+    zebkit_media_tap_free(tap);
+  }
+  taps_.clear();
+  for (const auto& [id, frame] : frames_) zebkit_frame_release(frame);
+  frames_.clear();
+  for (const std::string& scheme : schemes_) zebkit_scheme_handle(scheme.c_str(), nullptr, nullptr);
+  if (system_functions_.contains("app-open-files")) zebkit_app_on_open_files(nullptr, nullptr);
+  if (system_functions_.contains("app-reopen")) zebkit_app_on_reopen(nullptr, nullptr);
+  if (system_functions_.contains("app-quit-request")) zebkit_app_on_quit_request(nullptr, nullptr);
   // Its views stay, and must not wait on a handler that is gone: a pending
   // navigation would stall until its deadline. A setter can close a view.
-  std::vector<base::WeakPtr<zebkit_view>> kept;
+  std::vector<std::pair<base::WeakPtr<zebkit_view>, std::set<std::string>>> kept;
   for (const auto& [id, entry] : views_)
-    if (entry.view) kept.push_back(entry.view->GetWeakPtr());
+    if (entry.view) kept.emplace_back(entry.view->GetWeakPtr(), entry.bound);
   weak_factory_.InvalidateWeakPtrs();
-  for (const auto& view : kept) {
+  for (const auto& [view, bound] : kept) {
+    for (const std::string& name : bound)
+      if (view) zebkit_view_bind(view.get(), name.c_str(), nullptr, nullptr);
     if (view) zebkit_view_on_navigation(view.get(), nullptr, nullptr);
     if (view) zebkit_view_on_permission(view.get(), nullptr, nullptr);
     if (view) zebkit_view_on_certificate(view.get(), nullptr, nullptr);
@@ -813,24 +1300,40 @@ zebkit_script::~zebkit_script() {
     if (view) zebkit_view_on_file_chooser(view.get(), nullptr, nullptr);
     if (view) zebkit_view_on_media_access(view.get(), nullptr, nullptr);
     if (view) zebkit_view_on_context_menu(view.get(), nullptr, nullptr);
+    if (view) zebkit_view_on_share(view.get(), nullptr, nullptr);
+    if (view) zebkit_view_on_eye_dropper(view.get(), nullptr, nullptr);
+    if (view) zebkit_view_on_device_chooser(view.get(), nullptr, nullptr);
   }
   ui_.reset();
   {
     v8::Isolate::Scope isolate_scope(isolate());
     v8::HandleScope handles(isolate());
+    // The page's calls still waiting on the script: dropped, not left waiting.
+    for (const auto& [key, pending] : page_calls_)
+      if (pending->call) zebkit_call_free(std::exchange(pending->call, nullptr));
+    page_calls_.clear();
     timers_.clear();
     pending_.clear();
     views_.clear();
     modules_.clear();
-    modules_by_hash_.clear();
     // Every handle goes while the isolate is there: members destroyed after
     // this would release theirs into an isolate that is gone.
     ui_listener_.Reset();
     view_factory_.Reset();
     system_functions_.clear();
+    environment_function_.Reset();
+    unhandled_.clear();
+    // Its libraries closed: their outcomes come later, to nothing.
+    for (const auto& [id, library] : libraries_) zebkit_library_close(library);
+    libraries_.clear();
+    library_hosts_.clear();
+    for (LibraryTold* told : library_told_) told->function.Reset();
+    library_told_.clear();
     context_.Reset();
   }
+  isolate_tasks_->set_isolate(nullptr);
   holder_.reset();
+  finished_.clear();
 }
 
 void zebkit_script::SetMethod(v8::Local<v8::Object> object,
@@ -859,6 +1362,8 @@ void zebkit_script::Install() {
   SetMethod(native, "onEnvironmentChanged", &OnEnvironmentChanged);
   SetMethod(native, "system", &System);
   SetMethod(native, "onSystem", &OnSystem);
+  SetMethod(native, "more", &More);
+  SetMethod(native, "viewMore", &ViewMore);
   SetMethod(native, "setViewFactory", &SetViewFactory);
   SetMethod(native, "viewWindowOpenInfo", &ViewAction<Action::kWindowOpenInfo>);
   SetMethod(native, "viewNativeWindow", &ViewNativeWindow);
@@ -928,6 +1433,16 @@ void zebkit_script::Install() {
     return;
   }
   std::ignore = native->Set(context, String8(isolate(), "ui"), ui);
+  // zebkit.Library, which the bootstrap puts in zebkit.
+  SetMethod(native, "library", &Library);
+  v8::Local<v8::Value> make_library =
+      v8::Script::Compile(context, String8(isolate(), zebkit::kLibraryScript)).ToLocalChecked()->Run(context).ToLocalChecked();
+  v8::Local<v8::Value> library_class;
+  if (!make_library.As<v8::Function>()->Call(context, v8::Undefined(isolate()), 1, ui_argv).ToLocal(&library_class)) {
+    Report(try_catch);
+    return;
+  }
+  std::ignore = native->Set(context, String8(isolate(), "Library"), library_class);
   v8::Local<v8::Script> script =
       v8::Script::Compile(context, String8(isolate(), Bootstrap()))
           .ToLocalChecked();
@@ -938,6 +1453,17 @@ void zebkit_script::Install() {
           .IsEmpty()) {
     Report(try_catch);
   }
+}
+
+void zebkit_script::ReportUnhandledRejections() {
+  if (unhandled_.empty())
+    return;
+  auto unhandled = std::move(unhandled_);
+  unhandled_.clear();
+  v8::Isolate* isolate = this->isolate();
+  v8::Local<v8::Context> context = this->context();
+  for (const auto& [promise, value] : unhandled)
+    Uncaught("Uncaught (in promise) " + Describe(isolate, context, value.Get(isolate)));
 }
 
 void zebkit_script::CheckIdle() {
@@ -1016,8 +1542,14 @@ void zebkit_script::SettleJson(int id, const char* json, const char* error) {
 }
 
 void zebkit_script::Report(v8::TryCatch& try_catch) {
-  fprintf(stderr, "Uncaught %s\n",
-          Describe(isolate(), context(), try_catch.Exception()).c_str());
+  Uncaught("Uncaught " + Describe(isolate(), context(), try_catch.Exception()));
+}
+
+void zebkit_script::Uncaught(const std::string& text) {
+  // Reported and run on: the engine is not stopped inside a callback, and the
+  // program fails as it ends (zebkit_main() returns 1).
+  fprintf(stderr, "%s\n", text.c_str());
+  zebkit::NoteUncaughtScriptError();
 }
 
 void zebkit_script::CallFunction(v8::Local<v8::Function> function,
@@ -1047,6 +1579,7 @@ void zebkit_script::Call(const v8::FunctionCallbackInfo<v8::Value>& info) {
   if (args.is_list())
     call.args = std::move(args.GetList());
   call.origin = "the application";
+  call.script = self;
   call.allow = ZEBKIT_ALLOW_ALL & ~ZEBKIT_ALLOW_APP;
   call.files_root = zebkit::PathFromUTF8("/");
   call.reply = base::BindOnce(
@@ -1323,6 +1856,12 @@ void zebkit_script::OnSystem(const v8::FunctionCallbackInfo<v8::Value>& info) {
   info.GetReturnValue().Set(true);
 }
 
+// A promise of the script's that a C callback settles, if the script is still there.
+struct PendingCall {
+  base::WeakPtr<zebkit_script> script;
+  int id;
+};
+
 void zebkit_script::System(const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   auto* isolate = info.GetIsolate();
@@ -1371,6 +1910,23 @@ void zebkit_script::System(const v8::FunctionCallbackInfo<v8::Value>& info) {
   }
   if (kind == "open-external") return finish(zebkit_open_external(Utf8(isolate, info[1]).c_str(), &error), "not opened");
   if (kind == "show-in-folder") return finish(zebkit_show_in_folder(Utf8(isolate, info[1]).c_str(), &error), "not shown");
+  // A promise of how the system did it: rejected with its error.
+  if (kind == "open-external-async" || kind == "show-in-folder-async") {
+    v8::Local<v8::Promise> made;
+    const int id = self->NewPromise(&made);
+    info.GetReturnValue().Set(made);
+    auto* pending = new PendingCall{self->weak_factory_.GetWeakPtr(), id};
+    zebkit_desktop_done_func done = [](bool ok, const char* reason, void* data) {
+      std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+      if (pending->script)
+        pending->script->Settle(pending->id, ok, ok ? base::Value() : base::Value(reason ? reason : "not done"));
+    };
+    if (kind == "open-external-async")
+      zebkit_open_external_async(Utf8(isolate, info[1]).c_str(), done, pending);
+    else
+      zebkit_show_in_folder_async(Utf8(isolate, info[1]).c_str(), done, pending);
+    return;
+  }
   if (kind == "notification-clicked") {
     const int action = info[2]->IsNumber() ? static_cast<int>(info[2].As<v8::Number>()->Value()) : -1;
     info.GetReturnValue().Set(zebkit_notification_clicked(Utf8(isolate, info[1]).c_str(), action));
@@ -1386,17 +1942,33 @@ void zebkit_script::System(const v8::FunctionCallbackInfo<v8::Value>& info) {
     return;
   }
   if (kind == "request-attention") { zebkit_app_request_attention(info[1]->IsTrue()); info.GetReturnValue().Set(true); return; }
-  if (kind == "set-menu") {
-    menu_function(2, "app-menu");
-    return finish(zebkit_app_set_menu(Utf8(isolate, info[1]).c_str(),
-                                      [](const char* id, void* data) { DeliverSystem(data, "app-menu", id, false); },
-                                      self, &error), "the menu was refused");
-  }
-  if (kind == "set-dock-menu") {
-    menu_function(2, "dock-menu");
-    return finish(zebkit_app_set_dock_menu(Utf8(isolate, info[1]).c_str(),
-                                           [](const char* id, void* data) { DeliverSystem(data, "dock-menu", id, false); },
-                                           self, &error), "the Dock's menu was refused");
+  if (kind == "set-menu" || kind == "set-dock-menu") {
+    const bool dock = kind == "set-dock-menu";
+    const std::string key = dock ? "dock-menu" : "app-menu";
+    // The menu's function holds a target that outlives this script, and none
+    // at all when the script gave no function.
+    const bool given = info[2]->IsFunction();
+    zebkit::MenuTarget* target = given ? &zebkit::MenuOwner(dock) : nullptr;
+    zebkit_menu_func func = nullptr;
+    if (given && dock) {
+      func = [](const char* id, void* data) {
+        auto* target = static_cast<zebkit::MenuTarget*>(data);
+        if (target->script) DeliverSystem(target->script.get(), "dock-menu", id, false);
+      };
+    } else if (given) {
+      func = [](const char* id, void* data) {
+        auto* target = static_cast<zebkit::MenuTarget*>(data);
+        if (target->script) DeliverSystem(target->script.get(), "app-menu", id, false);
+      };
+    }
+    const std::string json = Utf8(isolate, info[1]);
+    const bool ok = dock ? zebkit_app_set_dock_menu(json.c_str(), func, target, &error)
+                         : zebkit_app_set_menu(json.c_str(), func, target, &error);
+    if (ok) {
+      menu_function(2, key);
+      zebkit::MenuOwner(dock).script = self->weak_factory_.GetWeakPtr();
+    }
+    return finish(ok, dock ? "the Dock's menu was refused" : "the menu was refused");
   }
   if (kind == "update-menu-item")
     return finish(zebkit_app_update_menu_item(Utf8(isolate, info[1]).c_str(), Utf8(isolate, info[2]).c_str(), &error),
@@ -1432,33 +2004,1408 @@ void zebkit_script::System(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (!found) return;
     // One function of each per tray, by the tray's number.
     const std::string key = kind + ":" + base::NumberToString(static_cast<uint64_t>(info[1].As<v8::Number>()->Value()));
-    struct Target { base::WeakPtr<zebkit_script> script; std::string key; };
-    static base::NoDestructor<std::map<std::string, Target>> targets;
     menu_function(kind == "tray-menu" ? 3 : 2, key);
-    Target& target = (*targets)[key];
-    target = {self->weak_factory_.GetWeakPtr(), key};
+    // This script's, as long as the tray is: the tray's own calls are posted
+    // and stop with it.
+    std::unique_ptr<Target>& slot = self->tray_targets_[key];
+    if (!slot) slot = std::make_unique<Target>(Target{self->weak_factory_.GetWeakPtr(), key});
+    Target* target = slot.get();
     if (kind == "tray-click") {
       zebkit_tray_on_click(found, [](void* data) {
         auto* target = static_cast<Target*>(data);
         if (target->script) DeliverSystem(target->script.get(), target->key, "", false);
-      }, &target);
+      }, target);
       info.GetReturnValue().Set(true);
       return;
     }
     return finish(zebkit_tray_set_menu(found, Utf8(isolate, info[2]).c_str(), [](const char* id, void* data) {
       auto* target = static_cast<Target*>(data);
       if (target->script) DeliverSystem(target->script.get(), target->key, id, false);
-    }, &target, &error), "the menu was refused");
+    }, target, &error), "the menu was refused");
   }
   if (kind == "tray-close") {
     zebkit_tray* found = tray();
     if (!found) return;
     zebkit_tray_close(found);
-    self->trays_.erase(static_cast<uint64_t>(info[1].As<v8::Number>()->Value()));
+    const uint64_t id = static_cast<uint64_t>(info[1].As<v8::Number>()->Value());
+    self->trays_.erase(id);
+    for (const char* name : {"tray-menu:", "tray-click:"}) {
+      const std::string key = name + base::NumberToString(id);
+      self->tray_targets_.erase(key);
+      self->system_functions_.erase(key);
+    }
     info.GetReturnValue().Set(true);
     return;
   }
   PermissionTypeError(isolate, "unknown system call");
+}
+
+// ---- The rest of the C API: native.more() and native.viewMore() ----
+
+namespace {
+
+v8::Local<v8::Value> JsonValueOf(v8::Isolate* isolate, v8::Local<v8::Context> context, const char* json) {
+  v8::Local<v8::Value> value;
+  if (!json || !v8::JSON::Parse(context, String8(isolate, json)).ToLocal(&value))
+    return v8::Null(isolate);
+  return value;
+}
+
+v8::Local<v8::Value> BytesValue(v8::Isolate* isolate, const void* data, size_t size) {
+  v8::Local<v8::ArrayBuffer> buffer = v8::ArrayBuffer::New(isolate, size);
+  if (size && data)
+    memcpy(buffer->Data(), data, size);
+  return v8::Uint8Array::New(buffer, 0, size);
+}
+
+void SetField(v8::Isolate* isolate, v8::Local<v8::Object> object, const char* name, v8::Local<v8::Value> value) {
+  std::ignore = object->Set(isolate->GetCurrentContext(), String8(isolate, name), value);
+}
+
+v8::Local<v8::Value> RectValue(v8::Isolate* isolate, const zebkit_rect* rect) {
+  if (!rect)
+    return v8::Null(isolate);
+  v8::Local<v8::Object> object = v8::Object::New(isolate);
+  SetField(isolate, object, "x", v8::Integer::New(isolate, rect->x));
+  SetField(isolate, object, "y", v8::Integer::New(isolate, rect->y));
+  SetField(isolate, object, "width", v8::Integer::New(isolate, rect->width));
+  SetField(isolate, object, "height", v8::Integer::New(isolate, rect->height));
+  return object;
+}
+
+// A promise of the script's, settled by a callback that may come after the
+// script has gone.
+// ffmpeg's progress and its cancelling, between a worker thread and the
+// engine's.
+struct MediaJob : base::RefCountedThreadSafe<MediaJob> {
+  std::atomic<bool> cancel{false};
+  scoped_refptr<base::SingleThreadTaskRunner> engine;
+  base::RepeatingCallback<void(int64_t, int64_t)> progress;
+
+ private:
+  friend class base::RefCountedThreadSafe<MediaJob>;
+  ~MediaJob() = default;
+};
+
+struct MediaResult {
+  int code = 0;
+  std::string json;
+  std::string error;
+  bool failed = false;
+};
+
+std::vector<std::string> StringList(v8::Isolate* isolate, v8::Local<v8::Value> value) {
+  std::vector<std::string> out;
+  if (!value->IsArray())
+    return out;
+  v8::Local<v8::Array> array = value.As<v8::Array>();
+  for (uint32_t i = 0; i < array->Length(); ++i) {
+    v8::Local<v8::Value> item;
+    if (array->Get(isolate->GetCurrentContext(), i).ToLocal(&item))
+      out.push_back(Utf8(isolate, item));
+  }
+  return out;
+}
+
+const char* const kDialogTypes[] = {"alert", "confirm", "prompt", "beforeunload", "print"};
+const char* const kDialogPolicies[] = {"default", "hold", "accept", "dismiss"};
+const char* const kPopupPolicies[] = {"block-without-gesture", "allow", "block"};
+
+}  // namespace
+
+void zebkit_script::ForgetTarget(const std::string& key) {
+  std::erase_if(targets_, [&](const std::unique_ptr<Target>& target) { return target->key == key; });
+}
+
+zebkit_script::Target* zebkit_script::NewTarget(const std::string& key, int id) {
+  targets_.push_back(std::make_unique<Target>(Target{weak_factory_.GetWeakPtr(), key, id}));
+  return targets_.back().get();
+}
+
+void zebkit_script::Deliver(const std::string& key, std::vector<v8::Local<v8::Value>> args) {
+  auto it = system_functions_.find(key);
+  if (it == system_functions_.end() || it->second.IsEmpty())
+    return;
+  CallFunction(it->second.Get(isolate()), std::move(args));
+}
+
+std::optional<zebkit_embed_mode> ParseEmbedMode(v8::Isolate* isolate,
+                                              v8::Local<v8::Value> value) {
+  if (value->IsInt32()) {
+    const int mode = value.As<v8::Int32>()->Value();
+    if (mode >= ZEBKIT_EMBED_NONE && mode <= ZEBKIT_EMBED_SURFACE)
+      return static_cast<zebkit_embed_mode>(mode);
+    return std::nullopt;
+  }
+  if (value->IsString()) {
+    const std::string name = Utf8(isolate, value);
+    if (name == "none") return ZEBKIT_EMBED_NONE;
+    if (name == "frame") return ZEBKIT_EMBED_FRAME;
+    if (name == "underlay") return ZEBKIT_EMBED_UNDERLAY;
+    if (name == "overlay") return ZEBKIT_EMBED_OVERLAY;
+    if (name == "native") return ZEBKIT_EMBED_NATIVE;
+    if (name == "surface") return ZEBKIT_EMBED_SURFACE;
+  }
+  return std::nullopt;
+}
+
+bool ParseEmbedRect(v8::Isolate* isolate,
+                    v8::Local<v8::Context> context,
+                    v8::Local<v8::Value> value,
+                    zebkit_rect* out,
+                    std::string* error) {
+  auto finite_int = [&](v8::Local<v8::Value> v, int32_t* dst) -> bool {
+    if (v.IsEmpty() || !v->IsNumber())
+      return false;
+    const double d = v.As<v8::Number>()->Value();
+    if (!std::isfinite(d) || d < std::numeric_limits<int32_t>::min() ||
+        d > std::numeric_limits<int32_t>::max()) {
+      return false;
+    }
+    *dst = static_cast<int32_t>(d);
+    return true;
+  };
+  if (value->IsArray()) {
+    v8::Local<v8::Array> arr = value.As<v8::Array>();
+    if (arr->Length() < 4) {
+      *error = "rect array must have 4 elements";
+      return false;
+    }
+    v8::Local<v8::Value> v0, v1, v2, v3;
+    if (!arr->Get(context, 0).ToLocal(&v0) || !arr->Get(context, 1).ToLocal(&v1) ||
+        !arr->Get(context, 2).ToLocal(&v2) || !arr->Get(context, 3).ToLocal(&v3) ||
+        !finite_int(v0, &out->x) || !finite_int(v1, &out->y) ||
+        !finite_int(v2, &out->width) || !finite_int(v3, &out->height)) {
+      *error = "rect elements must be finite integers";
+      return false;
+    }
+    return true;
+  }
+  if (value->IsObject() && !value->IsNull()) {
+    v8::Local<v8::Object> obj = value.As<v8::Object>();
+    auto field = [&](const char* key, int32_t* dst) -> bool {
+      v8::Local<v8::Value> v;
+      return obj->Get(context, String8(isolate, key)).ToLocal(&v) &&
+             finite_int(v, dst);
+    };
+    if (!field("x", &out->x) || !field("y", &out->y) ||
+        !field("width", &out->width) || !field("height", &out->height)) {
+      *error = "rect object requires finite numeric x, y, width, height";
+      return false;
+    }
+    return true;
+  }
+  *error = "rect must be [x, y, width, height] or {x, y, width, height}";
+  return false;
+}
+
+bool ParseEmbedLayout(v8::Isolate* isolate,
+                      v8::Local<v8::Context> context,
+                      v8::Local<v8::Value> value,
+                      zebkit_embed_layout* out,
+                      std::string* error) {
+  *out = {};
+  out->struct_size = sizeof(zebkit_embed_layout);
+  if (value.IsEmpty() || value->IsNullOrUndefined())
+    return true;
+  if (!value->IsObject() || value->IsArray()) {
+    *error = "embed layout must be an object";
+    return false;
+  }
+  v8::Local<v8::Object> obj = value.As<v8::Object>();
+  auto get_opt = [&](const char* key, v8::Local<v8::Value>* dst) -> bool {
+    v8::Maybe<bool> has = obj->Has(context, String8(isolate, key));
+    if (has.IsNothing() || !has.FromJust())
+      return false;
+    v8::Local<v8::Value> v;
+    if (!obj->Get(context, String8(isolate, key)).ToLocal(&v) ||
+        v->IsUndefined() || v->IsNull()) {
+      return false;
+    }
+    *dst = v;
+    return true;
+  };
+  v8::Local<v8::Value> v;
+  if (get_opt("bounds", &v)) {
+    if (!ParseEmbedRect(isolate, context, v, &out->bounds, error))
+      return false;
+    out->mask |= ZEBKIT_EMBED_LAYOUT_BOUNDS;
+  }
+  if (get_opt("clip", &v)) {
+    if (!ParseEmbedRect(isolate, context, v, &out->clip, error))
+      return false;
+    out->mask |= ZEBKIT_EMBED_LAYOUT_CLIP;
+  }
+  if (get_opt("cornerRadii", &v) || get_opt("corner_radii", &v)) {
+    if (v->IsNumber()) {
+      const double r = v.As<v8::Number>()->Value();
+      if (!std::isfinite(r) || r < 0) {
+        *error = "cornerRadii must be finite and non-negative";
+        return false;
+      }
+      for (int i = 0; i < 4; ++i)
+        out->corner_radii[i] = static_cast<float>(r);
+    } else if (v->IsArray()) {
+      v8::Local<v8::Array> arr = v.As<v8::Array>();
+      if (arr->Length() != 4) {
+        *error = "cornerRadii array must have 4 elements";
+        return false;
+      }
+      for (uint32_t i = 0; i < 4; ++i) {
+        v8::Local<v8::Value> item;
+        if (!arr->Get(context, i).ToLocal(&item) || !item->IsNumber()) {
+          *error = "cornerRadii entries must be finite numbers";
+          return false;
+        }
+        const double r = item.As<v8::Number>()->Value();
+        if (!std::isfinite(r) || r < 0) {
+          *error = "cornerRadii entries must be finite and non-negative";
+          return false;
+        }
+        out->corner_radii[i] = static_cast<float>(r);
+      }
+    } else {
+      *error = "cornerRadii must be a number or 4-element array";
+      return false;
+    }
+    out->mask |= ZEBKIT_EMBED_LAYOUT_CORNER_RADII;
+  }
+  if (get_opt("visible", &v)) {
+    if (!v->IsBoolean()) {
+      *error = "visible must be a boolean";
+      return false;
+    }
+    out->visible = v->BooleanValue(isolate);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_VISIBLE;
+  }
+  if (get_opt("zIndex", &v) || get_opt("z_index", &v)) {
+    if (!v->IsNumber()) {
+      *error = "zIndex must be a finite integer";
+      return false;
+    }
+    const double z = v.As<v8::Number>()->Value();
+    if (!std::isfinite(z) || z < std::numeric_limits<int32_t>::min() ||
+        z > std::numeric_limits<int32_t>::max()) {
+      *error = "zIndex must be a 32-bit integer";
+      return false;
+    }
+    out->z_index = static_cast<int32_t>(z);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_Z_INDEX;
+  }
+  if (get_opt("scale", &v)) {
+    if (!v->IsNumber()) {
+      *error = "scale must be a finite number";
+      return false;
+    }
+    const double s = v.As<v8::Number>()->Value();
+    if (!std::isfinite(s) || s <= 0) {
+      *error = "scale must be a positive finite number";
+      return false;
+    }
+    out->scale = static_cast<float>(s);
+    out->mask |= ZEBKIT_EMBED_LAYOUT_SCALE;
+  }
+  return true;
+}
+
+void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  zebkit_script* self = From(info);
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  const std::string kind = Utf8(isolate, info[0]);
+  auto number = [&](int i, double fallback = 0) {
+    return info[i]->IsNumber() ? info[i].As<v8::Number>()->Value() : fallback;
+  };
+  auto text = [&](int i) { return Utf8(isolate, info[i]); };
+  auto fail = [&](const char* message) {
+    isolate->ThrowException(v8::Exception::Error(String8(isolate, message)));
+  };
+  auto take_error = [&](char* error, const char* otherwise) {
+    fail(error ? error : otherwise);
+    zebkit_free(error);
+  };
+  auto set_string = [&](char* owned) {
+    if (!owned) {
+      info.GetReturnValue().SetNull();
+      return;
+    }
+    info.GetReturnValue().Set(String8(isolate, owned));
+    zebkit_free(owned);
+  };
+  auto set_json = [&](char* owned) {
+    info.GetReturnValue().Set(JsonValueOf(isolate, context, owned));
+    zebkit_free(owned);
+  };
+  auto view_at = [&](int i) -> zebkit_view* {
+    if (!info[i]->IsInt32())
+      return nullptr;
+    auto it = self->views_.find(info[i].As<v8::Int32>()->Value());
+    return it == self->views_.end() ? nullptr : it->second.view;
+  };
+  auto function_at = [&](int i, const std::string& key) {
+    if (info[i]->IsFunction())
+      self->system_functions_[key].Reset(isolate, info[i].As<v8::Function>());
+    else
+      self->system_functions_.erase(key);
+    return info[i]->IsFunction();
+  };
+  auto promise = [&]() {
+    v8::Local<v8::Promise> made;
+    const int id = self->NewPromise(&made);
+    info.GetReturnValue().Set(made);
+    return new PendingCall{self->weak_factory_.GetWeakPtr(), id};
+  };
+
+  if (kind == "is-headless") {
+    info.GetReturnValue().Set(zebkit_is_headless());
+  } else if (kind == "embed-capabilities") {
+    std::optional<zebkit_embed_mode> mode = ParseEmbedMode(isolate, info[1]);
+    if (!mode) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid embed mode")));
+      return;
+    }
+    info.GetReturnValue().Set(static_cast<uint32_t>(zebkit_embed_capabilities(*mode)));
+  } else if (kind == "context-new") {
+    zebkit_context* made = zebkit_context_new();
+    if (!made)
+      return fail("the context was not made");
+    const int id = self->next_context_++;
+    self->contexts_[id] = made;
+    info.GetReturnValue().Set(id);
+  } else if (kind == "context-close") {
+    auto it = self->contexts_.find(static_cast<int>(number(1)));
+    if (it != self->contexts_.end()) {
+      zebkit_context_close(it->second);
+      self->contexts_.erase(it);
+    }
+  } else if (kind == "view-new-in" || kind == "offscreen-new") {
+    // (context, url, width, height, options or scale)
+    zebkit_context* in = nullptr;
+    if (number(1)) {
+      auto it = self->contexts_.find(static_cast<int>(number(1)));
+      if (it == self->contexts_.end())
+        return fail("the context is closed");
+      in = it->second;
+    }
+    const std::string url = text(2);
+    const int width = static_cast<int>(number(3)), height = static_cast<int>(number(4));
+    zebkit_view* view = nullptr;
+    if (kind == "offscreen-new") {
+      const float scale = static_cast<float>(number(5, 1));
+      char* error = nullptr;
+      view = zebkit_view_new_offscreen_ex(in, url.c_str(), width, height, scale, &error);
+      if (!view)
+        return take_error(error, "cannot create an off-screen view");
+    } else if (info[5]->IsString()) {
+      char* error = nullptr;
+      view = zebkit_view_new_with_options(in, url.c_str(), text(5).c_str(), &error);
+      if (!view)
+        return take_error(error, "window options rejected");
+    } else {
+      view = zebkit_view_new_in(in, url.c_str(), width, height);
+    }
+    if (!view)
+      return fail("cannot create a view");
+    info.GetReturnValue().Set(self->WrapView(view));
+  } else if (kind == "cdp-listen") {
+    char* error = nullptr;
+    const std::string address = text(1);
+    const unsigned port = zebkit_cdp_listen(info[1]->IsString() ? address.c_str() : nullptr,
+                                            static_cast<unsigned>(number(2)), &error);
+    if (!port)
+      return take_error(error, "CDP did not listen");
+    info.GetReturnValue().Set(port);
+  } else if (kind == "cdp-listen-async") {
+    // {port, url}, without waiting on the engine's thread.
+    const std::string address = text(1);
+    PendingCall* pending = promise();
+    zebkit_cdp_listen_async(
+        info[1]->IsString() ? address.c_str() : nullptr, static_cast<unsigned>(number(2)),
+        [](unsigned port, const char* url, const char* error, void* data) {
+          std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+          if (!pending->script)
+            return;
+          if (!port) {
+            pending->script->Settle(pending->id, false, base::Value(error ? error : "CDP did not listen"));
+            return;
+          }
+          base::DictValue served;
+          served.Set("port", static_cast<int>(port));
+          served.Set("url", url ? url : "");
+          pending->script->Settle(pending->id, true, base::Value(std::move(served)));
+        },
+        pending);
+  } else if (kind == "cdp-port") {
+    info.GetReturnValue().Set(zebkit_cdp_get_port());
+  } else if (kind == "cdp-url") {
+    set_string(zebkit_cdp_get_url());
+  } else if (kind == "cdp-stop") {
+    zebkit_cdp_stop();
+  } else if (kind == "scheme-handle") {
+    const std::string scheme = text(1);
+    const std::string key = "scheme:" + scheme;
+    if (!function_at(2, key)) {
+      zebkit_scheme_handle(scheme.c_str(), nullptr, nullptr);
+      self->ForgetTarget(key);
+      std::erase(self->schemes_, scheme);
+      return;
+    }
+    // The handler's target replaces the one before it.
+    Target* target = self->NewTarget(key);
+    std::erase_if(self->targets_, [&](const std::unique_ptr<Target>& other) {
+      return other->key == key && other.get() != target;
+    });
+    zebkit_scheme_handle(scheme.c_str(), [](zebkit_request* request, void* data) {
+      auto* target = static_cast<Target*>(data);
+      zebkit_script* script = target->script.get();
+      if (!script || !script->system_functions_.contains(target->key)) {
+        zebkit_request_respond(request, 404, nullptr, nullptr, 0);
+        return;
+      }
+      Scope scope(script);
+      v8::Isolate* isolate = script->isolate();
+      const int id = script->next_request_++;
+      script->requests_[id] = request;
+      v8::Local<v8::Object> object = v8::Object::New(isolate);
+      SetField(isolate, object, "id", v8::Integer::New(isolate, id));
+      SetField(isolate, object, "url", String8(isolate, zebkit_request_url(request)));
+      SetField(isolate, object, "method", String8(isolate, zebkit_request_method(request)));
+      const char* headers = zebkit_request_headers(request);
+      SetField(isolate, object, "headers", String8(isolate, headers ? headers : ""));
+      size_t size = 0;
+      const uint8_t* body = zebkit_request_body(request, &size);
+      SetField(isolate, object, "body", BytesValue(isolate, body, size));
+      script->Deliver(target->key, {object});
+    }, target);
+    if (!std::ranges::contains(self->schemes_, scheme))
+      self->schemes_.push_back(scheme);
+  } else if (kind == "request") {
+    // (op, id, ...): answered once.
+    auto it = self->requests_.find(static_cast<int>(number(2)));
+    if (it == self->requests_.end())
+      return info.GetReturnValue().Set(false);
+    zebkit_request* request = it->second;
+    self->requests_.erase(it);
+    // ("respond", id, status, headers, body) or ("file", id, path, headers)
+    const std::string headers = text(4);
+    if (text(1) == "file") {
+      zebkit_request_respond_file(request, text(3).c_str(), info[4]->IsString() ? headers.c_str() : nullptr);
+    } else {
+      base::Value body = ToValue(isolate, context, info[5]);
+      std::string bytes;
+      if (body.is_blob())
+        bytes.assign(body.GetBlob().begin(), body.GetBlob().end());
+      else if (body.is_string())
+        bytes = body.GetString();
+      zebkit_request_respond(request, static_cast<int>(number(3, 200)),
+                             info[4]->IsString() ? headers.c_str() : nullptr, bytes.data(), bytes.size());
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "automation-call" || kind == "automation-pixels") {
+    zebkit_view* view = view_at(1);
+    if (!view)
+      return fail("the view is closed");
+    PendingCall* pending = promise();
+    const std::string method = text(2), params = info[3]->IsString() ? text(3) : "{}";
+    if (kind == "automation-call") {
+      zebkit_automation_call(view, method.c_str(), params.c_str(),
+          [](zebkit_view*, const char* json, const char* error, void* data) {
+            std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+            if (pending->script)
+              pending->script->SettleJson(pending->id, json, error);
+          }, pending);
+    } else {
+      zebkit_automation_screenshot_pixels(view, method.c_str(), params.c_str(),
+          [](zebkit_view*, const unsigned char* pixels, int width, int height, int stride, const char* error,
+             void* data) {
+            std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+            if (!pending->script)
+              return;
+            if (error || !pixels) {
+              pending->script->Settle(pending->id, false, base::Value(error ? error : "no pixels"));
+              return;
+            }
+            base::DictValue image;
+            image.Set("width", width);
+            image.Set("height", height);
+            image.Set("stride", stride);
+            image.Set("data", base::Value(base::Value::BlobStorage(pixels, pixels + static_cast<size_t>(stride) * height)));
+            pending->script->Settle(pending->id, true, base::Value(std::move(image)));
+          }, pending);
+    }
+  } else if (kind == "automation-page") {
+    zebkit_view* view = zebkit_automation_page(text(1).c_str());
+    if (!view)
+      return info.GetReturnValue().SetNull();
+    info.GetReturnValue().Set(self->WrapView(view));
+  } else if (kind == "automation-page-id") {
+    zebkit_view* view = view_at(1);
+    if (!view)
+      return fail("the view is closed");
+    set_string(zebkit_automation_page_id(view));
+  } else if (kind == "automation-listen") {
+    PendingCall* pending = promise();
+    zebkit_automation_listen(static_cast<int>(number(1)), [](const char* url, const char* error, void* data) {
+      std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+      if (!pending->script)
+        return;
+      if (error || !url)
+        pending->script->Settle(pending->id, false, base::Value(error ? error : "not listening"));
+      else
+        pending->script->Settle(pending->id, true, base::Value(url));
+    }, pending);
+  } else if (kind == "automation-commands") {
+    set_json(zebkit_automation_commands());
+  } else if (kind == "media-keep-history") {
+    zebkit_media_keep_history(info[1]->IsTrue());
+  } else if (kind == "ffprobe" || kind == "ffmpeg" || kind == "media-probe") {
+    // On a worker thread: they can take long, and may run side by side.
+    std::vector<std::string> args = kind == "media-probe" ? std::vector<std::string>{text(1)} : StringList(isolate, info[1]);
+    auto job = base::MakeRefCounted<MediaJob>();
+    job->engine = base::SingleThreadTaskRunner::GetCurrentDefault();
+    if (kind == "ffmpeg" && info[2]->IsFunction()) {
+      const std::string key = "ffmpeg-progress:" + base::NumberToString(self->next_media_++);
+      self->system_functions_[key].Reset(isolate, info[2].As<v8::Function>());
+      // A progress function that returns false cancels.
+      job->progress = base::BindRepeating(
+          [](base::WeakPtr<zebkit_script> script, scoped_refptr<MediaJob> job, std::string key, int64_t packets,
+             int64_t time_us) {
+            if (!script)
+              return;
+            auto it = script->system_functions_.find(key);
+            if (it == script->system_functions_.end())
+              return;
+            Scope scope(script.get());
+            v8::Isolate* isolate = script->isolate();
+            v8::Local<v8::Value> argv[] = {v8::Number::New(isolate, static_cast<double>(packets)),
+                                           v8::Number::New(isolate, static_cast<double>(time_us))};
+            v8::TryCatch try_catch(isolate);
+            v8::Local<v8::Value> result;
+            if (!it->second.Get(isolate)->Call(script->context(), v8::Undefined(isolate), 2, argv).ToLocal(&result))
+              script->Report(try_catch);
+            else if (result->IsFalse())
+              job->cancel = true;
+          },
+          self->weak_factory_.GetWeakPtr(), job, key);
+    }
+    PendingCall* pending = promise();
+    base::ThreadPool::PostTaskAndReplyWithResult(
+        FROM_HERE, {base::MayBlock()},
+        base::BindOnce(
+            [](std::string kind, std::vector<std::string> args, scoped_refptr<MediaJob> job) {
+              MediaResult result;
+              char* json = nullptr;
+              char* error = nullptr;
+              if (kind == "media-probe") {
+                result.code = zebkit_media_probe(args[0].c_str(), &json, &error);
+              } else {
+                std::vector<const char*> argv;
+                for (const std::string& arg : args)
+                  argv.push_back(arg.c_str());
+                if (kind == "ffprobe") {
+                  result.code = zebkit_ffprobe(static_cast<int>(argv.size()), argv.data(), &json, &error);
+                } else {
+                  result.code = zebkit_ffmpeg(static_cast<int>(argv.size()), argv.data(),
+                      [](int64_t packets, int64_t time_us, void* data) -> int {
+                        auto* job = static_cast<MediaJob*>(data);
+                        if (job->progress)
+                          job->engine->PostTask(FROM_HERE, base::BindOnce(job->progress, packets, time_us));
+                        // Nonzero continues, zero cancels.
+                        return job->cancel ? 0 : 1;
+                      },
+                      job.get(), &error);
+                }
+              }
+              if (json)
+                result.json = json;
+              if (error) {
+                result.error = error;
+                result.failed = true;
+              }
+              zebkit_free(json);
+              zebkit_free(error);
+              return result;
+            },
+            kind, std::move(args), job),
+        base::BindOnce(
+            [](std::unique_ptr<PendingCall> pending, std::string kind, MediaResult result) {
+              if (!pending->script)
+                return;
+              // ffmpeg: 0 completed, 1 cancelled (by the progress function).
+              if (kind == "ffmpeg" && (result.code == 0 || result.code == 1)) {
+                pending->script->Settle(pending->id, true, base::Value(result.code == 0 ? "completed" : "cancelled"));
+              } else if (result.failed || result.code != 0) {
+                pending->script->Settle(pending->id, false,
+                                        base::Value(result.error.empty() ? "the media tool failed" : result.error));
+              } else {
+                pending->script->SettleJson(pending->id, result.json.c_str(), nullptr);
+              }
+            },
+            base::WrapUnique(pending), kind));
+  } else if (kind == "media-capture") {
+    // (view, media id, path, options, progress function, done function)
+    zebkit_view* view = view_at(1);
+    if (!view)
+      return fail("the view is closed");
+    char* error = nullptr;
+    zebkit_media_capture* capture = zebkit_media_capture_start(
+        view, text(2).c_str(), text(3).c_str(), info[4]->IsString() ? text(4).c_str() : nullptr, &error);
+    if (!capture)
+      return take_error(error, "the capture did not start");
+    const int id = self->next_media_++;
+    self->captures_[id] = capture;
+    const std::string key = base::NumberToString(id);
+    auto told = [](zebkit_media_capture*, const char* json, void* data) {
+      auto* target = static_cast<Target*>(data);
+      zebkit_script* script = target->script.get();
+      if (!script)
+        return;
+      Scope scope(script);
+      script->Deliver(target->key, {JsonValueOf(script->isolate(), script->context(), json)});
+    };
+    if (function_at(5, "capture-progress:" + key))
+      zebkit_media_capture_on_progress(capture, told, self->NewTarget("capture-progress:" + key));
+    if (function_at(6, "capture-done:" + key))
+      zebkit_media_capture_on_done(capture, told, self->NewTarget("capture-done:" + key));
+    info.GetReturnValue().Set(id);
+  } else if (kind == "capture-stop" || kind == "capture-status" || kind == "capture-free") {
+    auto it = self->captures_.find(static_cast<int>(number(1)));
+    if (it == self->captures_.end())
+      return info.GetReturnValue().SetNull();
+    if (kind == "capture-stop") {
+      zebkit_media_capture_stop(it->second);
+    } else if (kind == "capture-status") {
+      set_json(zebkit_media_capture_status(it->second));
+    } else {
+      const std::string key = base::NumberToString(it->first);
+      zebkit_media_capture_free(it->second);
+      self->captures_.erase(it);
+      // Its functions are not called any more (media.h).
+      for (const std::string& name : {"capture-progress:" + key, "capture-done:" + key}) {
+        self->ForgetTarget(name);
+        self->system_functions_.erase(name);
+      }
+    }
+  } else if (kind == "media-tap") {
+    // (view, media id, options, function(info, bytes))
+    zebkit_view* view = view_at(1);
+    if (!view)
+      return fail("the view is closed");
+    const int id = self->next_media_++;
+    const std::string key = "tap:" + base::NumberToString(id);
+    function_at(4, key);
+    char* error = nullptr;
+    zebkit_media_tap* tap = zebkit_media_tap_start(
+        view, text(2).c_str(), info[3]->IsString() ? text(3).c_str() : nullptr,
+        [](zebkit_media_tap*, const char* json, const uint8_t* bytes, size_t size, void* data) {
+          auto* target = static_cast<Target*>(data);
+          zebkit_script* script = target->script.get();
+          if (!script)
+            return;
+          Scope scope(script);
+          v8::Isolate* isolate = script->isolate();
+          script->Deliver(target->key, {JsonValueOf(isolate, script->context(), json), BytesValue(isolate, bytes, size)});
+        },
+        self->NewTarget(key), &error);
+    if (!tap) {
+      self->ForgetTarget(key);
+      self->system_functions_.erase(key);
+      return take_error(error, "the tap did not start");
+    }
+    self->taps_[id] = tap;
+    info.GetReturnValue().Set(id);
+  } else if (kind == "tap-stop" || kind == "tap-free") {
+    auto it = self->taps_.find(static_cast<int>(number(1)));
+    if (it == self->taps_.end())
+      return;
+    if (kind == "tap-stop") {
+      zebkit_media_tap_stop(it->second);
+    } else {
+      const std::string key = "tap:" + base::NumberToString(it->first);
+      zebkit_media_tap_free(it->second);
+      self->taps_.erase(it);
+      self->ForgetTarget(key);
+      self->system_functions_.erase(key);
+    }
+  } else if (kind == "frame") {
+    // (op, id): a frame of an off-screen view, held until released.
+    auto it = self->frames_.find(static_cast<int>(number(2)));
+    if (it == self->frames_.end())
+      return info.GetReturnValue().SetNull();
+    const zebkit_frame* frame = it->second;
+    const std::string op = text(1);
+    if (op == "pixels") {
+      if (frame->kind != ZEBKIT_FRAME_SHARED_MEMORY || !frame->pixels)
+        return info.GetReturnValue().SetNull();
+      info.GetReturnValue().Set(BytesValue(isolate, frame->pixels, frame->stride * static_cast<size_t>(frame->height)));
+    } else if (op == "mach-port") {
+      info.GetReturnValue().Set(zebkit_frame_iosurface_mach_port(frame));
+    } else if (op == "release") {
+      zebkit_frame_release(frame);
+      self->frames_.erase(it);
+    }
+  } else if (kind == "app-open-files" || kind == "app-reopen" || kind == "app-quit-request") {
+    const bool set = function_at(1, kind);
+    Target* target = set ? self->NewTarget(kind) : nullptr;
+    auto plain = [](void* data) {
+      auto* target = static_cast<Target*>(data);
+      zebkit_script* script = target->script.get();
+      if (!script)
+        return;
+      Scope scope(script);
+      script->Deliver(target->key, {});
+    };
+    if (kind == "app-open-files") {
+      zebkit_app_on_open_files(set ? +[](const char* paths, void* data) {
+        auto* target = static_cast<Target*>(data);
+        zebkit_script* script = target->script.get();
+        if (!script)
+          return;
+        Scope scope(script);
+        script->Deliver(target->key, {JsonValueOf(script->isolate(), script->context(), paths)});
+      } : nullptr, target);
+    } else if (kind == "app-reopen") {
+      zebkit_app_on_reopen(set ? +plain : nullptr, target);
+    } else {
+      zebkit_app_on_quit_request(set ? +plain : nullptr, target);
+    }
+    // The target before this one is not called any more.
+    std::erase_if(self->targets_, [&](const std::unique_ptr<Target>& other) {
+      return other->key == kind && other.get() != target;
+    });
+  } else {
+    fail("unknown call");
+  }
+}
+
+void zebkit_script::ViewMore(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  zebkit_script* self = From(info);
+  v8::Isolate* isolate = info.GetIsolate();
+  v8::Local<v8::Context> context = isolate->GetCurrentContext();
+  ViewEntry* entry = self->FindView(info);
+  if (!entry || !entry->view) {
+    isolate->ThrowException(v8::Exception::Error(String8(isolate, "the view is closed")));
+    return;
+  }
+  zebkit_view* view = entry->view;
+  const std::string kind = Utf8(isolate, info[1]);
+  auto number = [&](int i, double fallback = 0) {
+    return info[i]->IsNumber() ? info[i].As<v8::Number>()->Value() : fallback;
+  };
+  auto integer = [&](int i, int fallback = 0) { return static_cast<int>(number(i, fallback)); };
+  auto real = [&](int i, double fallback = 0) { return static_cast<float>(number(i, fallback)); };
+  auto text = [&](int i) { return Utf8(isolate, info[i]); };
+  auto flag = [&](int i) { return info[i]->BooleanValue(isolate); };
+  auto set_string = [&](char* owned) {
+    if (!owned)
+      return info.GetReturnValue().SetNull();
+    info.GetReturnValue().Set(String8(isolate, owned));
+    zebkit_free(owned);
+  };
+  auto set_json = [&](char* owned) {
+    info.GetReturnValue().Set(JsonValueOf(isolate, context, owned));
+    zebkit_free(owned);
+  };
+  auto promise = [&]() {
+    v8::Local<v8::Promise> made;
+    const int id = self->NewPromise(&made);
+    info.GetReturnValue().Set(made);
+    return new PendingCall{self->weak_factory_.GetWeakPtr(), id};
+  };
+  // What a drag's operation promise is told.
+  auto operation_done = [](zebkit_view*, unsigned operation, void* data) {
+    std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+    if (pending->script)
+      pending->script->Settle(pending->id, true, base::Value(static_cast<int>(operation)));
+  };
+
+  if (kind == "listen") {
+    ViewListen(self, entry, text(2));
+  } else if (kind == "target-id") {
+    set_string(zebkit_view_get_target_id(view));
+  } else if (kind == "size-limits") {
+    zebkit_view_set_size_limits(view, integer(2), integer(3), info[4]->IsUndefined() || flag(4));
+  } else if (kind == "attach") {
+    // (parent view, x, y, width, height)
+    auto parent = info[2]->IsInt32() ? self->views_.find(info[2].As<v8::Int32>()->Value()) : self->views_.end();
+    if (parent == self->views_.end() || !parent->second.view) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, "the parent view is closed")));
+      return;
+    }
+    info.GetReturnValue().Set(zebkit_view_attach(view, parent->second.view, integer(3), integer(4), integer(5), integer(6)));
+  } else if (kind == "bounds") {
+    zebkit_view_set_bounds(view, integer(2), integer(3), integer(4), integer(5));
+  } else if (kind == "visible") {
+    zebkit_view_set_visible(view, flag(2));
+  } else if (kind == "attach-native") {
+    // (handle as a number or a decimal string, x, y, width, height)
+    uint64_t handle = 0;
+    if (info[2]->IsString())
+      base::StringToUint64(text(2), &handle);
+    else
+      handle = static_cast<uint64_t>(number(2));
+    char* error = nullptr;
+    if (!zebkit_view_attach_native(view, static_cast<uintptr_t>(handle), integer(3), integer(4), integer(5),
+                                   integer(6), &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "not attached")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "detach-native") {
+    info.GetReturnValue().Set(zebkit_view_detach_native(view));
+  } else if (kind == "embed-attach") {
+    // (mode, parentId, frameName, nativeParent, initialLayout)
+    std::optional<zebkit_embed_mode> mode = ParseEmbedMode(isolate, info[2]);
+    if (!mode) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid embed mode")));
+      return;
+    }
+    zebkit_embed_target target{};
+    target.struct_size = sizeof(zebkit_embed_target);
+    target.mode = *mode;
+    if (info[3]->IsInt32()) {
+      const int parent_id = info[3].As<v8::Int32>()->Value();
+      if (parent_id != 0) {
+        auto parent = self->views_.find(parent_id);
+        if (parent == self->views_.end() || !parent->second.view) {
+          isolate->ThrowException(v8::Exception::Error(String8(isolate, "the parent view is closed")));
+          return;
+        }
+        target.parent = parent->second.view;
+      }
+    } else if (!info[3]->IsUndefined() && !info[3]->IsNull()) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid parent view")));
+      return;
+    }
+    std::string frame_name;
+    if (info[4]->IsString()) {
+      frame_name = text(4);
+      target.frame_name = frame_name.c_str();
+    }
+    if (info[5]->IsString()) {
+      uint64_t handle = 0;
+      if (!base::StringToUint64(text(5), &handle)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid nativeParent handle")));
+        return;
+      }
+      target.native_parent = static_cast<uintptr_t>(handle);
+    } else if (info[5]->IsNumber()) {
+      const double handle = number(5);
+      if (!std::isfinite(handle) || handle < 0) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "invalid nativeParent handle")));
+        return;
+      }
+      target.native_parent = static_cast<uintptr_t>(handle);
+    }
+    std::string layout_error;
+    if (!ParseEmbedLayout(isolate, context, info[6], &target.initial, &layout_error)) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, layout_error)));
+      return;
+    }
+    PendingCall* pending = promise();
+    auto on_ready = [](zebkit_view*, bool ok, const char* reason, void* data) {
+      std::unique_ptr<PendingCall> call(static_cast<PendingCall*>(data));
+      if (!call->script)
+        return;
+      call->script->Settle(
+          call->id, ok,
+          ok ? base::Value(true) : base::Value(reason ? reason : "embed attach failed"));
+    };
+    char* error = nullptr;
+    if (!zebkit_embed_attach(view, &target, on_ready, pending, &error)) {
+      const int id = pending->id;
+      delete pending;
+      self->Settle(id, false, base::Value(error ? error : "embed attach refused"));
+      zebkit_free(error);
+      return;
+    }
+  } else if (kind == "embed-detach") {
+    char* error = nullptr;
+    if (!zebkit_embed_detach(view, flag(2), &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed detach refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-update") {
+    zebkit_embed_layout layout{};
+    layout.struct_size = sizeof(zebkit_embed_layout);
+    if (info[2]->IsNumber()) {
+      layout.mask = static_cast<uint32_t>(integer(2));
+      layout.bounds = {integer(3), integer(4), integer(5), integer(6)};
+    } else {
+      std::string layout_error;
+      if (!ParseEmbedLayout(isolate, context, info[2], &layout, &layout_error)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, layout_error)));
+        return;
+      }
+    }
+    char* error = nullptr;
+    if (!zebkit_embed_update(view, &layout, &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed update refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-hit-exclusions") {
+    if (!info[2]->IsArray()) {
+      isolate->ThrowException(v8::Exception::TypeError(String8(isolate, "hit exclusions must be an array")));
+      return;
+    }
+    std::vector<zebkit_rect> rects;
+    v8::Local<v8::Array> arr = info[2].As<v8::Array>();
+    rects.reserve(arr->Length());
+    for (uint32_t i = 0; i < arr->Length(); ++i) {
+      v8::Local<v8::Value> item;
+      if (!arr->Get(context, i).ToLocal(&item))
+        return;
+      zebkit_rect r{};
+      std::string rect_error;
+      if (!ParseEmbedRect(isolate, context, item, &r, &rect_error)) {
+        isolate->ThrowException(v8::Exception::TypeError(String8(isolate, rect_error)));
+        return;
+      }
+      rects.push_back(r);
+    }
+    char* error = nullptr;
+    if (!zebkit_embed_set_hit_exclusions(view, rects.data(), rects.size(), &error)) {
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "embed hit exclusions refused")));
+      zebkit_free(error);
+      return;
+    }
+    info.GetReturnValue().Set(true);
+  } else if (kind == "embed-begin-batch") {
+    zebkit_embed_begin_batch(view);
+  } else if (kind == "embed-end-batch") {
+    zebkit_embed_end_batch(view);
+  } else if (kind == "embed-state") {
+    zebkit_embed_state state{};
+    state.struct_size = sizeof(zebkit_embed_state);
+    if (!zebkit_embed_get_state(view, &state)) {
+      info.GetReturnValue().SetNull();
+      return;
+    }
+    v8::Local<v8::Object> obj = v8::Object::New(isolate);
+    (void)obj->Set(context, String8(isolate, "mode"), v8::Int32::New(isolate, state.mode));
+    (void)obj->Set(context, String8(isolate, "attached"), v8::Boolean::New(isolate, state.attached));
+    (void)obj->Set(context, String8(isolate, "ready"), v8::Boolean::New(isolate, state.ready));
+    (void)obj->Set(context, String8(isolate, "capabilities"), v8::Integer::NewFromUnsigned(isolate, state.capabilities));
+    info.GetReturnValue().Set(obj);
+  } else if (kind == "title") {
+    zebkit_view_set_title(view, text(2).c_str());
+  } else if (kind == "add-script") {
+    zebkit_view_add_script(view, text(2).c_str());
+  } else if (kind == "stop") {
+    zebkit_view_stop(view);
+  } else if (kind == "is-loading") {
+    info.GetReturnValue().Set(zebkit_view_is_loading(view));
+  } else if (kind == "user-agent") {
+    zebkit_view_set_user_agent(view, info[2]->IsString() ? text(2).c_str() : nullptr);
+  } else if (kind == "capture" || kind == "print-to-pdf") {
+    PendingCall* pending = promise();
+    auto bytes_done = [](zebkit_view*, const uint8_t* bytes, size_t size, const char* error, void* data) {
+      std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+      if (!pending->script)
+        return;
+      if (error || !bytes)
+        pending->script->Settle(pending->id, false, base::Value(error ? error : "nothing was made"));
+      else
+        pending->script->Settle(pending->id, true, base::Value(base::Value::BlobStorage(bytes, bytes + size)));
+    };
+    if (kind == "capture")
+      zebkit_view_capture(view, bytes_done, pending);
+    else
+      zebkit_view_print_to_pdf(view, info[2]->IsString() ? text(2).c_str() : nullptr, bytes_done, pending);
+  } else if (kind == "navigation-fail-closed") {
+    info.GetReturnValue().Set(zebkit_view_set_navigation_fail_closed(view, flag(2)));
+  } else if (kind == "popup-policy") {
+    const int policy = zebkit_view_get_popup_policy(view);
+    info.GetReturnValue().Set(String8(isolate, policy >= 0 && policy < 3 ? kPopupPolicies[policy] : "block-without-gesture"));
+  } else if (kind == "dialog-policy") {
+    if (info[2]->IsString()) {
+      const std::string wanted = text(2);
+      for (int i = 0; i < 4; ++i)
+        if (wanted == kDialogPolicies[i])
+          zebkit_view_set_dialog_policy(view, static_cast<zebkit_dialog_policy>(i));
+    }
+    const int policy = zebkit_view_get_dialog_policy(view);
+    info.GetReturnValue().Set(String8(isolate, policy >= 0 && policy < 4 ? kDialogPolicies[policy] : "default"));
+  } else if (kind == "dialog-respond") {
+    // (id, accept, prompt text or null)
+    const std::string prompt = text(4);
+    info.GetReturnValue().Set(zebkit_view_dialog_respond(view, static_cast<uint64_t>(number(2)), flag(3),
+                                                         info[4]->IsString() ? prompt.c_str() : nullptr));
+  } else if (kind == "dialogs") {
+    set_json(zebkit_view_dialogs(view));
+  } else if (kind == "request-close") {
+    zebkit_view_request_close(view);
+  } else if (kind == "find") {
+    // (text, flags)
+    info.GetReturnValue().Set(zebkit_view_find(view, text(2).c_str(), static_cast<unsigned>(number(3))));
+  } else if (kind == "stop-finding") {
+    const std::string action = text(2);
+    zebkit_view_stop_finding(view, action == "keep"       ? ZEBKIT_FIND_STOP_KEEP
+                                   : action == "activate" ? ZEBKIT_FIND_STOP_ACTIVATE
+                                                          : ZEBKIT_FIND_STOP_CLEAR);
+  } else if (kind == "find-result") {
+    set_json(zebkit_view_find_result(view));
+  } else if (kind == "is-dragging") {
+    info.GetReturnValue().Set(zebkit_view_is_dragging(view));
+  } else if (kind == "drag-enter") {
+    // (data as JSON, x, y, operations, modifiers)
+    zebkit_view_drag_enter(view, text(2).c_str(), real(3), real(4), static_cast<unsigned>(number(5, ZEBKIT_DRAG_ALL)),
+                           static_cast<unsigned>(number(6)));
+  } else if (kind == "drag-over") {
+    PendingCall* pending = promise();
+    zebkit_view_drag_over(view, real(2), real(3), static_cast<unsigned>(number(4, ZEBKIT_DRAG_ALL)),
+                          static_cast<unsigned>(number(5)), operation_done, pending);
+  } else if (kind == "drag-leave") {
+    zebkit_view_drag_leave(view);
+  } else if (kind == "drop") {
+    PendingCall* pending = promise();
+    zebkit_view_drop(view, real(2), real(3), static_cast<unsigned>(number(4)), operation_done, pending);
+  } else if (kind == "drag-source-end") {
+    zebkit_view_drag_source_end(view, real(2), real(3), static_cast<unsigned>(number(4)));
+  } else if (kind == "is-offscreen") {
+    info.GetReturnValue().Set(zebkit_view_is_offscreen(view));
+  } else if (kind == "set-size") {
+    zebkit_view_set_size(view, integer(2), integer(3), real(4));
+  } else if (kind == "frame-rate") {
+    zebkit_view_set_frame_rate(view, number(2));
+  } else if (kind == "max-frames") {
+    zebkit_view_set_max_frames_in_flight(view, integer(2, 1));
+  } else if (kind == "frame-buffers") {
+    const std::string buffers = text(2);
+    zebkit_view_set_frame_buffers(view, buffers == "gpu"             ? ZEBKIT_BUFFERS_GPU
+                                        : buffers == "shared-memory" ? ZEBKIT_BUFFERS_SHARED_MEMORY
+                                                                     : ZEBKIT_BUFFERS_AUTO);
+  } else if (kind == "request-frame") {
+    zebkit_view_request_frame(view);
+  } else if (kind == "mouse") {
+    // (type, x, y, button, click count, modifiers)
+    zebkit_view_send_mouse(view, static_cast<zebkit_mouse_type>(integer(2)), real(3), real(4),
+                           static_cast<zebkit_mouse_button>(integer(5)), integer(6), static_cast<unsigned>(number(7)));
+  } else if (kind == "wheel") {
+    // (x, y, delta x, delta y, precise, phase, modifiers)
+    zebkit_view_send_wheel(view, real(2), real(3), real(4), real(5), flag(6),
+                           static_cast<zebkit_wheel_phase>(integer(7)), static_cast<unsigned>(number(8)));
+  } else if (kind == "key" || kind == "key-commands") {
+    // ({type, modifiers, keyCode, nativeKeyCode, code, key, text, unmodifiedText}, [{name, value}])
+    if (!info[2]->IsObject())
+      return;
+    v8::Local<v8::Object> object = info[2].As<v8::Object>();
+    auto field = [&](const char* name) {
+      v8::Local<v8::Value> value;
+      if (!object->Get(context, String8(isolate, name)).ToLocal(&value))
+        return v8::Local<v8::Value>(v8::Undefined(isolate));
+      return value;
+    };
+    std::map<std::string, std::string> strings;
+    for (const char* name : {"code", "key", "text", "unmodifiedText"})
+      if (field(name)->IsString())
+        strings[name] = Utf8(isolate, field(name));
+    auto optional = [&](const char* name) { return strings.contains(name) ? strings[name].c_str() : nullptr; };
+    const std::string type = Utf8(isolate, field("type"));
+    auto as_int = [&](const char* name) {
+      return field(name)->IsNumber() ? static_cast<int>(field(name).As<v8::Number>()->Value()) : 0;
+    };
+    zebkit_key_event event = {};
+    event.type = type == "up" ? ZEBKIT_KEY_UP : type == "char" ? ZEBKIT_KEY_CHAR : ZEBKIT_KEY_DOWN;
+    event.modifiers = static_cast<unsigned>(as_int("modifiers"));
+    event.key_code = as_int("keyCode");
+    event.native_key_code = as_int("nativeKeyCode");
+    event.code = optional("code");
+    event.key = optional("key");
+    event.text = optional("text");
+    event.unmodified_text = optional("unmodifiedText");
+    if (kind == "key") {
+      zebkit_view_send_key(view, &event);
+      return;
+    }
+    std::vector<std::pair<std::string, std::string>> named;
+    if (info[3]->IsArray()) {
+      v8::Local<v8::Array> list = info[3].As<v8::Array>();
+      for (uint32_t i = 0; i < list->Length(); ++i) {
+        v8::Local<v8::Value> item, name, value;
+        if (!list->Get(context, i).ToLocal(&item) || !item->IsObject())
+          continue;
+        item.As<v8::Object>()->Get(context, String8(isolate, "name")).ToLocal(&name);
+        item.As<v8::Object>()->Get(context, String8(isolate, "value")).ToLocal(&value);
+        named.emplace_back(Utf8(isolate, name), value.IsEmpty() || value->IsUndefined() ? "" : Utf8(isolate, value));
+      }
+    }
+    std::vector<zebkit_edit_command> commands;
+    for (const auto& [name, value] : named)
+      commands.push_back({name.c_str(), value.c_str()});
+    info.GetReturnValue().Set(zebkit_view_send_key_with_commands(view, &event, commands.data(), commands.size()));
+  } else if (kind == "ime-composition") {
+    zebkit_view_ime_set_composition(view, text(2).c_str(), integer(3), integer(4));
+  } else if (kind == "ime-commit") {
+    zebkit_view_ime_commit(view, text(2).c_str());
+  } else if (kind == "ime-cancel") {
+    zebkit_view_ime_cancel(view);
+  } else if (kind == "focus-state") {
+    zebkit_view_set_focus(view, flag(2));
+  } else if (kind == "authentication-ui") {
+    info.GetReturnValue().Set(zebkit_view_set_authentication_ui(view, flag(2)));
+  } else if (kind == "authentication-action") {
+    info.GetReturnValue().Set(zebkit_view_authentication_action(view, text(2).c_str()));
+  } else if (kind == "media-list" || kind == "media-at") {
+    PendingCall* pending = promise();
+    auto done = [](zebkit_view*, const char* json, const char* error, void* data) {
+      std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+      if (pending->script)
+        pending->script->SettleJson(pending->id, json, error);
+    };
+    if (kind == "media-list")
+      zebkit_view_media_list(view, done, pending);
+    else
+      zebkit_view_media_at(view, real(2), real(3), done, pending);
+  } else {
+    isolate->ThrowException(v8::Exception::Error(String8(isolate, "unknown view call")));
+  }
+}
+
+// The engine's callback for a view event the script listens to, set the first
+// time: each calls the view's handler for the event (native.viewOn).
+void zebkit_script::ViewListen(zebkit_script* self, ViewEntry* entry, const std::string& name) {
+  zebkit_view* view = entry->view;
+  void* hook = entry->hook;
+  // The script and the view's number, inside a scope, or nothing when gone.
+  struct Call {
+    explicit Call(void* data) : hook(static_cast<ViewHook*>(data)) {}
+    zebkit_script* script() const { return hook->script.get(); }
+    v8::Isolate* isolate() const { return hook->script->isolate(); }
+    void Event(const char* name, std::vector<v8::Local<v8::Value>> args) const {
+      hook->script->ViewEvent(hook->id, name, std::move(args));
+    }
+    raw_ptr<ViewHook> hook;
+  };
+  if (name == "new-window") {
+    zebkit_view_on_new_window(view, [](zebkit_view*, const char* url, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("new-window", {String8(call.isolate(), url ? url : "")});
+    }, hook);
+  } else if (name == "drop") {
+    zebkit_view_on_drop(view, [](zebkit_view*, const char* paths, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("drop", {JsonValueOf(call.isolate(), call.script()->context(), paths)});
+    }, hook);
+  } else if (name == "dialog") {
+    zebkit_view_on_dialog(view, [](zebkit_view*, const zebkit_dialog* dialog, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      v8::Isolate* isolate = call.isolate();
+      v8::Local<v8::Object> object = v8::Object::New(isolate);
+      SetField(isolate, object, "id", v8::Number::New(isolate, static_cast<double>(dialog->id)));
+      SetField(isolate, object, "type",
+               String8(isolate, dialog->type >= 0 && dialog->type < 5 ? kDialogTypes[dialog->type] : "alert"));
+      SetField(isolate, object, "message", String8(isolate, dialog->message ? dialog->message : ""));
+      SetField(isolate, object, "defaultPrompt", String8(isolate, dialog->default_prompt ? dialog->default_prompt : ""));
+      SetField(isolate, object, "url", String8(isolate, dialog->url ? dialog->url : ""));
+      SetField(isolate, object, "isReload", v8::Boolean::New(isolate, dialog->is_reload));
+      SetField(isolate, object, "held", v8::Boolean::New(isolate, dialog->held));
+      call.Event("dialog", {object});
+    }, hook);
+  } else if (name == "popup-blocked" || name == "permission-result" || name == "navigation-result" ||
+             name == "console" || name == "window-state" || name == "certificate-result" ||
+             name == "http-auth-result") {
+    // Told as JSON, parsed only for a script that listens.
+#define ZEBKIT_JSON_EVENT(event, setter)                                                         \
+  if (name == event) {                                                                         \
+    setter(view, [](zebkit_view* told, const char* json, void* data) {                         \
+      Call call(data);                                                                         \
+      if (!call.script())                                                                      \
+        return;                                                                                \
+      Scope scope(call.script());                                                              \
+      call.Event(event, {JsonValueOf(call.isolate(), call.script()->context(), json),          \
+                         call.script()->ToldView(call.hook->id, told)});                      \
+    }, hook);                                                                                  \
+  }
+    ZEBKIT_JSON_EVENT("popup-blocked", zebkit_view_on_popup_blocked)
+    ZEBKIT_JSON_EVENT("permission-result", zebkit_view_on_permission_result)
+    ZEBKIT_JSON_EVENT("navigation-result", zebkit_view_on_navigation_result)
+    ZEBKIT_JSON_EVENT("console", zebkit_view_on_console)
+    ZEBKIT_JSON_EVENT("window-state", zebkit_view_on_window_state)
+    ZEBKIT_JSON_EVENT("certificate-result", zebkit_view_on_certificate_result)
+    ZEBKIT_JSON_EVENT("http-auth-result", zebkit_view_on_http_auth_result)
+#undef ZEBKIT_JSON_EVENT
+  } else if (name == "find") {
+    zebkit_view_on_find(view, [](zebkit_view*, const char* json, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("find", {JsonValueOf(call.isolate(), call.script()->context(), json)});
+    }, hook);
+  } else if (name == "dialog-closed") {
+    zebkit_view_on_dialog_closed(view, [](zebkit_view*, uint64_t id, bool accepted, const char* input, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      v8::Isolate* isolate = call.isolate();
+      call.Event("dialog-closed", {v8::Number::New(isolate, static_cast<double>(id)), v8::Boolean::New(isolate, accepted),
+                                   input ? v8::Local<v8::Value>(String8(isolate, input)) : v8::Null(isolate)});
+    }, hook);
+  } else if (name == "drag-start") {
+    // The application takes the drag: it is told its end (drag-end).
+    zebkit_view_on_drag_start(view, [](zebkit_view*, const zebkit_drag* drag, void* data) -> bool {
+      Call call(data);
+      if (!call.script())
+        return false;
+      Scope scope(call.script());
+      v8::Isolate* isolate = call.isolate();
+      v8::Local<v8::Object> object = v8::Object::New(isolate);
+      SetField(isolate, object, "data", JsonValueOf(isolate, call.script()->context(), drag->data_json));
+      SetField(isolate, object, "operations", v8::Integer::NewFromUnsigned(isolate, drag->operations));
+      SetField(isolate, object, "x", v8::Number::New(isolate, drag->x));
+      SetField(isolate, object, "y", v8::Number::New(isolate, drag->y));
+      if (drag->image) {
+        v8::Local<v8::Object> image = v8::Object::New(isolate);
+        SetField(isolate, image, "width", v8::Integer::New(isolate, drag->image_width));
+        SetField(isolate, image, "height", v8::Integer::New(isolate, drag->image_height));
+        SetField(isolate, image, "stride", v8::Integer::New(isolate, drag->image_stride));
+        SetField(isolate, image, "scale", v8::Number::New(isolate, drag->image_scale));
+        SetField(isolate, image, "offsetX", v8::Number::New(isolate, drag->image_offset_x));
+        SetField(isolate, image, "offsetY", v8::Number::New(isolate, drag->image_offset_y));
+        SetField(isolate, image, "data",
+                 BytesValue(isolate, drag->image, static_cast<size_t>(drag->image_stride) * drag->image_height));
+        SetField(isolate, object, "image", image);
+      } else {
+        SetField(isolate, object, "image", v8::Null(isolate));
+      }
+      call.Event("drag-start", {object});
+      return true;
+    }, hook);
+  } else if (name == "drag-end") {
+    zebkit_view_on_drag_end(view, [](zebkit_view*, unsigned operation, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("drag-end", {v8::Integer::NewFromUnsigned(call.isolate(), operation)});
+    }, hook);
+  } else if (name == "frame") {
+    zebkit_view_on_frame(view, [](zebkit_view*, const zebkit_frame* frame, void* data) {
+      Call call(data);
+      zebkit_script* script = call.script();
+      if (!script) {
+        zebkit_frame_release(frame);
+        return;
+      }
+      Scope scope(script);
+      v8::Isolate* isolate = call.isolate();
+      const int id = script->next_frame_++;
+      script->frames_[id] = frame;
+      static const char* const kKinds[] = {"", "shared-memory", "iosurface", "dmabuf", "d3d11"};
+      v8::Local<v8::Object> object = v8::Object::New(isolate);
+      auto num = [&](const char* field, double value) { SetField(isolate, object, field, v8::Number::New(isolate, value)); };
+      num("sequence", static_cast<double>(frame->sequence));
+      SetField(isolate, object, "layer", String8(isolate, frame->layer == ZEBKIT_LAYER_POPUP ? "popup" : "view"));
+      SetField(isolate, object, "bounds", RectValue(isolate, &frame->bounds));
+      num("width", frame->width);
+      num("height", frame->height);
+      num("scale", frame->scale);
+      v8::Local<v8::Array> damage = v8::Array::New(isolate, static_cast<int>(frame->damage_count));
+      for (size_t i = 0; i < frame->damage_count; ++i)
+        std::ignore = damage->Set(script->context(), static_cast<uint32_t>(i), RectValue(isolate, &frame->damage[i]));
+      SetField(isolate, object, "damage", damage);
+      num("drawnUs", static_cast<double>(frame->drawn_us));
+      num("readyUs", static_cast<double>(frame->ready_us));
+      SetField(isolate, object, "kind",
+               String8(isolate, frame->kind >= 1 && frame->kind <= 4 ? kKinds[frame->kind] : "shared-memory"));
+      SetField(isolate, object, "format", String8(isolate, frame->format == ZEBKIT_FORMAT_RGBA8 ? "rgba8" : "bgra8"));
+      SetField(isolate, object, "bufferId", v8::BigInt::NewFromUnsigned(isolate, frame->buffer_id));
+      num("stride", static_cast<double>(frame->stride));
+      num("fd", frame->fd);
+      num("size", static_cast<double>(frame->size));
+      num("offset", static_cast<double>(frame->offset));
+      num("planeCount", frame->plane_count);
+      v8::Local<v8::Array> fds = v8::Array::New(isolate, frame->plane_count);
+      v8::Local<v8::Array> strides = v8::Array::New(isolate, frame->plane_count);
+      v8::Local<v8::Array> offsets = v8::Array::New(isolate, frame->plane_count);
+      for (int i = 0; i < frame->plane_count && i < 4; ++i) {
+        std::ignore = fds->Set(script->context(), i, v8::Integer::New(isolate, frame->fds[i]));
+        std::ignore = strides->Set(script->context(), i, v8::Integer::NewFromUnsigned(isolate, frame->strides[i]));
+        std::ignore = offsets->Set(script->context(), i, v8::Integer::NewFromUnsigned(isolate, frame->offsets[i]));
+      }
+      SetField(isolate, object, "fds", fds);
+      SetField(isolate, object, "strides", strides);
+      SetField(isolate, object, "offsets", offsets);
+      SetField(isolate, object, "modifier", v8::BigInt::NewFromUnsigned(isolate, frame->modifier));
+      num("fourcc", frame->fourcc);
+      SetField(isolate, object, "handle",
+               v8::BigInt::NewFromUnsigned(isolate, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frame->handle))));
+      SetField(isolate, object, "iosurface",
+               v8::BigInt::NewFromUnsigned(isolate, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(frame->iosurface))));
+      call.Event("frame", {object, v8::Integer::New(isolate, id)});
+    }, hook);
+  } else if (name == "caret") {
+    zebkit_view_on_caret(view, [](zebkit_view*, const zebkit_rect* caret, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("caret", {RectValue(call.isolate(), caret)});
+    }, hook);
+  } else if (name == "cursor") {
+    zebkit_view_on_cursor(view, [](zebkit_view*, const char* cursor, const zebkit_cursor_image* image, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      v8::Isolate* isolate = call.isolate();
+      v8::Local<v8::Value> picture = v8::Null(isolate);
+      if (image && image->pixels) {
+        v8::Local<v8::Object> object = v8::Object::New(isolate);
+        SetField(isolate, object, "width", v8::Integer::New(isolate, image->width));
+        SetField(isolate, object, "height", v8::Integer::New(isolate, image->height));
+        SetField(isolate, object, "hotX", v8::Integer::New(isolate, image->hot_x));
+        SetField(isolate, object, "hotY", v8::Integer::New(isolate, image->hot_y));
+        SetField(isolate, object, "scale", v8::Number::New(isolate, image->scale));
+        SetField(isolate, object, "data",
+                 BytesValue(isolate, image->pixels, static_cast<size_t>(image->width) * image->height * 4));
+        picture = object;
+      }
+      call.Event("cursor", {String8(isolate, cursor ? cursor : ""), picture});
+    }, hook);
+  } else if (name == "popup") {
+    zebkit_view_on_popup(view, [](zebkit_view*, bool shown, const zebkit_rect* bounds, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("popup", {v8::Boolean::New(call.isolate(), shown), RectValue(call.isolate(), bounds)});
+    }, hook);
+  } else if (name == "authentication") {
+    zebkit_view_on_authentication(view, [](zebkit_view*, const char* json, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("authentication", {JsonValueOf(call.isolate(), call.script()->context(), json)});
+    }, hook);
+  } else if (name == "automation") {
+    zebkit_automation_on_event(view, [](zebkit_view*, const char* event, const char* json, void* data) {
+      Call call(data);
+      if (!call.script())
+        return;
+      Scope scope(call.script());
+      call.Event("automation", {String8(call.isolate(), event ? event : ""),
+                                JsonValueOf(call.isolate(), call.script()->context(), json)});
+    }, hook);
+  }
+  (void)self;
 }
 
 void zebkit_script::Capabilities(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -1513,78 +3460,36 @@ int zebkit_script::WrapView(zebkit_view* view) {
       hook);
   zebkit_view_on_close(
       view,
-      [](zebkit_view*, void* data) {
-        std::unique_ptr<ViewHook> hook(static_cast<ViewHook*>(data));
+      [](zebkit_view* closing, void* data) {
+        // What ViewListen subscribed to with this hook stops here. The page's
+        // automation outlives the view a little and can still send it events
+        // as its page goes (the Playwright endpoint needs those): the hook is
+        // freed after this task, not now, and finds no view by then.
+        zebkit_view_on_new_window(closing, nullptr, nullptr);
+        zebkit_view_on_drop(closing, nullptr, nullptr);
+        zebkit_view_on_dialog(closing, nullptr, nullptr);
+        zebkit_view_on_dialog_closed(closing, nullptr, nullptr);
+        zebkit_view_on_find(closing, nullptr, nullptr);
+        zebkit_view_on_drag_start(closing, nullptr, nullptr);
+        zebkit_view_on_drag_end(closing, nullptr, nullptr);
+        zebkit_view_on_frame(closing, nullptr, nullptr);
+        zebkit_view_on_caret(closing, nullptr, nullptr);
+        zebkit_view_on_cursor(closing, nullptr, nullptr);
+        zebkit_view_on_popup(closing, nullptr, nullptr);
+        zebkit_view_on_authentication(closing, nullptr, nullptr);
+        zebkit_view_on_popup_blocked(closing, nullptr, nullptr);
+        zebkit_view_on_permission_result(closing, nullptr, nullptr);
+        zebkit_view_on_navigation_result(closing, nullptr, nullptr);
+        zebkit_view_on_console(closing, nullptr, nullptr);
+        zebkit_view_on_window_state(closing, nullptr, nullptr);
+        zebkit_view_on_certificate_result(closing, nullptr, nullptr);
+        zebkit_view_on_http_auth_result(closing, nullptr, nullptr);
+        auto* hook = static_cast<ViewHook*>(data);
         if (hook->script)
           hook->script->ViewClosed(hook->id);
+        base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, hook);
       },
       hook);
-  zebkit_view_on_popup_blocked(
-      view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script)
-          return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "popup-blocked", {value});
-      },
-      hook);
-  zebkit_view_on_permission_result(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "permission-result", {value});
-      }, hook);
-  zebkit_view_on_navigation_result(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "navigation-result", {value});
-      }, hook);
-  zebkit_view_on_certificate_result(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "certificate-result", {value});
-      }, hook);
-  zebkit_view_on_http_auth_result(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "http-auth-result", {value});
-      }, hook);
-  zebkit_view_on_console(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "console", {value});
-      }, hook);
-  zebkit_view_on_window_state(view,
-      [](zebkit_view*, const char* json, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        Scope scope(hook->script.get());
-        v8::Local<v8::Value> value;
-        if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-          hook->script->ViewEvent(hook->id, "window-state", {value});
-      }, hook);
   zebkit_view_on_window_open(view,
       [](zebkit_view*, zebkit_view* child, const char*, void* data) {
         auto* hook = static_cast<ViewHook*>(data);
@@ -1878,13 +3783,24 @@ void zebkit_script::HttpAuthRequest(const v8::FunctionCallbackInfo<v8::Value>& i
 }
 
 // One function per hook name, so that a plain C function reaches its handler.
-void zebkit_script::DeliverHook(void* data, const char* name, const char* json) {
+void zebkit_script::DeliverHook(void* data, zebkit_view* told, const char* name, const char* json) {
   auto* hook = static_cast<ViewHook*>(data);
   if (!hook->script) return;
   Scope scope(hook->script.get());
   v8::Local<v8::Value> value;
   if (v8::JSON::Parse(hook->script->context(), String8(hook->script->isolate(), json)).ToLocal(&value))
-    hook->script->ViewEvent(hook->id, name, {value});
+    hook->script->ViewEvent(hook->id, name, {value, hook->script->ToldView(hook->id, told)});
+}
+
+v8::Local<v8::Value> zebkit_script::ToldView(int id, zebkit_view* told) {
+  auto own = views_.find(id);
+  if (told && own != views_.end() && own->second.view != told) {
+    for (const auto& [other, entry] : views_) {
+      if (entry.view == told && !entry.wrapper.IsEmpty())
+        return entry.wrapper.Get(isolate());
+    }
+  }
+  return v8::Undefined(isolate());
 }
 
 #define ZEBKIT_TOLD_HOOK(NAME, SETTER)                                        \
@@ -1895,8 +3811,8 @@ void zebkit_script::DeliverHook(void* data, const char* name, const char* json) 
     entry->handlers.erase(NAME);                                              \
     if (info[2]->IsFunction()) {                                              \
       entry->handlers[NAME].Reset(isolate, info[2].As<v8::Function>());       \
-      SETTER(entry->view, [](zebkit_view*, const char* json, void* data) {    \
-        DeliverHook(data, NAME, json);                                        \
+      SETTER(entry->view, [](zebkit_view* told, const char* json, void* data) { \
+        DeliverHook(data, told, NAME, json);                                  \
       }, entry->hook);                                                        \
     }                                                                         \
     info.GetReturnValue().Set(true);                                          \
@@ -1910,8 +3826,8 @@ void zebkit_script::DeliverHook(void* data, const char* name, const char* json) 
     entry->handlers.erase(NAME);                                              \
     if (info[2]->IsFunction()) {                                              \
       entry->handlers[NAME].Reset(isolate, info[2].As<v8::Function>());       \
-      SETTER(entry->view, [](zebkit_view*, REQUEST*, const char* json, void* data) { \
-        DeliverHook(data, NAME, json);                                        \
+      SETTER(entry->view, [](zebkit_view* told, REQUEST*, const char* json, void* data) { \
+        DeliverHook(data, told, NAME, json);                                  \
       }, entry->hook);                                                        \
     }                                                                         \
     info.GetReturnValue().Set(true);                                          \
@@ -1956,6 +3872,7 @@ void zebkit_script::ViewHookFunction(const v8::FunctionCallbackInfo<v8::Value>& 
   ZEBKIT_TOLD_HOOK("external-protocol", zebkit_view_on_external_protocol)
   ZEBKIT_ASKED_HOOK("download", zebkit_view_on_download, zebkit_download_request)
   ZEBKIT_TOLD_HOOK("download-progress", zebkit_view_on_download_progress)
+  ZEBKIT_TOLD_HOOK("download-result", zebkit_view_on_download_result)
   ZEBKIT_ASKED_HOOK("client-certificate", zebkit_view_on_client_certificate, zebkit_client_certificate_request)
   ZEBKIT_TOLD_HOOK("client-certificate-result", zebkit_view_on_client_certificate_result)
   ZEBKIT_ASKED_HOOK("file-chooser", zebkit_view_on_file_chooser, zebkit_file_chooser_request)
@@ -1971,6 +3888,8 @@ void zebkit_script::ViewHookFunction(const v8::FunctionCallbackInfo<v8::Value>& 
   ZEBKIT_TOLD_HOOK("reserved-key", zebkit_view_on_reserved_key)
   ZEBKIT_TOLD_HOOK("context-menu", zebkit_view_on_context_menu)
   ZEBKIT_TOLD_HOOK("fullscreen", zebkit_view_on_fullscreen)
+  ZEBKIT_TOLD_HOOK("process-gone", zebkit_view_on_process_gone)
+  ZEBKIT_TOLD_HOOK("responsiveness", zebkit_view_on_responsiveness)
   PermissionTypeError(isolate, "unknown hook");
 }
 #undef ZEBKIT_TOLD_HOOK
@@ -2018,11 +3937,17 @@ void zebkit_script::ViewHookCall(const v8::FunctionCallbackInfo<v8::Value>& info
       PermissionTypeError(isolate, "invalid stream");
       return;
     }
+    std::unique_ptr<Target>& target = self->stream_targets_[static_cast<uintptr_t>(handle)];
+    target = std::make_unique<Target>(Target{self->weak_factory_.GetWeakPtr(), std::string(), entry->hook ? static_cast<ViewHook*>(entry->hook)->id : 0});
     zebkit_network_stream_on_writable(reinterpret_cast<zebkit_network_stream*>(static_cast<uintptr_t>(handle)),
                                       [](zebkit_network_stream* stream, void* data) {
-      const std::string json = "\"" + base::NumberToString(reinterpret_cast<uintptr_t>(stream)) + "\"";
-      DeliverHook(data, "network-stream-writable", json.c_str());
-    }, entry->hook);
+      auto* target = static_cast<Target*>(data);
+      zebkit_script* script = target->script.get();
+      if (!script) return;
+      Scope scope(script);
+      const std::string id = base::NumberToString(reinterpret_cast<uintptr_t>(stream));
+      script->ViewEvent(target->id, "network-stream-writable", {String8(script->isolate(), id)});
+    }, target.get());
     info.GetReturnValue().Set(true);
     return;
   } else if (kind == "reserved-keys") {
@@ -2041,7 +3966,7 @@ void zebkit_script::ViewHookCall(const v8::FunctionCallbackInfo<v8::Value>& info
           entry->view, menu, info[3]->IsString() ? items.c_str() : nullptr,
           info[4]->IsFunction() ? +[](zebkit_view*, const char* item, void* data) {
             const std::string json = base::WriteJson(base::Value(item ? item : "")).value_or("\"\"");
-            DeliverHook(data, "context-menu-item", json.c_str());
+            DeliverHook(data, nullptr, "context-menu-item", json.c_str());
           } : nullptr,
           entry->hook, &error);
     }
@@ -2082,14 +4007,22 @@ void zebkit_script::NetworkStreamCall(const v8::FunctionCallbackInfo<v8::Value>&
     info.GetReturnValue().Set(zebkit_network_stream_is_open(stream));
   } else if (action == "end") {
     zebkit_network_stream_end(stream, info[2]->IsTrue());
+    // Its writable function is not called after the end.
+    From(info)->stream_targets_.erase(static_cast<uintptr_t>(handle));
     info.GetReturnValue().Set(true);
   }
 }
 
 void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info) {
-  auto* isolate = info.GetIsolate(); uint64_t id = 0;
+  auto* self = From(info); auto* isolate = info.GetIsolate(); uint64_t id = 0;
   const auto kind = Utf8(isolate, info[0]);
   const auto action = Utf8(isolate, info[1]);
+  // Why the last reply was refused: what the request's error reads.
+  if (action == "error") {
+    if (self->hook_error_.empty()) info.GetReturnValue().SetNull();
+    else info.GetReturnValue().Set(String8(isolate, self->hook_error_.c_str()));
+    return;
+  }
   if (!info[2]->IsString() || !base::StringToUint64(Utf8(isolate, info[2]), &id) || !id || id > UINTPTR_MAX) {
     PermissionTypeError(isolate, "invalid request id"); return;
   }
@@ -2118,15 +4051,24 @@ void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info)
     *out = Utf8(isolate, info[index]);
     return out->find('\0') == std::string::npos;
   };
+  // The C API's reason when it refuses a reply, or a general one.
+  char* error = nullptr;
+  auto refused = [&](bool ok) {
+    self->hook_error_ = ok ? std::string() : error ? error : "the request is no longer pending, or the reply is invalid";
+    free(error);
+    error = nullptr;
+    return ok;
+  };
   if (kind == "network" && action == "respond-file") {
-    info.GetReturnValue().Set(zebkit_network_respond_file(static_cast<zebkit_network_request*>(request),
-                                                          Utf8(isolate, info[3]).c_str(), Utf8(isolate, info[4]).c_str(),
-                                                          nullptr));
+    info.GetReturnValue().Set(refused(zebkit_network_respond_file(static_cast<zebkit_network_request*>(request),
+                                                                  Utf8(isolate, info[3]).c_str(),
+                                                                  Utf8(isolate, info[4]).c_str(), &error)));
     return;
   }
   if (kind == "network" && action == "respond-stream") {
     zebkit_network_stream* stream =
-        zebkit_network_respond_stream(static_cast<zebkit_network_request*>(request), Utf8(isolate, info[3]).c_str(), nullptr);
+        zebkit_network_respond_stream(static_cast<zebkit_network_request*>(request), Utf8(isolate, info[3]).c_str(), &error);
+    refused(stream);
     if (stream)
       info.GetReturnValue().Set(String8(isolate, base::NumberToString(reinterpret_cast<uintptr_t>(stream)).c_str()));
     else
@@ -2146,20 +4088,20 @@ void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info)
       bytes = Utf8(isolate, info[4]);
     }
     ok = zebkit_network_respond(static_cast<zebkit_network_request*>(request), Utf8(isolate, info[3]).c_str(),
-                                bytes.data(), bytes.size(), nullptr);
+                                bytes.data(), bytes.size(), &error);
   } else if (kind == "download") {
     const auto verb = Utf8(isolate, info[3]);
     if ((verb != "save" && verb != "cancel") || !optional(4, &first)) { PermissionTypeError(isolate, "a download is saved or cancelled"); return; }
     ok = zebkit_download_respond(static_cast<zebkit_download_request*>(request),
                                  verb == "save" ? ZEBKIT_DOWNLOAD_SAVE : ZEBKIT_DOWNLOAD_CANCEL,
-                                 info[4]->IsString() ? first.c_str() : nullptr, nullptr);
+                                 info[4]->IsString() ? first.c_str() : nullptr, &error);
   } else if (kind == "client-certificate" && Utf8(isolate, info[3]) == "choose") {
     // One of the system store's identities, by its index.
     if (!info[4]->IsNumber()) { PermissionTypeError(isolate, "choose takes an identity's index"); return; }
     const double index = info[4].As<v8::Number>()->Value();
     if (index < 0 || index > 65536) { PermissionTypeError(isolate, "choose takes an identity's index"); return; }
     ok = zebkit_client_certificate_choose(static_cast<zebkit_client_certificate_request*>(request),
-                                          static_cast<size_t>(index), nullptr);
+                                          static_cast<size_t>(index), &error);
   } else if (kind == "client-certificate") {
     const auto verb = Utf8(isolate, info[3]);
     if ((verb != "none" && verb != "provide" && verb != "cancel") || !optional(4, &first) || !optional(5, &second)) {
@@ -2167,7 +4109,7 @@ void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info)
     }
     ok = zebkit_client_certificate_respond(static_cast<zebkit_client_certificate_request*>(request),
         verb == "none" ? ZEBKIT_CLIENT_CERTIFICATE_NONE : verb == "provide" ? ZEBKIT_CLIENT_CERTIFICATE_PROVIDE : ZEBKIT_CLIENT_CERTIFICATE_CANCEL,
-        info[4]->IsString() ? first.c_str() : nullptr, info[5]->IsString() ? second.c_str() : nullptr, nullptr);
+        info[4]->IsString() ? first.c_str() : nullptr, info[5]->IsString() ? second.c_str() : nullptr, &error);
   } else if (kind == "file-chooser") {
     if (!info[3]->IsArray()) { PermissionTypeError(isolate, "paths is an array"); return; }
     auto array = info[3].As<v8::Array>();
@@ -2179,7 +4121,7 @@ void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info)
       paths.push_back(Utf8(isolate, path));
     }
     for (const auto& path : paths) pointers.push_back(path.c_str());
-    ok = zebkit_file_chooser_respond(static_cast<zebkit_file_chooser_request*>(request), pointers.data(), pointers.size(), nullptr);
+    ok = zebkit_file_chooser_respond(static_cast<zebkit_file_chooser_request*>(request), pointers.data(), pointers.size(), &error);
   } else if (kind == "media-access") {
     if (!optional(4, &first) || !optional(5, &second)) { PermissionTypeError(isolate, "a device id is a string"); return; }
     ok = zebkit_media_access_respond(static_cast<zebkit_media_access_request*>(request), info[3]->IsTrue(),
@@ -2195,7 +4137,7 @@ void zebkit_script::HookRequest(const v8::FunctionCallbackInfo<v8::Value>& info)
     ok = zebkit_device_chooser_respond(static_cast<zebkit_device_chooser_request*>(request),
                                        info[3]->IsString() ? first.c_str() : nullptr);
   }
-  info.GetReturnValue().Set(ok);
+  info.GetReturnValue().Set(refused(ok));
 }
 
 void zebkit_script::ViewNavigation(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -2243,6 +4185,12 @@ void zebkit_script::NavigationRequest(const v8::FunctionCallbackInfo<v8::Value>&
   }
   auto* request = reinterpret_cast<zebkit_navigation_request*>(static_cast<uintptr_t>(id));
   const auto action = Utf8(isolate, info[0]);
+  if (action == "error") {
+    const std::string& error = From(info)->hook_error_;
+    if (error.empty()) info.GetReturnValue().SetNull();
+    else info.GetReturnValue().Set(String8(isolate, error.c_str()));
+    return;
+  }
   if (action == "info") {
     char* json = zebkit_navigation_request_info(request);
     v8::Local<v8::Value> value = v8::Null(isolate);
@@ -2262,9 +4210,14 @@ void zebkit_script::NavigationRequest(const v8::FunctionCallbackInfo<v8::Value>&
   }
   const auto url = info[3]->IsNull() ? std::string() : Utf8(isolate, info[3]);
   if (url.find('\0') != std::string::npos) { PermissionTypeError(isolate, "replacement URL contains NUL"); return; }
-  info.GetReturnValue().Set(zebkit_navigation_respond(request,
+  char* error = nullptr;
+  const bool ok = zebkit_navigation_respond(request,
       state == "continue" ? ZEBKIT_NAVIGATION_CONTINUE : state == "cancel" ? ZEBKIT_NAVIGATION_CANCEL : ZEBKIT_NAVIGATION_REDIRECT,
-      info[3]->IsNull() ? nullptr : url.c_str(), nullptr));
+      info[3]->IsNull() ? nullptr : url.c_str(), &error);
+  // Why it was refused, as the other hooks' requests say (request.error).
+  From(info)->hook_error_ = ok ? std::string() : error ? error : "the navigation request is no longer pending";
+  free(error);
+  info.GetReturnValue().Set(ok);
 }
 
 template <zebkit_script::Action action>
@@ -2361,11 +4314,14 @@ void zebkit_script::ViewEvaluate(
     const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   ViewEntry* entry = self->FindView(info);
-  if (!entry)
-    return;
   v8::Local<v8::Promise> promise;
   const int id = self->NewPromise(&promise);
   info.GetReturnValue().Set(promise);
+  // A closed view's evaluation rejects: the engine would not answer it.
+  if (!entry || !zebkit::LiveView(entry->view)) {
+    self->SettleJson(id, nullptr, "the view is closed");
+    return;
+  }
   auto* hook = new ViewHook{self->weak_factory_.GetWeakPtr(), id};
   zebkit_view_evaluate(
       entry->view, Utf8(info.GetIsolate(), info[1]).c_str(),
@@ -2381,13 +4337,16 @@ void zebkit_script::ViewEvaluate(
 void zebkit_script::ViewExportNativeWindow(const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   ViewEntry* entry = self->FindView(info);
-  if (!entry)
-    return;
   v8::Local<v8::Promise> promise;
   const int id = self->NewPromise(&promise);
   info.GetReturnValue().Set(promise);
+  // A closed view has no window: null, as for one without.
+  if (!entry || !zebkit::LiveView(entry->view)) {
+    self->SettleJson(id, "null", nullptr);
+    return;
+  }
   auto* hook = new ViewHook{self->weak_factory_.GetWeakPtr(), id};
-  auto settle = [](void* data, const char* handle) {
+  auto settle = [](zebkit_view*, const char* handle, void* data) {
     std::unique_ptr<ViewHook> hook(static_cast<ViewHook*>(data));
     if (!hook->script)
       return;
@@ -2397,7 +4356,7 @@ void zebkit_script::ViewExportNativeWindow(const v8::FunctionCallbackInfo<v8::Va
     hook->script->SettleJson(hook->id, json.c_str(), nullptr);
   };
   if (!zebkit_view_export_native_window(entry->view, settle, hook))
-    settle(hook, nullptr);
+    settle(entry->view, nullptr, hook);
 }
 
 void zebkit_script::ViewNativeWindow(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -2422,20 +4381,27 @@ void zebkit_script::ViewNativeWindow(const v8::FunctionCallbackInfo<v8::Value>& 
 void zebkit_script::ViewUserAgentOverride(const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   ViewEntry* entry = self->FindView(info);
-  if (!entry) return;
   v8::Local<v8::Promise> promise;
   const int id = self->NewPromise(&promise);
   info.GetReturnValue().Set(promise);
+  if (!entry || !zebkit::LiveView(entry->view)) {
+    self->SettleJson(id, nullptr, "the view is closed");
+    return;
+  }
   if (!info[1]->IsString() || info[1].As<v8::String>()->Length() > 65536) {
     self->SettleJson(id, nullptr, "expected user agent options, at most 65536 UTF-8 bytes");
     return;
   }
   auto* hook = new ViewHook{self->weak_factory_.GetWeakPtr(), id};
-  zebkit_view_set_user_agent_override(entry->view, Utf8(info.GetIsolate(), info[1]).c_str(),
+  // False: the function is never called (zebkit.h).
+  if (!zebkit_view_set_user_agent_override(entry->view, Utf8(info.GetIsolate(), info[1]).c_str(),
       [](zebkit_view*, const char* json, const char* error, void* data) {
         std::unique_ptr<ViewHook> hook(static_cast<ViewHook*>(data));
         if (hook->script) hook->script->SettleJson(hook->id, json, error);
-      }, hook);
+      }, hook)) {
+    delete hook;
+    self->SettleJson(id, nullptr, "the view is closed");
+  }
 }
 
 void zebkit_script::ViewGrant(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -2454,12 +4420,10 @@ namespace {
 
 // A call from a page to a function the script bound, waiting for the
 // function's promise.
-struct PageCallToScript {
-  zebkit_call* call;
-};
+using PageCall = zebkit_script::PageCall;
 
 void SettleCall(const v8::FunctionCallbackInfo<v8::Value>& info, bool ok) {
-  auto* pending = static_cast<PageCallToScript*>(
+  auto* pending = static_cast<PageCall*>(
       info.Data().As<v8::External>()->Value(
           v8::kExternalPointerTypeTagDefault));
   if (!pending->call)
@@ -2468,6 +4432,9 @@ void SettleCall(const v8::FunctionCallbackInfo<v8::Value>& info, bool ok) {
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   zebkit_call* call = pending->call;
   pending->call = nullptr;
+  // Answered: forgotten. The reactions holding @pending do not run again.
+  if (zebkit_script* script = pending->script.get())
+    script->page_calls_.erase(pending);
   if (ok) {
     v8::Local<v8::String> json;
     if (info[0]->IsUndefined() ||
@@ -2496,8 +4463,10 @@ void zebkit_script::ViewBind(const v8::FunctionCallbackInfo<v8::Value>& info) {
       v8::Global<v8::Function>(isolate, info[2].As<v8::Function>()));
   void* data = binding.get();
   entry->bindings.push_back(std::move(binding));
+  const std::string name = Utf8(isolate, info[1]);
+  entry->bound.insert(name);
   zebkit_view_bind(
-      entry->view, Utf8(isolate, info[1]).c_str(),
+      entry->view, name.c_str(),
       [](zebkit_view*, const char* origin, const char* args_json,
          zebkit_call* call, void* data) {
         auto* binding = static_cast<std::pair<base::WeakPtr<zebkit_script>,
@@ -2537,28 +4506,64 @@ void zebkit_script::ViewBind(const v8::FunctionCallbackInfo<v8::Value>& info) {
           return;
         }
         // Settled when the result does, promise or not.
-        auto* pending = new PageCallToScript{call};
+        auto owned = std::make_unique<PageCall>();
+        PageCall* pending = owned.get();
+        pending->call = call;
+        pending->script = script->weak_factory_.GetWeakPtr();
+        script->page_calls_[pending] = std::move(owned);
         v8::Local<v8::External> external = v8::External::New(
             isolate, pending, v8::kExternalPointerTypeTagDefault);
         v8::Local<v8::Promise::Resolver> resolver =
             v8::Promise::Resolver::New(context).ToLocalChecked();
         std::ignore = resolver->Resolve(context, result);
-        std::ignore = resolver->GetPromise()->Then(
-            context,
+        v8::Local<v8::Function> fulfilled =
             v8::Function::New(
                 context,
                 [](const v8::FunctionCallbackInfo<v8::Value>& info) {
                   SettleCall(info, true);
                 },
                 external)
-                .ToLocalChecked(),
+                .ToLocalChecked();
+        v8::Local<v8::Function> rejected =
             v8::Function::New(
                 context,
                 [](const v8::FunctionCallbackInfo<v8::Value>& info) {
                   SettleCall(info, false);
                 },
                 external)
-                .ToLocalChecked());
+                .ToLocalChecked();
+        // The watch below is on @fulfilled. A rejection queues a job that
+        // holds only @rejected; @rejected holds @fulfilled, so a collection
+        // before that job runs does not drop the call in place of its error.
+        std::ignore = rejected->SetPrivate(
+            context,
+            v8::Private::ForApi(isolate, String8(isolate, "zebkit.fulfilled")),
+            fulfilled);
+        std::ignore =
+            resolver->GetPromise()->Then(context, fulfilled, rejected);
+        // A result that never settles and is collected takes its reactions
+        // with it: the call is dropped then, not left for ever.
+        pending->watch.Reset(isolate, fulfilled);
+        pending->watch.SetWeak(
+            pending,
+            [](const v8::WeakCallbackInfo<PageCall>& weak) {
+              PageCall* pending = weak.GetParameter();
+              pending->watch.Reset();
+              zebkit_call* call = std::exchange(pending->call, nullptr);
+              // Not inside the collector: the answer runs the engine's code.
+              base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+                  FROM_HERE,
+                  base::BindOnce(
+                      [](base::WeakPtr<zebkit_script> script, PageCall* pending,
+                         zebkit_call* call) {
+                        if (call)
+                          zebkit_call_free(call);
+                        if (script)
+                          script->page_calls_.erase(pending);
+                      },
+                      pending->script, pending, call));
+            },
+            v8::WeakCallbackType::kParameter);
       },
       data);
 }
@@ -2649,6 +4654,151 @@ void zebkit_script::UiCapture(
   std::ignore = isolate;
 }
 
+// ---- zebkit.Library ----
+
+// library('load', path, options, ready, host): its number, or throws why not;
+// ('call', library, name, json, parts, timeoutMs, done): the call's number, 0
+// when refused; ('cancel', library, call); ('answer', library, request, code,
+// json, parts): 1 when taken; ('close', library). ready and done get (code,
+// json, parts); host, if a function, (request, name, json, parts) for each
+// host.call() of the library's.
+void zebkit_script::Library(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  zebkit_script* self = From(info);
+  v8::Isolate* isolate = info.GetIsolate();
+  const std::string kind = Utf8(isolate, info[0]);
+  auto number = [&](int i) { return info[i]->IsNumber() ? info[i].As<v8::Number>()->Value() : 0.0; };
+  auto told = [&](v8::Local<v8::Value> function) {
+    auto* data = new LibraryTold{self->weak_factory_.GetWeakPtr(), v8::Global<v8::Function>(isolate, function.As<v8::Function>())};
+    self->library_told_.insert(data);
+    self->Hold();
+    return data;
+  };
+  auto forget = [&](LibraryTold* data) {
+    self->library_told_.erase(data);
+    delete data;
+    self->Release();
+  };
+  if (kind == "load") {
+    if (!info[3]->IsFunction())
+      return;
+    const std::string path = Utf8(isolate, info[1]), options = Utf8(isolate, info[2]);
+    LibraryTold* data = told(info[3]);
+    char* error = nullptr;
+    zebkit_library* library = zebkit_library_load(path.c_str(), options.c_str(), &LibraryToldFunc, data, &error);
+    if (!library) {
+      forget(data);
+      isolate->ThrowException(v8::Exception::Error(String8(isolate, error ? error : "the library was not loaded")));
+      zebkit_free(error);
+      return;
+    }
+    const int id = self->next_library_++;
+    self->libraries_[id] = library;
+    if (info[4]->IsFunction()) {
+      auto host = std::make_unique<LibraryTold>(
+          LibraryTold{self->weak_factory_.GetWeakPtr(), v8::Global<v8::Function>(isolate, info[4].As<v8::Function>())});
+      zebkit_library_set_host(library, &LibraryHostFunc, host.get());
+      self->library_hosts_[id] = std::move(host);
+    }
+    info.GetReturnValue().Set(id);
+    return;
+  }
+  auto it = self->libraries_.find(static_cast<int>(number(1)));
+  if (it == self->libraries_.end()) {
+    if (kind == "call")
+      info.GetReturnValue().Set(0);
+    return;
+  }
+  if (kind == "call") {
+    if (!info[6]->IsFunction())
+      return;
+    const std::string name = Utf8(isolate, info[2]), json = Utf8(isolate, info[3]);
+    std::vector<zebkit_part> parts;
+    if (info[4]->IsArray()) {
+      v8::Local<v8::Array> list = info[4].As<v8::Array>();
+      for (uint32_t i = 0; i < list->Length(); ++i) {
+        v8::Local<v8::Value> item;
+        if (!list->Get(isolate->GetCurrentContext(), i).ToLocal(&item) || !item->IsArrayBufferView())
+          continue;
+        v8::Local<v8::ArrayBufferView> view = item.As<v8::ArrayBufferView>();
+        const uint8_t* bytes = static_cast<const uint8_t*>(view->Buffer()->Data());
+        parts.push_back({bytes ? bytes + view->ByteOffset() : nullptr, view->ByteLength()});
+      }
+    }
+    LibraryTold* data = told(info[6]);
+    const uint64_t id = zebkit_library_call(it->second, name.c_str(), json.c_str(), parts.data(), parts.size(),
+                                            static_cast<int64_t>(number(5)), &LibraryToldFunc, data);
+    if (!id)
+      forget(data);
+    info.GetReturnValue().Set(static_cast<double>(id));
+  } else if (kind == "cancel") {
+    zebkit_library_cancel(it->second, static_cast<uint64_t>(number(2)));
+  } else if (kind == "answer") {
+    const std::string json = Utf8(isolate, info[4]);
+    std::vector<zebkit_part> parts;
+    if (info[5]->IsArray()) {
+      v8::Local<v8::Array> list = info[5].As<v8::Array>();
+      for (uint32_t i = 0; i < list->Length(); ++i) {
+        v8::Local<v8::Value> item;
+        if (!list->Get(isolate->GetCurrentContext(), i).ToLocal(&item) || !item->IsArrayBufferView())
+          continue;
+        v8::Local<v8::ArrayBufferView> view = item.As<v8::ArrayBufferView>();
+        const uint8_t* bytes = static_cast<const uint8_t*>(view->Buffer()->Data());
+        parts.push_back({bytes ? bytes + view->ByteOffset() : nullptr, view->ByteLength()});
+      }
+    }
+    info.GetReturnValue().Set(zebkit_library_answer(it->second, static_cast<uint64_t>(number(2)),
+                                                    static_cast<zebkit_library_code>(number(3)), json.c_str(),
+                                                    parts.data(), parts.size()));
+  } else if (kind == "close") {
+    zebkit_library* library = it->second;
+    self->library_hosts_.erase(it->first);
+    self->libraries_.erase(it);
+    zebkit_library_close(library);
+  }
+}
+
+void zebkit_script::LibraryHostFunc(zebkit_library* library, uint64_t request, const char* name,
+                                    const char* args_json, const zebkit_part* parts, size_t part_count, void* data) {
+  auto* host = static_cast<LibraryTold*>(data);
+  zebkit_script* self = host->script.get();
+  if (!self || host->function.IsEmpty()) {
+    zebkit_library_answer(library, request, ZEBKIT_LIBRARY_THROWN,
+                          "{\"message\": \"the script has ended\", \"name\": \"Error\"}", nullptr, 0);
+    return;
+  }
+  Scope scope(self);
+  v8::Isolate* isolate = self->isolate();
+  v8::Local<v8::Array> list = v8::Array::New(isolate, static_cast<int>(part_count));
+  for (size_t i = 0; i < part_count; ++i) {
+    std::ignore = list->Set(self->context(), static_cast<uint32_t>(i),
+                            BytesValue(isolate, parts[i].data, parts[i].size));
+  }
+  self->CallFunction(host->function.Get(isolate), {v8::Number::New(isolate, static_cast<double>(request)),
+                                                   String8(isolate, name), String8(isolate, args_json), list});
+}
+
+void zebkit_script::LibraryToldFunc(zebkit_library* library, zebkit_library_code code, const char* json,
+                                    const zebkit_part* parts, size_t part_count, void* data) {
+  std::unique_ptr<LibraryTold> told(static_cast<LibraryTold*>(data));
+  zebkit_script* self = told->script.get();
+  if (!self)
+    return;
+  self->library_told_.erase(told.get());
+  {
+    Scope scope(self);
+    v8::Isolate* isolate = self->isolate();
+    v8::Local<v8::Function> function = told->function.Get(isolate);
+    told->function.Reset();
+    v8::Local<v8::Array> list = v8::Array::New(isolate, static_cast<int>(part_count));
+    for (size_t i = 0; i < part_count; ++i) {
+      std::ignore = list->Set(self->context(), static_cast<uint32_t>(i),
+                              BytesValue(isolate, parts[i].data, parts[i].size));
+    }
+    self->CallFunction(function, {v8::Integer::New(isolate, code), String8(isolate, json ? json : "null"), list});
+  }
+  self->Release();
+}
+
 void zebkit_script::UiListen(const v8::FunctionCallbackInfo<v8::Value>& info) {
   zebkit_script* self = From(info);
   if (info[0]->IsFunction())
@@ -2679,7 +4829,7 @@ v8::MaybeLocal<v8::Module> zebkit_script::LoadModule(
   if (!v8::ScriptCompiler::CompileModule(isolate(), &source).ToLocal(&module))
     return {};
   modules_[zebkit::PathToUTF8(path)].Reset(isolate(), module);
-  module_paths_[module->GetIdentityHash()] = zebkit::PathToUTF8(path);
+  module_paths_.emplace(module->GetIdentityHash(), zebkit::PathToUTF8(path));
   return module;
 }
 
@@ -2693,8 +4843,15 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
           1, v8::kEmbedderDataTypeTagDefault));
   v8::Isolate* isolate = v8::Isolate::GetCurrent();
   const std::string name = Utf8(isolate, specifier);
-  auto from = self->module_paths_.find(referrer->GetIdentityHash());
-  if (from == self->module_paths_.end() ||
+  // The referrer's path: of the modules with its hash, the one it is.
+  const std::string* from = nullptr;
+  auto [first, last] = self->module_paths_.equal_range(referrer->GetIdentityHash());
+  for (auto it = first; it != last && !from; ++it) {
+    auto module = self->modules_.find(it->second);
+    if (module != self->modules_.end() && module->second == referrer)
+      from = &it->second;
+  }
+  if (!from ||
       !(name.starts_with("./") || name.starts_with("../") ||
         name.starts_with("/"))) {
     isolate->ThrowException(v8::Exception::Error(String8(
@@ -2704,7 +4861,7 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
   }
   base::FilePath path = name.starts_with("/")
                             ? zebkit::PathFromUTF8(name)
-                            : zebkit::PathFromUTF8(from->second).DirName().Append(zebkit::PathFromUTF8(name));
+                            : zebkit::PathFromUTF8(*from).DirName().Append(zebkit::PathFromUTF8(name));
   base::FilePath absolute;
   {
     base::ScopedAllowBlockingForTesting allow_blocking;
@@ -2720,30 +4877,31 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
 
 namespace {
 
-// What zebkit_script_run_module() and zebkit_script_evaluate() wait for.
-struct Finished {
-  base::WeakPtr<zebkit_script> script;
-  zebkit_result_func func;
-  void* data;
-  bool as_module;
-  int id;
-};
-
 }  // namespace
 
 void zebkit_script::Settled(const v8::FunctionCallbackInfo<v8::Value>& info,
                             bool ok) {
-  std::unique_ptr<Finished> done(static_cast<Finished*>(
+  auto* raw = static_cast<Finished*>(
       info.Data().As<v8::External>()->Value(
-          v8::kExternalPointerTypeTagDefault)));
+          v8::kExternalPointerTypeTagDefault));
+  std::unique_ptr<Finished> done;
+  if (raw && raw->script) {
+    zebkit_script* owner = raw->script.get();
+    if (auto it = owner->finished_.find(raw); it != owner->finished_.end()) {
+      done = std::move(it->second);
+      owner->finished_.erase(it);
+    }
+  }
+  if (!done)
+    return;
   v8::Isolate* isolate = info.GetIsolate();
   v8::Local<v8::Context> context = isolate->GetCurrentContext();
   std::string json = "null";
   std::string error;
   if (!ok) {
     error = Describe(isolate, context, info[0]);
-    if (!done->func)
-      fprintf(stderr, "Uncaught %s\n", error.c_str());
+    if (!done->func && done->script)
+      done->script->Uncaught("Uncaught " + error);
   } else if (!done->as_module && !info[0]->IsUndefined()) {
     v8::Local<v8::String> text;
     if (v8::JSON::Stringify(context, info[0]).ToLocal(&text))
@@ -2769,8 +4927,10 @@ void zebkit_script::Finish(zebkit_result_func func,
   // Held until the result settles: a module's evaluation is a promise.
   v8::Local<v8::Promise> held;
   const int id = NewPromise(&held);
-  auto* done =
-      new Finished{weak_factory_.GetWeakPtr(), func, data, as_module, id};
+  auto owned = std::make_unique<Finished>(
+      Finished{weak_factory_.GetWeakPtr(), func, data, as_module, id});
+  Finished* done = owned.get();
+  finished_[done] = std::move(owned);
   v8::Local<v8::External> external =
       v8::External::New(isolate(), done, v8::kExternalPointerTypeTagDefault);
   v8::Local<v8::Promise::Resolver> resolver =
@@ -2812,7 +4972,7 @@ void zebkit_script::RunModule(const std::string& file,
     if (func)
       func(nullptr, nullptr, error.c_str(), data);
     else
-      fprintf(stderr, "%s\n", error.c_str());
+      Uncaught(error);
     CheckIdle();
     return;
   }
@@ -2825,7 +4985,7 @@ void zebkit_script::RunModule(const std::string& file,
     if (func)
       func(nullptr, nullptr, error.c_str(), data);
     else
-      fprintf(stderr, "Uncaught %s\n", error.c_str());
+      Uncaught("Uncaught " + error);
     CheckIdle();
     return;
   }
@@ -2857,8 +5017,10 @@ void zebkit_script::Evaluate(const std::string& source,
 
 extern "C" {
 
+// The engine's thread only (zebkit.h, "Threads"), in release builds too.
 zebkit_script* zebkit_script_new(int argc, const char* const* argv) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread())
+    return nullptr;
   std::vector<std::string> args;
   for (int i = 0; argv && i < argc; ++i)
     args.push_back(argv[i] ? argv[i] : "");
@@ -2869,7 +5031,8 @@ void zebkit_script_run_module(zebkit_script* script,
                               const char* path,
                               zebkit_result_func func,
                               void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread() || !script)
+    return;
   script->RunModule(path ? path : "", func, data);
 }
 
@@ -2877,17 +5040,22 @@ void zebkit_script_evaluate(zebkit_script* script,
                             const char* source,
                             zebkit_result_func func,
                             void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread() || !script)
+    return;
   script->Evaluate(source ? source : "", func, data);
 }
 
 void zebkit_script_on_idle(zebkit_script* script,
                            zebkit_task_func func,
                            void* data) {
+  if (!zebkit::CurrentlyOnEngineThread() || !script)
+    return;
   script->OnIdle(func, data);
 }
 
 void zebkit_script_destroy(zebkit_script* script) {
+  if (!zebkit::CurrentlyOnEngineThread())
+    return;
   delete script;
 }
 

@@ -30,6 +30,7 @@ macro_rules! opaque {
 }
 
 opaque!(zebkit_view);
+opaque!(zebkit_viewer);
 opaque!(zebkit_context);
 opaque!(zebkit_call);
 opaque!(zebkit_script);
@@ -38,7 +39,16 @@ pub type zebkit_navigation_action = c_int;
 pub const ZEBKIT_NAVIGATION_CONTINUE: zebkit_navigation_action = 0;
 pub const ZEBKIT_NAVIGATION_CANCEL: zebkit_navigation_action = 1;
 pub const ZEBKIT_NAVIGATION_REDIRECT: zebkit_navigation_action = 2;
-pub type zebkit_native_window_export_func = unsafe extern "C" fn(*mut c_void, *const c_char);
+pub type zebkit_native_window_export_func = unsafe extern "C" fn(*mut zebkit_view, *const c_char, *mut c_void);
+/// `zebkit_view_on_process_gone` / `zebkit_view_on_responsiveness`: the event as JSON.
+pub type zebkit_process_func = unsafe extern "C" fn(*mut zebkit_view, *const c_char, *mut c_void);
+/// `<zebkit/hooks.h>`: how a download the application decided ended, as JSON.
+pub type zebkit_download_result_func = unsafe extern "C" fn(*mut zebkit_view, *const c_char, *mut c_void);
+/// `zebkit_open_external_async` / `zebkit_show_in_folder_async`.
+pub type zebkit_desktop_done_func = unsafe extern "C" fn(done: bool, error: *const c_char, data: *mut c_void);
+/// `zebkit_cdp_listen_async`.
+pub type zebkit_cdp_listen_func =
+    unsafe extern "C" fn(port: c_uint, url: *const c_char, error: *const c_char, data: *mut c_void);
 pub type zebkit_navigation_func = unsafe extern "C" fn(*mut zebkit_view, *mut zebkit_navigation_request, *const c_char, *mut c_void);
 pub type zebkit_navigation_result_func = unsafe extern "C" fn(*mut zebkit_view, *const c_char, *mut c_void);
 pub type zebkit_window_open_event_func = unsafe extern "C" fn(*mut zebkit_view, *const c_char, *mut c_void);
@@ -210,8 +220,8 @@ extern "C" {
     pub fn zebkit_pump() -> bool;
     pub fn zebkit_shutdown() -> bool;
     pub fn zebkit_quit();
-    pub fn zebkit_post_task(func: zebkit_task_func, data: *mut c_void);
-    pub fn zebkit_post_delayed_task(func: zebkit_task_func, data: *mut c_void, delay_ms: u32);
+    pub fn zebkit_post_task(func: zebkit_task_func, data: *mut c_void) -> bool;
+    pub fn zebkit_post_delayed_task(func: zebkit_task_func, data: *mut c_void, delay_ms: u32) -> bool;
     pub fn zebkit_is_headless() -> bool;
     pub fn zebkit_view_set_settings(view: *mut zebkit_view, json: *const c_char, error: *mut *mut c_char) -> bool;
     pub fn zebkit_view_get_settings(view: *mut zebkit_view) -> *mut c_char;
@@ -242,6 +252,7 @@ extern "C" {
     pub fn zebkit_view_on_external_protocol(view: *mut zebkit_view, func: Option<zebkit_told_func>, data: *mut c_void);
     pub fn zebkit_view_on_download(view: *mut zebkit_view, func: Option<zebkit_download_func>, data: *mut c_void);
     pub fn zebkit_view_on_download_progress(view: *mut zebkit_view, func: Option<zebkit_told_func>, data: *mut c_void);
+    pub fn zebkit_view_on_download_result(view: *mut zebkit_view, func: Option<zebkit_download_result_func>, data: *mut c_void);
     pub fn zebkit_view_set_download_timeout(view: *mut zebkit_view, milliseconds: u32) -> bool;
     pub fn zebkit_download_request_info(request: *mut zebkit_download_request) -> *mut c_char;
     pub fn zebkit_download_respond(request: *mut zebkit_download_request, action: c_int, path: *const c_char, error: *mut *mut c_char) -> bool;
@@ -323,6 +334,9 @@ extern "C" {
     pub fn zebkit_view_on_popup_blocked(view: *mut zebkit_view, func: Option<zebkit_popup_blocked_func>, data: *mut c_void);
 
     pub fn zebkit_view_new(url: *const c_char, width: c_int, height: c_int) -> *mut zebkit_view;
+    pub fn zebkit_context_new() -> *mut zebkit_context;
+    pub fn zebkit_context_close(context: *mut zebkit_context);
+    pub fn zebkit_view_new_in(context: *mut zebkit_context, url: *const c_char, width: c_int, height: c_int) -> *mut zebkit_view;
     pub fn zebkit_view_load_url(view: *mut zebkit_view, url: *const c_char);
     pub fn zebkit_view_reload(view: *mut zebkit_view);
     pub fn zebkit_view_go_back(view: *mut zebkit_view);
@@ -346,6 +360,9 @@ extern "C" {
     pub fn zebkit_call_resolve(call: *mut zebkit_call, json: *const c_char);
     pub fn zebkit_call_resolve_json(call: *mut zebkit_call, json: *const c_char, length: usize);
     pub fn zebkit_call_reject(call: *mut zebkit_call, message: *const c_char);
+    pub fn zebkit_call_free(call: *mut zebkit_call);
+    pub fn zebkit_view_on_process_gone(view: *mut zebkit_view, func: Option<zebkit_process_func>, data: *mut c_void);
+    pub fn zebkit_view_on_responsiveness(view: *mut zebkit_view, func: Option<zebkit_process_func>, data: *mut c_void);
 
     pub fn zebkit_script_new(argc: c_int, argv: *const *const c_char) -> *mut zebkit_script;
     pub fn zebkit_script_run_module(
@@ -364,6 +381,7 @@ extern "C" {
     pub fn zebkit_script_destroy(script: *mut zebkit_script);
 
     pub fn zebkit_cdp_listen(address: *const c_char, port: c_uint, error: *mut *mut c_char) -> c_uint;
+    pub fn zebkit_cdp_listen_async(address: *const c_char, port: c_uint, func: Option<zebkit_cdp_listen_func>, data: *mut c_void);
     pub fn zebkit_cdp_get_port() -> c_uint;
     pub fn zebkit_cdp_get_url() -> *mut c_char;
     pub fn zebkit_cdp_stop();
@@ -438,6 +456,21 @@ extern "C" {
         error: *mut *mut c_char,
     ) -> *mut u8;
     pub fn zebkit_icu_init() -> bool;
+    pub fn zebkit_icu_init_from_file(path: *const c_char) -> bool;
+
+    // <zebkit/viewer.h>: the page's zebkit in the system's web view (docs/VIEWER.md).
+    pub fn zebkit_viewer_new() -> *mut zebkit_viewer;
+    pub fn zebkit_viewer_free(viewer: *mut zebkit_viewer);
+    pub fn zebkit_viewer_grant(viewer: *mut zebkit_viewer, origin: *const c_char, allow: c_uint, files_root: *const c_char);
+    pub fn zebkit_viewer_reset(viewer: *mut zebkit_viewer);
+    pub fn zebkit_viewer_script(post: *const c_char) -> *mut c_char;
+    pub fn zebkit_viewer_handle(
+        viewer: *mut zebkit_viewer,
+        origin: *const c_char,
+        message: *const c_char,
+        app_call: *mut *mut c_char,
+    ) -> *mut c_char;
+    pub fn zebkit_viewer_answer(id: i64, ok: bool, result_json: *const c_char) -> *mut c_char;
     pub fn zebkit_fetch(
         method: *const c_char,
         url: *const c_char,
@@ -466,7 +499,7 @@ extern "C" {
         y: c_int,
         width: c_int,
         height: c_int,
-    );
+    ) -> bool;
     pub fn zebkit_view_attach_native(view: *mut zebkit_view, native_parent: usize, x: c_int, y: c_int, width: c_int, height: c_int, error: *mut *mut c_char) -> bool;
     pub fn zebkit_view_detach_native(view: *mut zebkit_view) -> bool;
     pub fn zebkit_view_get_native_window(view: *mut zebkit_view, window: *mut zebkit_native_window) -> bool;
@@ -1041,6 +1074,8 @@ extern "C" {
 
     pub fn zebkit_open_external(url: *const c_char, error: *mut *mut c_char) -> bool;
     pub fn zebkit_show_in_folder(path: *const c_char, error: *mut *mut c_char) -> bool;
+    pub fn zebkit_open_external_async(url: *const c_char, func: Option<zebkit_desktop_done_func>, data: *mut c_void);
+    pub fn zebkit_show_in_folder_async(path: *const c_char, func: Option<zebkit_desktop_done_func>, data: *mut c_void);
     pub fn zebkit_on_power_event(func: Option<zebkit_system_event_func>, data: *mut c_void);
     pub fn zebkit_get_displays() -> *mut c_char;
     pub fn zebkit_on_displays_changed(func: Option<zebkit_system_event_func>, data: *mut c_void);
@@ -1079,6 +1114,7 @@ pub type zebkit_frame_kind = c_int;
 pub const ZEBKIT_FRAME_SHARED_MEMORY: zebkit_frame_kind = 1;
 pub const ZEBKIT_FRAME_IOSURFACE: zebkit_frame_kind = 2;
 pub const ZEBKIT_FRAME_DMABUF: zebkit_frame_kind = 3;
+pub const ZEBKIT_FRAME_D3D11: zebkit_frame_kind = 4;
 
 /// `zebkit_frame_layer`.
 pub type zebkit_frame_layer = c_int;
@@ -1117,6 +1153,7 @@ pub struct zebkit_frame {
     pub offsets: [u32; 4],
     pub modifier: u64,
     pub fourcc: u32,
+    pub handle: *mut c_void,
 }
 
 /// `zebkit_frame_buffers`.
@@ -1209,6 +1246,15 @@ pub type zebkit_popup_func =
 
 extern "C" {
     pub fn zebkit_view_new_offscreen(url: *const c_char, width: c_int, height: c_int, scale: f32) -> *mut zebkit_view;
+    pub fn zebkit_view_new_offscreen_in(context: *mut zebkit_context, url: *const c_char, width: c_int, height: c_int, scale: f32) -> *mut zebkit_view;
+    pub fn zebkit_view_new_offscreen_ex(
+        context: *mut zebkit_context,
+        url: *const c_char,
+        width: c_int,
+        height: c_int,
+        scale: f32,
+        error: *mut *mut c_char,
+    ) -> *mut zebkit_view;
     pub fn zebkit_view_is_offscreen(view: *mut zebkit_view) -> bool;
     pub fn zebkit_view_set_size(view: *mut zebkit_view, width: c_int, height: c_int, scale: f32);
     pub fn zebkit_view_on_frame(view: *mut zebkit_view, func: Option<zebkit_frame_func>, data: *mut c_void);
@@ -1294,6 +1340,17 @@ pub type zebkit_dialog_closed_func =
 pub type zebkit_pdf_func =
     unsafe extern "C" fn(view: *mut zebkit_view, pdf: *const u8, size: usize, error: *const c_char, data: *mut c_void);
 
+pub const ZEBKIT_FIND_MATCH_CASE: c_uint = 1 << 0;
+pub const ZEBKIT_FIND_BACKWARD: c_uint = 1 << 1;
+pub const ZEBKIT_FIND_HIGHLIGHT_ONLY: c_uint = 1 << 2;
+
+pub type zebkit_find_stop_action = c_int;
+pub const ZEBKIT_FIND_STOP_CLEAR: zebkit_find_stop_action = 0;
+pub const ZEBKIT_FIND_STOP_KEEP: zebkit_find_stop_action = 1;
+pub const ZEBKIT_FIND_STOP_ACTIVATE: zebkit_find_stop_action = 2;
+
+pub type zebkit_find_func = unsafe extern "C" fn(view: *mut zebkit_view, json: *const c_char, data: *mut c_void);
+
 pub const ZEBKIT_DRAG_NONE: c_uint = 0;
 pub const ZEBKIT_DRAG_COPY: c_uint = 1;
 pub const ZEBKIT_DRAG_LINK: c_uint = 2;
@@ -1334,6 +1391,10 @@ extern "C" {
         -> bool;
     pub fn zebkit_view_dialogs(view: *mut zebkit_view) -> *mut c_char;
     pub fn zebkit_view_request_close(view: *mut zebkit_view);
+    pub fn zebkit_view_find(view: *mut zebkit_view, text: *const c_char, flags: c_uint) -> c_int;
+    pub fn zebkit_view_stop_finding(view: *mut zebkit_view, action: zebkit_find_stop_action);
+    pub fn zebkit_view_on_find(view: *mut zebkit_view, func: Option<zebkit_find_func>, data: *mut c_void);
+    pub fn zebkit_view_find_result(view: *mut zebkit_view) -> *mut c_char;
     pub fn zebkit_automation_call(
         view: *mut zebkit_view,
         method: *const c_char,
@@ -1447,6 +1508,10 @@ extern "C" {
     pub fn zebkit_media_capture_free(capture: *mut zebkit_media_capture);
 }
 
+/// `<zebkit/library.h>`: JavaScript libraries as normal libraries.
+mod library;
+pub use library::*;
+
 /// The FFmpeg inside the engine. The engine exports each of its functions
 /// as `zebkit_vendor_ffmpeg_<name>`; here they have FFmpeg's names.
 pub mod ffmpeg {
@@ -1508,3 +1573,93 @@ pub const ZEBKIT_NATIVE_WINDOW_NONE: c_int = 0;
 pub const ZEBKIT_NATIVE_WINDOW_X11: c_int = 1;
 pub const ZEBKIT_NATIVE_WINDOW_WIN32: c_int = 2;
 pub const ZEBKIT_NATIVE_WINDOW_APPKIT: c_int = 3;
+
+// ---- Unified high-performance embedding: <zebkit/embed.h> ------------------
+
+pub type zebkit_embed_mode = c_int;
+pub const ZEBKIT_EMBED_NONE: zebkit_embed_mode = 0;
+pub const ZEBKIT_EMBED_FRAME: zebkit_embed_mode = 1;
+pub const ZEBKIT_EMBED_UNDERLAY: zebkit_embed_mode = 2;
+pub const ZEBKIT_EMBED_OVERLAY: zebkit_embed_mode = 3;
+pub const ZEBKIT_EMBED_NATIVE: zebkit_embed_mode = 4;
+pub const ZEBKIT_EMBED_SURFACE: zebkit_embed_mode = 5;
+
+pub const ZEBKIT_EMBED_CAP_SUPPORTED: u32 = 1 << 0;
+pub const ZEBKIT_EMBED_CAP_REPARENT: u32 = 1 << 1;
+pub const ZEBKIT_EMBED_CAP_DOM_COMPOSITING: u32 = 1 << 2;
+pub const ZEBKIT_EMBED_CAP_CLIP_ROUNDED: u32 = 1 << 3;
+pub const ZEBKIT_EMBED_CAP_ZERO_COPY_GPU: u32 = 1 << 4;
+
+pub const ZEBKIT_EMBED_LAYOUT_BOUNDS: u32 = 1 << 0;
+pub const ZEBKIT_EMBED_LAYOUT_CLIP: u32 = 1 << 1;
+pub const ZEBKIT_EMBED_LAYOUT_CORNER_RADII: u32 = 1 << 2;
+pub const ZEBKIT_EMBED_LAYOUT_VISIBLE: u32 = 1 << 3;
+pub const ZEBKIT_EMBED_LAYOUT_Z_INDEX: u32 = 1 << 4;
+pub const ZEBKIT_EMBED_LAYOUT_SCALE: u32 = 1 << 5;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zebkit_embed_layout {
+    pub struct_size: u32,
+    pub mask: u32,
+    pub bounds: zebkit_rect,
+    pub clip: zebkit_rect,
+    pub corner_radii: [f32; 4],
+    pub visible: bool,
+    pub z_index: i32,
+    pub scale: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct zebkit_embed_target {
+    pub struct_size: u32,
+    pub mode: zebkit_embed_mode,
+    pub parent: *mut zebkit_view,
+    pub frame_name: *const c_char,
+    pub native_parent: usize,
+    pub initial: zebkit_embed_layout,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct zebkit_embed_state {
+    pub struct_size: u32,
+    pub mode: zebkit_embed_mode,
+    pub attached: bool,
+    pub ready: bool,
+    pub capabilities: u32,
+}
+
+pub type zebkit_embed_ready_fn =
+    unsafe extern "C" fn(view: *mut zebkit_view, ok: bool, error: *const c_char, user_data: *mut c_void);
+
+extern "C" {
+    pub fn zebkit_embed_capabilities(mode: zebkit_embed_mode) -> u32;
+    pub fn zebkit_embed_attach(
+        view: *mut zebkit_view,
+        target: *const zebkit_embed_target,
+        on_ready: Option<zebkit_embed_ready_fn>,
+        user_data: *mut c_void,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_detach(
+        view: *mut zebkit_view,
+        restore_window: bool,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_update(
+        view: *mut zebkit_view,
+        layout: *const zebkit_embed_layout,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_set_hit_exclusions(
+        parent: *mut zebkit_view,
+        rects: *const zebkit_rect,
+        count: usize,
+        error: *mut *mut c_char,
+    ) -> bool;
+    pub fn zebkit_embed_begin_batch(parent: *mut zebkit_view);
+    pub fn zebkit_embed_end_batch(parent: *mut zebkit_view);
+    pub fn zebkit_embed_get_state(view: *mut zebkit_view, out: *mut zebkit_embed_state) -> bool;
+}

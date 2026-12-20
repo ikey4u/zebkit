@@ -13,6 +13,7 @@
 #include "base/memory/raw_ptr.h"
 #include "base/synchronization/lock.h"
 #include "base/run_loop.h"
+#include "base/time/time.h"
 #include "build/build_config.h"
 #include "components/memory_system/memory_system.h"
 #include "content/public/app/content_main_delegate.h"
@@ -27,6 +28,10 @@
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
 
+#if BUILDFLAG(IS_MAC) && defined(__OBJC__)
+#import <AppKit/AppKit.h>
+#endif
+
 namespace base {
 class FilePath;
 }
@@ -36,7 +41,12 @@ struct ContentMainParams;
 class BrowserMainRunner;
 class BrowserContext;
 class RenderFrame;
+class RenderFrameHost;
 class WebContents;
+}
+
+namespace blink {
+class AssociatedInterfaceRegistry;
 }
 
 namespace performance_manager {
@@ -47,6 +57,21 @@ class PerformanceManagerLifetime;
 struct zebkit_context {
   std::unique_ptr<zebkit::Profile> profile;
 };
+
+namespace input {
+struct NativeWebKeyboardEvent;
+}
+
+namespace views {
+class DialogDelegate;
+class Widget;
+}
+
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+namespace ui {
+class LinuxUiDelegate;
+}
+#endif
 
 namespace zebkit {
 
@@ -129,6 +154,12 @@ void InstallChromeObject(content::RenderFrame* render_frame);
 // The frame's media elements for captures (media_capture_renderer.cc).
 void InstallMediaCaptureAgent(content::RenderFrame* render_frame);
 
+// Printing to PDF in the frame (print.cc): the renderer's helper, and the
+// browser's end of it among the frame's associated interfaces.
+void InstallPrintAgent(content::RenderFrame* render_frame);
+void AddPrintBinder(content::RenderFrameHost& render_frame_host,
+                    blink::AssociatedInterfaceRegistry& associated_registry);
+
 class RendererClient : public content::ContentRendererClient {
  public:
   void RenderThreadStarted() override;
@@ -186,9 +217,6 @@ class BrowserClient : public content::ContentBrowserClient {
       std::optional<int64_t> navigation_id) override;
   bool HasCustomSchemeHandler(content::BrowserContext* browser_context,
                               const std::string& scheme) override;
-  bool AreIsolatedWebAppsEnabled(content::BrowserContext* browser_context) override;
-  bool ShouldUrlUseApplicationIsolationLevel(content::BrowserContext* browser_context,
-                                             const GURL& url) override;
   device::GeolocationSystemPermissionManager*
   GetGeolocationSystemPermissionManager() override;
   std::string GetDefaultDownloadName() override;
@@ -205,6 +233,10 @@ class BrowserClient : public content::ContentBrowserClient {
   void RegisterBrowserInterfaceBindersForFrame(
       content::RenderFrameHost* render_frame_host,
       mojo::BinderMapWithContext<content::RenderFrameHost*>* map) override;
+  void RegisterBrowserInterfaceBindersForServiceWorker(
+      content::BrowserContext* browser_context,
+      const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+      mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>* map) override;
   void OpenURL(content::SiteInstance* site_instance,
                const content::OpenURLParams& params,
                base::OnceCallback<void(content::WebContents*)> callback) override;
@@ -226,6 +258,8 @@ class BrowserClient : public content::ContentBrowserClient {
   std::unique_ptr<content::BrowserMainParts> CreateBrowserMainParts(
       bool is_integration_test) override;
   bool IsHandledURL(const GURL& url) override;
+  // A JavaScript library's page (library_page.cc): loopback, its fence decides.
+  network::mojom::IPAddressSpace DetermineAddressSpaceFromURL(const GURL& url) override;
   void CreateThrottlesForNavigation(content::NavigationThrottleRegistry& registry) override;
   void CreateThrottlesForCommitWithoutUrlLoader(content::NavigationThrottleRegistry& registry) override;
   std::vector<std::unique_ptr<content::CommitDeferringCondition>>
@@ -352,6 +386,9 @@ class BrowserClient : public content::ContentBrowserClient {
   void RegisterAssociatedInterfaceBindersForRenderFrameHost(
       content::RenderFrameHost& render_frame_host,
       blink::AssociatedInterfaceRegistry& associated_registry) override;
+  bool IsCrossOriginSubframeAllowedToShowFilePicker(
+      content::RenderFrameHost* rfh,
+      const url::Origin& origin) override;
   bool ShouldUseSpareRenderProcessHost(
       content::BrowserContext* browser_context,
       const GURL& site_url,
@@ -390,6 +427,9 @@ class BrowserMainParts : public content::BrowserMainParts {
   std::unique_ptr<Profile> off_the_record_browser_context_;
   std::unique_ptr<performance_manager::PerformanceManagerLifetime>
       performance_manager_lifetime_;
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+  std::unique_ptr<ui::LinuxUiDelegate> x11_linux_ui_delegate_;
+#endif
 };
 
 // The directory libzebkit is in, which has the engine's data files.
@@ -415,6 +455,13 @@ void SetUpWindowsMainParams(int argc, char** argv, content::ContentMainParams* p
 #endif
 
 #if BUILDFLAG(IS_MAC)
+#ifdef __OBJC__
+bool CanMacWindowHostSheet(NSWindow* window);
+base::OnceClosure PresentMacAlert(
+    NSAlert* alert,
+    NSWindow* parent,
+    base::OnceCallback<void(NSModalResponse)> on_end);
+#endif
 // engine_mac.mm: the framework as the bundle Chromium finds its files in;
 // the helper's sandbox; the application's menu and its place in the Dock;
 // the views delegate; views without windows.
@@ -430,6 +477,18 @@ void RegisterApplication();
 void HookHostAccessibility(bool on);
 // The resource pack in the framework.
 base::FilePath ResourcePackPath();
+// Dispatches unhandled macOS editing/menu shortcuts from the page's window.
+bool DispatchUnhandledMacKey(content::WebContents* source,
+                             const input::NativeWebKeyboardEvent& event);
+#endif
+
+#if !BUILDFLAG(IS_MAC)
+// Owners and creation for Views dialogs across standalone and embedded views.
+void SetNativeEmbeddedDialogOwner(views::Widget* dialog_widget,
+                                  content::WebContents* contents);
+views::Widget* CreateDialogWidgetForContents(
+    content::WebContents* contents,
+    std::unique_ptr<views::DialogDelegate> delegate);
 #endif
 
 // The browser context views are created in.
@@ -441,13 +500,35 @@ content::BrowserContext* ProfileOf(zebkit_context* context);
 void ConfigureContext(content::BrowserContext* profile);
 // A closed context's profile, deleted when nothing uses it (view.cc), and what the
 // engine keeps of it: automation's, the cookie setting's, the worker policy's.
-void DestroyProfileWhenUnused(Profile* profile, int tries);
+void DestroyProfileWhenUnused(Profile* profile);
+// At the engine's end: the closed profiles still waiting for their processes.
+void DestroyClosedProfiles();
+// To the engine thread from any thread (zebkit_post_task()); false when the
+// engine has no loop, before it starts or once it stops.
+bool PostEngineTask(base::OnceClosure task, base::TimeDelta delay);
+// A script (zebkit_script, script.cc) left an error uncaught: thrown from one
+// of its callbacks or a promise rejected with no handler. zebkit_main()
+// returns 1 then, as zebkit-js exits.
+void NoteUncaughtScriptError();
+
+// The C API's one rule (zebkit.h, "Threads"): a function is for the engine's
+// thread and a view that has not closed; called otherwise it does nothing and
+// returns its failure value (false, NULL), never touching @view.
+bool CurrentlyOnEngineThread();
+bool LiveView(const zebkit_view* view);
+// That rule at the top of a C API function: returns the failure value given.
+#define ZEBKIT_LIVE_VIEW_OR_RETURN(view, ...) \
+  do {                                         \
+    if (!zebkit::LiveView(view))               \
+      return __VA_ARGS__;                      \
+  } while (0)
 void ForgetAutomationContext(content::BrowserContext* profile);
 void ForgetContextCookies(content::BrowserContext* profile);
 void ForgetWorkerPolicy(content::BrowserContext* profile);
 
 // CDP (cdp.cc).
 unsigned CdpListen(const std::string& address, unsigned port, std::string* error);
+void CdpListenAsync(const std::string& address, unsigned port, zebkit_cdp_listen_func func, void* data);
 unsigned CdpPort();
 std::string CdpUrl();
 void CdpStop();
@@ -455,13 +536,16 @@ void CdpStop();
 // Starts CDP if the command line asks for it, as Chrome's switches do.
 void StartCdpFromCommandLine();
 
-// zebkit_view_new_in(), of a kind (window.h).
+// zebkit_view_new_in(), of a kind (window.h). NULL, with the reason in @error
+// when given, off the engine's thread, for a closed context, or while the
+// engine stops.
 zebkit_view* NewView(zebkit_context* context,
                      const char* url,
                      int width,
                      int height,
                      Window::Kind kind,
-                     const WindowOptions* options = nullptr);
+                     const WindowOptions* options = nullptr,
+                     std::string* error = nullptr);
 // Nobody sees the page's window: an off-screen view, or all under --headless.
 // What a window would show is then answered without one.
 bool HasNoDisplay(content::WebContents* contents);
@@ -477,7 +561,40 @@ void SetWindowSizeLimits(Window* window,
 bool AttachView(zebkit_view* view, zebkit_view* parent, const gfx::Rect& bounds);
 void SetAttachedBounds(zebkit_view* view, const gfx::Rect& bounds);
 void SetAttachedVisible(zebkit_view* view, bool visible);
-void DetachView(zebkit_view* view);
+// Out of the parent's window; @restore puts the page back in its own window
+// and shows that (Linux, Windows; macOS moves the page itself, see there).
+void DetachView(zebkit_view* view, bool restore = true);
+// The views attached to @parent close with it (posted).
+void CloseViewsAttachedTo(zebkit_view* parent);
+// Whether @window currently has any view attached underneath its page
+// (attachedOrder == "below"), requiring a transparent WebContents layer.
+bool HasAttachedBelowWindow(const Window* window);
+// Restacks an already-attached view when its attachedOrder option changes.
+void UpdateAttachedOrder(zebkit_view* view);
+// Hardware clip rect (relative to attached view; empty clears), rounded
+// corner radii (TL, TR, BR, BL in DIPs), and sibling z-index for attached
+// views (<zebkit/embed.h>).
+bool SetAttachedClip(zebkit_view* view, const gfx::Rect& clip);
+bool SetAttachedCornerRadii(zebkit_view* view,
+                            float tl,
+                            float tr,
+                            float br,
+                            float bl);
+bool SetAttachedZIndex(zebkit_view* view, int32_t z_index);
+// Coalesces native reorder/commits across multiple attached views in @parent.
+void BeginAttachedBatch(zebkit_view* parent);
+void EndAttachedBatch(zebkit_view* parent);
+void ForgetAttachedBatch(const zebkit_view* parent);
+// True when @view is currently attached inside another view as an underlay.
+bool IsAttachedViewBelow(const zebkit_view* view);
+// Cleans up embed.cc tracking state when a view is destroyed or superseded.
+void ForgetEmbedView(const zebkit_view* view);
+bool CancelPendingFrameEmbed(zebkit_view* view, const char* reason);
+#if BUILDFLAG(IS_MAC)
+// Returns the topmost visible kBelow attached guest NSView covering
+// @point_in_content (unless occluded by @parent_window's overlayRegions).
+gfx::NativeView UnderlayGuestAt(Window* parent_window, const gfx::Point& point_in_content);
+#endif
 
 // The same in a window of the application's (attach.cc; engine_mac.mm). The
 // others are false when the view is not in one, and leave it to their callers.
@@ -489,8 +606,8 @@ bool SetAttachedNativeBounds(zebkit_view* view, const gfx::Rect& bounds);
 bool SetAttachedNativeSize(zebkit_view* view, const gfx::Size& size);
 bool SetAttachedNativeVisible(zebkit_view* view, bool visible);
 bool FocusAttachedNative(zebkit_view* view);
-// To its own window again.
-bool DetachViewNative(zebkit_view* view);
+// To its own window again (shown only when @restore is true).
+bool DetachViewNative(zebkit_view* view, bool restore = true);
 // Borrowed containing system window, including a native parent after attach.
 zebkit_native_window NativeWindowForView(zebkit_view* view);
 // Its handle for the system's portals ("x11:..." or "wayland:..."), or "" when

@@ -4,6 +4,9 @@
 // - Page.printToPDF, as headless Chrome serves it (print.cc), its stream
 //   included (transferMode ReturnAsStream, read with IO.read);
 // - Zebkit.media*, a page's media list and captures (media_capture.cc);
+// - Zebkit.find, stopFinding, getFindResult: find in page (find.cc);
+// - Zebkit.setDownloadEvents: how downloads end, in detail
+//   (download_hooks.cc);
 // - which clients are attached to each page, so that a page's dialogs wait
 //   for a CDP client that may answer them (dialog.cc), as in headless
 //   Chrome, rather than being dismissed;
@@ -35,6 +38,7 @@
 #include "content/public/browser/devtools_agent_host_client_channel.h"
 #include "content/public/browser/devtools_manager_delegate.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/zebkit_hang_monitor.h"
 #include "zebkit/engine/window.h"
 #include "third_party/inspector_protocol/crdtp/dispatch.h"
 #include "third_party/inspector_protocol/crdtp/json.h"
@@ -107,6 +111,9 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
       TargetType target_type,
       bool new_window) override {
     Window* window = Window::Create(browser_context_, url, nullptr, Window::DefaultSize());
+    // None while the engine stops: CDP's callers answer that it failed.
+    if (!window || !window->web_contents())
+      return nullptr;
     return target_type == kTab
                ? content::DevToolsAgentHost::GetOrCreateForTab(window->web_contents())
                : content::DevToolsAgentHost::GetOrCreateFor(window->web_contents());
@@ -130,6 +137,8 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
   void ClientDetached(content::DevToolsAgentHostClientChannel* channel) override {
     Channels().erase(channel);
     OnMediaClientDetached(channel);
+    OnFindClientDetached(channel);
+    OnDownloadClientDetached(channel);
   }
 
   void HandleCommand(content::DevToolsAgentHostClientChannel* channel,
@@ -143,8 +152,12 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
       const std::string_view method(
           reinterpret_cast<const char*>(dispatchable.Method().data()),
           dispatchable.Method().size());
-      // Media capture (media_capture.cc).
-      if (IsMediaCommand(method)) {
+      // Media capture (media_capture.cc), find in page (find.cc), what
+      // downloads end with (download_hooks.cc).
+      const bool media = IsMediaCommand(method);
+      const bool find = !media && IsFindCommand(method);
+      const bool download = !media && !find && IsDownloadCommand(method);
+      if (media || find || download) {
         // ConvertCBORToJSON appends to what the string has.
         std::string params;
         if (dispatchable.Params().empty() ||
@@ -152,7 +165,12 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
                  .ok()) {
           params = "{}";
         }
-        HandleMediaCommand(channel, dispatchable.CallId(), method, params);
+        if (media)
+          HandleMediaCommand(channel, dispatchable.CallId(), method, params);
+        else if (find)
+          HandleFindCommand(channel, dispatchable.CallId(), method, params);
+        else
+          HandleDownloadCommand(channel, dispatchable.CallId(), method, params);
         return;
       }
     }
@@ -292,7 +310,7 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
         if (window->web_contents() == contents)
           shell = window;
       }
-      if (!shell) {
+      if (!shell || !shell->web_contents()) {
         ReplyError(channel, id, -32000, "Browser window not found");
         return true;
       }
@@ -306,7 +324,7 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
         if (known == window_id && std::ranges::contains(Window::windows(), window))
           shell = window;
       }
-      if (!shell) {
+      if (!shell || !shell->web_contents()) {
         ReplyError(channel, id, -32000, "Browser window not found");
         return true;
       }
@@ -474,6 +492,10 @@ bool HasExternalDevToolsClient(content::WebContents* contents) {
       return true;
   }
   return false;
+}
+
+void InstallHangMonitorPolicy() {
+  content::SetDebuggerAttachedForHangs(&HasExternalDevToolsClient);
 }
 
 std::unique_ptr<content::DevToolsManagerDelegate>

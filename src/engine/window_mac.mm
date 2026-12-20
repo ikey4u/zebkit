@@ -13,17 +13,61 @@
 #import "base/apple/foundation_util.h"
 #include "base/check_op.h"
 #include "base/containers/flat_map.h"
+#include "base/functional/bind.h"
 #include "base/memory/raw_ptr.h"
 #include "base/no_destructor.h"
 #include "base/strings/sys_string_conversions.h"
+#include "base/task/single_thread_task_runner.h"
+#include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host_view.h"
 #include "content/public/browser/web_contents.h"
 #include "ui/display/screen.h"
 #include "ui/gfx/native_ui_types.h"
 #include "skia/ext/skia_utils_mac.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/zebkit.h"
 #include "zebkit/engine/window.h"
 #include "zebkit/engine/window_options.h"
+
+// Content view that routes mouse/scroll/hover hit-tests through transparent
+// holes in the parent UI page straight to attached-below guest views.
+@interface ZebkitContentView : NSView
+@property(nonatomic) zebkit::Window* owner;
+@end
+
+@implementation ZebkitContentView
+@synthesize owner = _owner;
+
+- (NSView*)hitTest:(NSPoint)point {
+  if (self.hidden || !NSPointInRect(point, self.frame))
+    return nil;
+  NSView* hit = [super hitTest:point];
+  if (!hit)
+    return nil;
+  if (_owner && zebkit::HasAttachedBelowWindow(_owner)) {
+    NSView* parent_page = _owner->web_contents()
+                              ? _owner->web_contents()->GetNativeView().GetNativeNSView()
+                              : nil;
+    // Allow kAbove overlays and host controls above parent_page to handle hits
+    // before routing transparent holes through to attached-below guest views.
+    if (hit == self || (parent_page && [hit isDescendantOf:parent_page])) {
+      NSView* origin_view = parent_page ? parent_page : self;
+      NSPoint local = [origin_view convertPoint:point fromView:self.superview];
+      const gfx::Point dip(
+          static_cast<int>(local.x),
+          static_cast<int>(origin_view.isFlipped ? local.y : NSHeight(origin_view.bounds) - local.y));
+      if (NSView* guest = zebkit::UnderlayGuestAt(_owner, dip).GetNativeNSView()) {
+        NSPoint in_guest_super = guest.superview
+                                     ? [guest.superview convertPoint:point fromView:self.superview]
+                                     : local;
+        if (NSView* guest_hit = [guest hitTest:in_guest_super])
+          return guest_hit;
+      }
+    }
+  }
+  return hit;
+}
+@end
 
 // A window that is dragged from where the page's or the application's drag
 // regions say (<zebkit/window.h>): a press there is the system's drag, with
@@ -47,7 +91,8 @@
 }
 
 - (void)sendEvent:(NSEvent*)event {
-  if (event.type == NSEventTypeLeftMouseDown && [self inDragRegion:event]) {
+  if (_owner && _owner->options().movable &&
+      event.type == NSEventTypeLeftMouseDown && [self inDragRegion:event]) {
     if (event.clickCount == 2) {
       NSString* action = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleActionOnDoubleClick"];
       if ([action isEqualToString:@"Minimize"])
@@ -76,6 +121,12 @@
 @implementation ZebkitWindowDelegate {
   raw_ptr<zebkit::Window> _owner;
   NSWindow* __strong _window;
+  // The unified toolbar that makes an "overlay" title bar taller, put aside
+  // in fullscreen: there the system shows a toolbar as an opaque band above
+  // the content and pushes the page down by its height, a blank strip at the
+  // top of the screen. Without it the page fills the screen and the title
+  // bar, with its buttons, slides in with the menu bar.
+  NSToolbar* __strong _fullscreenToolbar;
 }
 
 @synthesize window = _window;
@@ -88,8 +139,57 @@
 - (void)windowDidMove:(NSNotification*)notification { [self changed]; }
 - (void)windowDidMiniaturize:(NSNotification*)notification { [self changed]; }
 - (void)windowDidDeminiaturize:(NSNotification*)notification { [self changed]; }
+- (void)stashToolbarForFullScreen {
+  if (_window.toolbar && (_window.styleMask & NSWindowStyleMaskFullSizeContentView)) {
+    _fullscreenToolbar = _window.toolbar;
+    _window.toolbar = nil;
+  }
+}
+- (void)restoreToolbarFromFullScreen {
+  if (_fullscreenToolbar) {
+    _window.toolbar = _fullscreenToolbar;
+    _fullscreenToolbar = nil;
+  }
+}
+- (void)windowWillEnterFullScreen:(NSNotification*)notification {
+  [self stashToolbarForFullScreen];
+}
 - (void)windowDidEnterFullScreen:(NSNotification*)notification { [self changed]; }
-- (void)windowDidExitFullScreen:(NSNotification*)notification { [self changed]; }
+- (void)windowWillExitFullScreen:(NSNotification*)notification {
+  [self restoreToolbarFromFullScreen];
+}
+- (void)windowDidFailToEnterFullScreen:(NSWindow*)window {
+  [self restoreToolbarFromFullScreen];
+}
+- (void)windowDidFailToExitFullScreen:(NSWindow*)window {
+  [self stashToolbarForFullScreen];
+}
+- (void)windowDidExitFullScreen:(NSNotification*)notification {
+  if (_owner && _window) {
+    const zebkit::WindowOptions& options = _owner->options();
+    NSWindowStyleMask mask = _window.styleMask;
+    mask = options.closable ? mask | NSWindowStyleMaskClosable
+                            : mask & ~NSWindowStyleMaskClosable;
+    mask = options.minimizable ? mask | NSWindowStyleMaskMiniaturizable
+                               : mask & ~NSWindowStyleMaskMiniaturizable;
+    mask = options.resizable ? mask | NSWindowStyleMaskResizable
+                             : mask & ~NSWindowStyleMaskResizable;
+    if (mask != _window.styleMask)
+      _window.styleMask = mask;
+    if (options.frame == zebkit::WindowOptions::Frame::kOverlay) {
+      if (options.controls_height > 28) {
+        if (!_window.toolbar)
+          _window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"zebkit"];
+        _window.toolbarStyle = options.controls_height >= 46
+                                   ? NSWindowToolbarStyleUnified
+                                   : NSWindowToolbarStyleUnifiedCompact;
+      } else if (_window.toolbar) {
+        _window.toolbar = nil;
+      }
+    }
+  }
+  [self changed];
+}
 - (void)windowDidBecomeKey:(NSNotification*)notification { [self changed]; }
 - (void)windowDidResignKey:(NSNotification*)notification { [self changed]; }
 - (void)windowDidChangeOcclusionState:(NSNotification*)notification { [self changed]; }
@@ -112,6 +212,8 @@
   _window.delegate = nil;
   if ([_window isKindOfClass:[ZebkitNSWindow class]])
     static_cast<ZebkitNSWindow*>(_window).owner = nullptr;
+  if ([_window.contentView isKindOfClass:[ZebkitContentView class]])
+    static_cast<ZebkitContentView*>(_window.contentView).owner = nullptr;
   _window = nil;
   _owner.ClearAndDelete();
   return YES;
@@ -144,13 +246,17 @@ class NativePlatform : public WindowPlatform {
                                             backing:NSBackingStoreBuffered
                                               defer:NO];
     ns_window.owner = window;
+    ZebkitContentView* content_view = [[ZebkitContentView alloc] initWithFrame:content_rect];
+    content_view.wantsLayer = YES;
+    content_view.owner = window;
+    ns_window.contentView = content_view;
     ns_window.title = @"";
     if (custom) {
       ns_window.titlebarAppearsTransparent = YES;
       ns_window.titleVisibility = NSWindowTitleHidden;
       // A taller title bar as the system makes one, its buttons placed by it:
-      // the unified toolbar styles.
-      if (options.controls_height > 28) {
+      // the unified toolbar styles (for overlay windows only).
+      if (options.frame == WindowOptions::Frame::kOverlay && options.controls_height > 28) {
         ns_window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"zebkit"];
         ns_window.toolbarStyle = options.controls_height >= 46 ? NSWindowToolbarStyleUnified
                                                                : NSWindowToolbarStyleUnifiedCompact;
@@ -160,10 +266,8 @@ class NativePlatform : public WindowPlatform {
           [ns_window standardWindowButton:kind].hidden = YES;
       }
     }
-    // The smallest it may be without the view bindings wrecked; in window
-    // coordinates. zebkit_view_set_size_limits() has another.
-    ns_window.contentMinSize =
-        [ns_window.contentView convertSize:NSMakeSize(400, 300) toView:nil];
+    // No minimum of the engine's, as on the other systems:
+    // zebkit_view_set_size_limits() and minWidth/minHeight give one.
     ns_window.collectionBehavior |= NSWindowCollectionBehaviorFullScreenPrimary;
     // The delegate cleans up rather than the window as it closes, from the
     // autorelease pool, so that the Window is not on the stack during it (a
@@ -181,6 +285,8 @@ class NativePlatform : public WindowPlatform {
   }
 
   void SetContents(Window* window) override {
+    if (!window->web_contents())
+      return;
     NSView* web_view = window->web_contents()->GetNativeView().GetNativeNSView();
     web_view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     NSWindow* ns_window = windows_[window].window;
@@ -190,6 +296,24 @@ class NativePlatform : public WindowPlatform {
     if (window->options().show)
       [ns_window makeKeyAndOrderFront:nil];
     window->PlatformChanged();
+  }
+
+  void MainFrameCreated(Window* window) override {
+    if (!window || !window->web_contents())
+      return;
+    content::RenderWidgetHostView* view =
+        window->web_contents()->GetRenderWidgetHostView();
+    if (!view)
+      return;
+    if (HasAttachedBelowWindow(window)) {
+      window->web_contents()->SetPageBaseBackgroundColor(SK_ColorTRANSPARENT);
+      view->SetBackgroundColor(SK_ColorTRANSPARENT);
+    } else if (window->options().background) {
+      const SkColor bg = *window->options().background;
+      window->web_contents()->SetPageBaseBackgroundColor(bg);
+      view->SetBackgroundColor(
+          SkColorGetA(bg) == SK_AlphaOPAQUE ? bg : SK_ColorTRANSPARENT);
+    }
   }
 
   void ResizeContents(Window* window, const gfx::Size& content_size) override {
@@ -206,36 +330,125 @@ class NativePlatform : public WindowPlatform {
     return gfx::NativeWindow(windows_[window].window);
   }
 
-  void CleanUp(Window* window) override { windows_.erase(window); }
+  void CleanUp(Window* window) override {
+    windows_.erase(window);
+    attention_.erase(window);
+  }
 
   bool Destroy(Window* window) override {
-    [windows_[window].window performClose:nil];
-    return true;  // performClose: destroys the Window.
+    auto it = windows_.find(window);
+    if (it == windows_.end())
+      return false;
+    ZebkitWindowDelegate* delegate = it->second;
+    NSWindow* ns_window = delegate.window;
+    if (!ns_window)
+      return false;
+    // Not performClose:, which only beeps when a sheet (a file panel, a
+    // dialog) is attached, and leaves the Window: its sheets ended, then
+    // what the close button does, which destroys the Window.
+    // A few passes, for sheets on sheets: one that does not end (its owner
+    // refuses) does not hold the close up for ever.
+    for (int pass = 0; pass < 8; ++pass) {
+      NSWindow* sheet = ns_window.attachedSheet;
+      if (!sheet)
+        break;
+      [ns_window endSheet:sheet];
+    }
+    [delegate windowShouldClose:ns_window];
+    [ns_window close];
+    return true;
   }
 
   void Activate(Window* window) override {
+    if (window->is_attached_as_inner()) {
+      content::WebContents* inner = window->web_contents();
+      content::WebContents* outer =
+          inner ? inner->GetOutermostWebContents() : nullptr;
+      const bool outer_was_focused =
+          outer && outer->GetRenderWidgetHostView() &&
+          outer->GetRenderWidgetHostView()->HasFocus();
+      if (NSWindow* outer_win =
+              outer ? outer->GetTopLevelNativeWindow().GetNativeNSWindow()
+                    : nil) {
+        [outer_win makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+      }
+      if (inner) {
+        inner->Focus();
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(
+                           [](base::WeakPtr<content::WebContents> target) {
+                             if (target && !target->ContainsOrIsFocusedWebContents())
+                               target->Focus();
+                           },
+                           inner->GetWeakPtr()));
+        if (!outer_was_focused && outer && outer->GetPrimaryMainFrame()) {
+          outer->GetPrimaryMainFrame()->InsertVisualStateCallback(base::BindOnce(
+              [](base::WeakPtr<content::WebContents> target, bool /*success*/) {
+                if (target && !target->ContainsOrIsFocusedWebContents())
+                  target->Focus();
+              },
+              inner->GetWeakPtr()));
+        }
+      }
+      return;
+    }
+    NSView* page = window->web_contents()
+                       ? window->web_contents()->GetNativeView().GetNativeNSView()
+                       : nil;
+    NSWindow* own_window =
+        windows_.contains(window) ? windows_[window].window : nil;
+    NSWindow* host_window = page ? page.window : nil;
+    if (host_window && host_window != own_window) {
+      [host_window makeKeyAndOrderFront:nil];
+      [host_window makeFirstResponder:page];
+      [NSApp activateIgnoringOtherApps:YES];
+      window->web_contents()->Focus();
+      return;
+    }
     // This focuses the main frame's widget in the window, but does not make
     // the window itself active.
-    window->web_contents()->Focus();
+    if (window->web_contents())
+      window->web_contents()->Focus();
     // The active window of the application, and with an active application the
     // window's widgets are active.
-    [windows_[window].window makeKeyAndOrderFront:nil];
+    if (own_window)
+      [own_window makeKeyAndOrderFront:nil];
     // The application active, so that focus can move between windows and the
     // page gets focus and blur events.
     [NSApp activateIgnoringOtherApps:YES];
   }
 
+  void DetachContentsForInnerAttach(Window* window) override {
+    auto it = windows_.find(window);
+    if (it == windows_.end())
+      return;
+    NSWindow* ns_window = it->second.window;
+    if (window->web_contents()) {
+      NSView* page = window->web_contents()->GetNativeView().GetNativeNSView();
+      if (page && page.superview)
+        [page removeFromSuperview];
+    }
+    if (ns_window)
+      [ns_window orderOut:nil];
+  }
+
   void SetSizeLimits(Window* window,
                      const gfx::Size& minimum,
                      bool resizable) override {
-    NSWindow* ns_window = windows_[window].window;
+    NSWindow* ns_window = windows_.contains(window) ? windows_[window].window : nil;
     if (!ns_window)
       return;
     ns_window.contentMinSize = NSMakeSize(minimum.width(), minimum.height());
-    if (resizable)
-      ns_window.styleMask |= NSWindowStyleMaskResizable;
-    else
-      ns_window.styleMask &= ~NSWindowStyleMaskResizable;
+    if (!(ns_window.styleMask & NSWindowStyleMaskFullScreen)) {
+      if (resizable)
+        ns_window.styleMask |= NSWindowStyleMaskResizable;
+      else
+        ns_window.styleMask &= ~NSWindowStyleMaskResizable;
+    }
+    // The zoom button follows resizable and maximizable together.
+    [ns_window standardWindowButton:NSWindowZoomButton].enabled =
+        resizable && window->options().maximizable;
   }
 
   WindowCapabilities Capabilities(Window* window) override {
@@ -246,6 +459,18 @@ class NativePlatform : public WindowPlatform {
     capabilities.actions = true;
     capabilities.controls_drawn_by_engine = false;
     capabilities.controls_height = true;
+    capabilities.appearance = true;
+    capabilities.always_on_top = true;
+    capabilities.opacity = true;
+    capabilities.buttons = true;
+    capabilities.movable = true;
+    // A window has no Dock tile of its own to take away.
+    capabilities.skip_taskbar = false;
+    capabilities.visible_on_all_workspaces = true;
+    capabilities.shadow = true;
+    capabilities.on_top_levels = true;
+    capabilities.aspect_ratio = true;
+    capabilities.content_protection = true;
     return capabilities;
   }
 
@@ -261,6 +486,7 @@ class NativePlatform : public WindowPlatform {
                                               : WindowGeometry::State::kNormal;
     geometry.visible = ns_window.visible;
     geometry.focused = ns_window.keyWindow;
+    geometry.always_on_top = ns_window.level > NSNormalWindowLevel;
     const NSRect frame = ns_window.frame;
     const CGFloat top = NSMaxY(NSScreen.screens.firstObject.frame);
     geometry.bounds = gfx::Rect(NSMinX(frame), top - NSMaxY(frame), NSWidth(frame), NSHeight(frame));
@@ -324,6 +550,18 @@ class NativePlatform : public WindowPlatform {
           [ns_window toggleFullScreen:nil];
         break;
       case WindowAction::kClose: break;  // zebkit_view_request_close(), in window_api.cc.
+      case WindowAction::kCenter: [ns_window center]; break;
+      case WindowAction::kRequestAttention:
+        // The Dock's icon bounces once (until the application is active).
+        if (!NSApp.active)
+          attention_[window] = [NSApp requestUserAttention:NSInformationalRequest];
+        break;
+      case WindowAction::kCancelAttention:
+        if (auto found = attention_.find(window); found != attention_.end()) {
+          [NSApp cancelUserAttentionRequest:found->second];
+          attention_.erase(found);
+        }
+        break;
     }
     // The outcome comes as the delegate's notifications; miniaturize: and the
     // like may tell nothing when nothing changes.
@@ -336,7 +574,7 @@ class NativePlatform : public WindowPlatform {
     if (!ns_window)
       return;
     ApplyOptions(window, ns_window);
-    if (window->options().position)
+    if (window->options().position && window->options().position_specified)
       [ns_window setFrameTopLeftPoint:ScreenPoint(*window->options().position)];
   }
 
@@ -357,10 +595,43 @@ class NativePlatform : public WindowPlatform {
   // What can change while the window is open: its colour and its look.
   static void ApplyOptions(Window* window, NSWindow* ns_window) {
     const WindowOptions& options = window->options();
+    content::WebContents* contents = window->web_contents();
+    content::RenderWidgetHostView* rwhv =
+        contents ? contents->GetRenderWidgetHostView() : nullptr;
+    const bool has_below = HasAttachedBelowWindow(window);
     if (options.background) {
       ns_window.backgroundColor = skia::SkColorToSRGBNSColor(*options.background);
-      if (content::RenderWidgetHostView* view = window->web_contents()->GetRenderWidgetHostView())
-        view->SetBackgroundColor(*options.background);
+      if (contents) {
+        contents->SetPageBaseBackgroundColor(
+            has_below ? SK_ColorTRANSPARENT : *options.background);
+      }
+      if (rwhv) {
+        const SkColor safe = SkColorGetA(*options.background) == SK_AlphaOPAQUE
+                                 ? *options.background
+                                 : SK_ColorTRANSPARENT;
+        rwhv->SetBackgroundColor(has_below ? SK_ColorTRANSPARENT : safe);
+      }
+    } else {
+      // null: the system's colour again, as on views.
+      ns_window.backgroundColor = NSColor.windowBackgroundColor;
+      if (contents) {
+        contents->SetPageBaseBackgroundColor(
+            has_below ? std::optional<SkColor>(SK_ColorTRANSPARENT) : std::nullopt);
+      }
+      if (rwhv)
+        rwhv->SetBackgroundColor(has_below ? SK_ColorTRANSPARENT : SK_ColorWHITE);
+    }
+    if (options.frame == WindowOptions::Frame::kOverlay &&
+        !(ns_window.styleMask & NSWindowStyleMaskFullScreen)) {
+      if (options.controls_height > 28) {
+        if (!ns_window.toolbar)
+          ns_window.toolbar = [[NSToolbar alloc] initWithIdentifier:@"zebkit"];
+        ns_window.toolbarStyle = options.controls_height >= 46
+                                     ? NSWindowToolbarStyleUnified
+                                     : NSWindowToolbarStyleUnifiedCompact;
+      } else if (ns_window.toolbar) {
+        ns_window.toolbar = nil;
+      }
     }
     switch (options.appearance) {
       case WindowOptions::Appearance::kSystem: ns_window.appearance = nil; break;
@@ -371,9 +642,55 @@ class NativePlatform : public WindowPlatform {
         ns_window.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         break;
     }
+    // Above the other windows (every application's) while pinned: a floating
+    // panel's level, as Electron's alwaysOnTop.
+    NSWindowLevel level = NSNormalWindowLevel;
+    if (options.always_on_top) {
+      switch (options.on_top_level) {
+        case WindowOptions::OnTopLevel::kFloating: level = NSFloatingWindowLevel; break;
+        case WindowOptions::OnTopLevel::kStatus: level = NSStatusWindowLevel; break;
+        case WindowOptions::OnTopLevel::kScreenSaver: level = NSScreenSaverWindowLevel; break;
+      }
+    }
+    if (ns_window.level != level)
+      ns_window.level = level;
+    ns_window.alphaValue = options.opacity;
+    // The content's proportions while resizing; none: any size again.
+    if (options.aspect_ratio > 0)
+      ns_window.contentAspectRatio = NSMakeSize(options.aspect_ratio, 1);
+    else
+      ns_window.contentResizeIncrements = NSMakeSize(1, 1);
+    // Out of screenshots, screen recording and sharing.
+    ns_window.sharingType = options.content_protection ? NSWindowSharingNone : NSWindowSharingReadOnly;
+    ns_window.hasShadow = options.shadow;
+    ns_window.movable = options.movable;
+    // 0 in a dimension: no limit in it.
+    ns_window.contentMaxSize =
+        NSMakeSize(options.maximum.width() ? options.maximum.width() : CGFLOAT_MAX,
+                   options.maximum.height() ? options.maximum.height() : CGFLOAT_MAX);
+    // The buttons: close and minimize are the style's (Cmd-W and Cmd-M then
+    // refuse too); zoom is a button's state, as it also means resizable.
+    NSWindowStyleMask mask = ns_window.styleMask;
+    mask = options.closable ? mask | NSWindowStyleMaskClosable : mask & ~NSWindowStyleMaskClosable;
+    mask = options.minimizable ? mask | NSWindowStyleMaskMiniaturizable
+                               : mask & ~NSWindowStyleMaskMiniaturizable;
+    if (!(mask & NSWindowStyleMaskFullScreen) && mask != ns_window.styleMask)
+      ns_window.styleMask = mask;
+    [ns_window standardWindowButton:NSWindowZoomButton].enabled =
+        options.resizable && options.maximizable;
+    NSWindowCollectionBehavior behavior = ns_window.collectionBehavior;
+    behavior &= ~(NSWindowCollectionBehaviorFullScreenPrimary | NSWindowCollectionBehaviorFullScreenNone |
+                  NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorMoveToActiveSpace);
+    behavior |= options.fullscreenable ? NSWindowCollectionBehaviorFullScreenPrimary
+                                       : NSWindowCollectionBehaviorFullScreenNone;
+    if (options.visible_on_all_workspaces)
+      behavior |= NSWindowCollectionBehaviorCanJoinAllSpaces;
+    ns_window.collectionBehavior = behavior;
   }
 
   base::flat_map<Window*, ZebkitWindowDelegate*> windows_;
+  // Attention asked of the Dock, by window, until cancelled.
+  base::flat_map<Window*, NSInteger> attention_;
 };
 
 class NoWindowPlatform : public WindowPlatform {

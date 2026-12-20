@@ -11,11 +11,16 @@
 
 #include "base/memory/ref_counted.h"
 #include "base/memory/weak_ptr.h"
+#include "build/build_config.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/file_select_listener.h"
 #include "net/base/directory_lister.h"
 #include "third_party/blink/public/mojom/choosers/file_chooser.mojom-forward.h"
 #include "ui/shell_dialogs/select_file_dialog.h"
+
+#if BUILDFLAG(IS_WIN)
+#include "base/win/windows_types.h"
+#endif
 
 namespace content {
 class RenderFrameHost;
@@ -30,13 +35,9 @@ struct SelectedFileInfo;
 namespace zebkit {
 
 
-// This class handles file-selection requests coming from renderer processes.
-// It implements both the initialisation and listener functions for
-// file-selection dialogs.
-//
-// Since FileSelectHelper listens to observations of a widget, it needs to
-// live on and be destroyed on the UI thread. References to
-// FileSelectHelper may be passed on to other threads.
+// A page's file chooser, and a folder dropped on an <input webkitdirectory>
+// listed: the system's dialog or the listing, then the page's answer. It
+// lives on the UI thread, kept alive by itself until the answer.
 class FileSelectHelper
     : public base::RefCountedThreadSafe<FileSelectHelper,
                                         BrowserThread::DeleteOnUIThread>,
@@ -96,6 +97,9 @@ class FileSelectHelper
   // the caller.
   void ConvertToFileChooserFileInfoList(
       const std::vector<ui::SelectedFileInfo>& files);
+#if BUILDFLAG(IS_WIN)
+  void RestoreWinDisabledRoot();
+#endif
 
   // The enumeration root directory for EnumerateDirectory() and
   // RunFileChooser with kUploadFolder.
@@ -125,6 +129,11 @@ class FileSelectHelper
   // The mode of file dialog last shown.
   blink::mojom::FileChooserParams::Mode dialog_mode_ =
       blink::mojom::FileChooserParams::Mode::kOpen;
+
+#if BUILDFLAG(IS_WIN)
+  // Top-level GA_ROOT owner disabled while a child HWND hosts a file dialog.
+  HWND win_disabled_root_ = nullptr;
+#endif
 };
 
 }  // namespace zebkit

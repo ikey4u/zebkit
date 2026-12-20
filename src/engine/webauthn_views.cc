@@ -23,6 +23,7 @@
 #include "ui/views/widget/widget.h"
 #include "ui/views/widget/widget_delegate.h"
 #include "ui/views/widget/widget_observer.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/view.h"
 #include "zebkit/engine/webauthn_ui.h"
 
@@ -54,8 +55,11 @@ class ViewsAuthenticationUI : public AuthenticationUI,
                         AuthenticationResponse response)
       : response_(std::move(response)) {
     auto* contents = content::WebContents::FromRenderFrameHost(frame);
-    context_ = contents->GetTopLevelNativeWindow();
+    contents_ = contents ? contents->GetWeakPtr() : nullptr;
     auto* view = ViewOf(contents);
+    native_embedded_ = view && ViewWindowOwner(view) == WindowOwner::kApplication;
+    context_ = native_embedded_ ? gfx::NativeWindow()
+                                : contents->GetTopLevelNativeWindow();
     // Generic headless rendering has no native desktop surface. The public
     // callback remains usable there; don't instantiate a hidden default widget.
     available_ = !host_ui && view && !view->offscreen_view_;
@@ -206,6 +210,8 @@ class ViewsAuthenticationUI : public AuthenticationUI,
     params.bounds = gfx::Rect(460, 640);
     params.delegate = delegate_.get();
     widget_->Init(std::move(params));
+    if (native_embedded_ && contents_)
+      SetNativeEmbeddedDialogOwner(widget_.get(), contents_.get());
     widget_->AddObserver(this);
     widget_->Show();
     if (pin_)
@@ -215,7 +221,9 @@ class ViewsAuthenticationUI : public AuthenticationUI,
  private:
   AuthenticationResponse response_;
   base::DictValue event_;
+  base::WeakPtr<content::WebContents> contents_;
   gfx::NativeWindow context_;
+  bool native_embedded_ = false;
   bool available_ = false;
   std::unique_ptr<views::WidgetDelegate> delegate_;
   std::unique_ptr<views::Widget> widget_;

@@ -13,29 +13,23 @@ are unavailable. Video samples are displayed frames, not a decode-all API.
 """
 import ctypes
 import json
+import threading
 import weakref
 
-from . import Error, _declare, _P, _S, _Z, _EP, _RESULT, _string
+import zebkit as _zebkit
+from . import Error, _declare, _P, _S, _Z, _EP, _retire, _require_thread, _string, post
 
 _EVENT = ctypes.CFUNCTYPE(None, _P, _S, _P, _Z, _P)
 _start = _declare('zebkit_media_tap_start', _P, _P, _S, _S, _EVENT, _P, _EP)
 _stop = _declare('zebkit_media_tap_stop', None, _P)
 _free = _declare('zebkit_media_tap_free', None, _P)
-_list = _declare('zebkit_view_media_list', None, _P, _RESULT, _P)
 _active = set()
-_pending_lists = {}
 
 
 def list_media(view, callback):
-    """Call callback(list_or_none, error_or_none) with every frame's media."""
-    @_RESULT
-    def result(_view, value, error, _data):
-        _pending_lists.pop(id(result), None)
-        callback(json.loads(value) if value else None,
-                 error.decode() if error else None)
-    handle = view._check()
-    _pending_lists[id(result)] = result
-    _list(handle, result, None)
+    """Call callback(list_or_none, error_or_none) with every frame's media:
+    View.media_list()."""
+    view.media_list(callback)
 
 
 class MediaTap:
@@ -45,11 +39,12 @@ class MediaTap:
     finalization remains asynchronous. close() suppresses subsequent events.
     """
     def __init__(self, view, media_id, callback, **options):
+        _require_thread("MediaTap()")
         self._handle = None
         if not callable(callback):
             raise TypeError('callback must be callable')
-        self._handle = None
         self._callback = callback
+        self._event = None
         self.done = None
         self.callback_error = None
         owner = weakref.ref(self)
@@ -88,14 +83,19 @@ class MediaTap:
 
     def stop(self):
         """Stop receiving samples; done follows when any file is finalized."""
+        _require_thread("MediaTap.stop()")
         if self._handle:
             _stop(self._handle)
 
     def close(self):
         """Release the handle and suppress callbacks; safe inside a callback."""
+        _require_thread("MediaTap.close()")
         handle, self._handle = getattr(self, "_handle", None), None
+        event, self._event = getattr(self, "_event", None), None
         if handle:
             _free(handle)
+        if event is not None:
+            _retire(event)
         _active.discard(self)
         self._callback = None
 
@@ -106,4 +106,28 @@ class MediaTap:
         self.close()
 
     def __del__(self):
-        self.close()
+        handle, self._handle = getattr(self, "_handle", None), None
+        event, self._event = getattr(self, "_event", None), None
+        _active.discard(self)
+        self._callback = None
+        if handle:
+            engine_thread = getattr(_zebkit, "_engine_thread", None)
+            if engine_thread is None or threading.get_ident() == engine_thread:
+                try:
+                    _free(handle)
+                except Exception:  # noqa: BLE001 - interpreter shutdown
+                    pass
+                if event is not None:
+                    try:
+                        _retire(event)
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                def cleanup(h=handle, e=event):
+                    _free(h)
+                    return e
+                try:
+                    if not post(cleanup):
+                        pass
+                except Exception:  # noqa: BLE001
+                    pass

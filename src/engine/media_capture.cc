@@ -50,6 +50,8 @@
 #include "zebkit/engine/media_capture.h"
 #include "zebkit/engine/media_capture.mojom.h"
 #include "zebkit/engine/media_capture_writer.h"
+#include "zebkit/engine/engine.h"
+#include "zebkit/engine/c_api_util.h"
 #include "zebkit/engine/view.h"
 
 namespace zebkit {
@@ -315,15 +317,8 @@ struct zebkit_media_capture {
 
 namespace {
 
-char* Duplicate(const std::string& text) {
-  return strdup(text.c_str());
-}
-
-void SetError(char** error, const std::string& message) {
-  if (error) {
-    *error = Duplicate(message);
-  }
-}
+using zebkit::CopyString;
+using zebkit::SetError;
 
 }  // namespace
 
@@ -457,6 +452,30 @@ void MediaAt(content::WebContents* contents,
                std::move(done));
 }
 
+content::RenderFrameHost* FrameOfMediaId(content::WebContents* contents,
+                                         const std::string& media_id,
+                                         int* element,
+                                         std::string* error) {
+  std::vector<std::string> parts = base::SplitString(
+      media_id, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
+  int process = 0, routing = 0;
+  if (parts.size() != 3 || !base::StringToInt(parts[0], &process) ||
+      !base::StringToInt(parts[1], &routing) ||
+      !base::StringToInt(parts[2], element)) {
+    *error = "not a media id of the media list";
+    return nullptr;
+  }
+  content::RenderFrameHost* frame =
+      content::RenderFrameHost::FromID(process, routing);
+  if (!frame || !contents ||
+      content::WebContents::FromRenderFrameHost(frame) != contents ||
+      !frame->IsRenderFrameLive()) {
+    *error = "the media's frame is gone (list the media again)";
+    return nullptr;
+  }
+  return frame;
+}
+
 zebkit_media_capture* StartMediaCapture(content::WebContents* contents,
                                         const std::string& media_id,
                                         const std::string& path,
@@ -467,23 +486,10 @@ zebkit_media_capture* StartMediaCapture(content::WebContents* contents,
     *error = "the view is closed";
     return nullptr;
   }
-  // "<process>.<frame>.<element>"
-  std::vector<std::string> parts = base::SplitString(
-      media_id, ".", base::KEEP_WHITESPACE, base::SPLIT_WANT_ALL);
-  int process = 0, routing = 0, element = 0;
-  if (parts.size() != 3 || !base::StringToInt(parts[0], &process) ||
-      !base::StringToInt(parts[1], &routing) ||
-      !base::StringToInt(parts[2], &element)) {
-    *error = "not a media id of the media list";
+  int element = 0;
+  content::RenderFrameHost* frame = FrameOfMediaId(contents, media_id, &element, error);
+  if (!frame)
     return nullptr;
-  }
-  content::RenderFrameHost* frame =
-      content::RenderFrameHost::FromID(process, routing);
-  if (!frame || content::WebContents::FromRenderFrameHost(frame) != contents ||
-      !frame->IsRenderFrameLive()) {
-    *error = "the media's frame is gone (list the media again)";
-    return nullptr;
-  }
   const base::FilePath file = base::FilePath::FromUTF8Unsafe(path);
   if (file.empty() || !file.IsAbsolute() || file.EndsWithSeparator()) {
     *error = "the path must be an absolute path of a file";
@@ -528,6 +534,24 @@ zebkit_media_capture* StartMediaCapture(content::WebContents* contents,
   return capture;
 }
 
+// @func's answer, called once: with the JSON, or with null as the view
+// closes, before on_close (zebkit_view::AddCancel()).
+MediaJsonCallback OnceForView(zebkit_view* view, zebkit_result_func func, void* data) {
+  const int id = view->AddCancel(base::BindOnce(
+      [](zebkit_view* view, zebkit_result_func func, void* data) {
+        if (func)
+          func(view, nullptr, "the view was closed", data);
+      },
+      base::Unretained(view), func, data));
+  return base::BindOnce(
+      [](base::WeakPtr<zebkit_view> view, int id, zebkit_result_func func,
+         void* data, std::string json) {
+        if (view && view->TakeCancel(id) && func)
+          func(view.get(), json.c_str(), nullptr, data);
+      },
+      view->GetWeakPtr(), id, func, data);
+}
+
 }  // namespace zebkit
 
 extern "C" {
@@ -539,16 +563,10 @@ void zebkit_media_keep_history(bool keep) {
 void zebkit_view_media_list(zebkit_view* view,
                             zebkit_result_func func,
                             void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   zebkit::ListMedia(
       view->web_contents(),
-      base::BindOnce(
-          [](base::WeakPtr<zebkit_view> view, zebkit_result_func func,
-             void* data, std::string json) {
-            if (func) {
-              func(view.get(), json.c_str(), nullptr, data);
-            }
-          },
-          view->GetWeakPtr(), func, data));
+      zebkit::OnceForView(view, func, data));
 }
 
 void zebkit_view_media_at(zebkit_view* view,
@@ -556,16 +574,10 @@ void zebkit_view_media_at(zebkit_view* view,
                           float y,
                           zebkit_result_func func,
                           void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   zebkit::MediaAt(
       view->web_contents(), x, y,
-      base::BindOnce(
-          [](base::WeakPtr<zebkit_view> view, zebkit_result_func func,
-             void* data, std::string json) {
-            if (func) {
-              func(view.get(), json.c_str(), nullptr, data);
-            }
-          },
-          view->GetWeakPtr(), func, data));
+      zebkit::OnceForView(view, func, data));
 }
 
 zebkit_media_capture* zebkit_media_capture_start(zebkit_view* view,
@@ -576,9 +588,13 @@ zebkit_media_capture* zebkit_media_capture_start(zebkit_view* view,
   if (error) {
     *error = nullptr;
   }
+  if (!zebkit::LiveView(view)) {
+    SetError(error, "the view is closed, or this is not the engine's thread");
+    return nullptr;
+  }
   std::string problem;
   zebkit_media_capture* capture = zebkit::StartMediaCapture(
-      view ? view->web_contents() : nullptr, media_id ? media_id : "",
+      view->web_contents(), media_id ? media_id : "",
       path ? path : "", options_json ? options_json : "", &problem);
   if (!capture) {
     SetError(error, problem);
@@ -589,7 +605,8 @@ zebkit_media_capture* zebkit_media_capture_start(zebkit_view* view,
 void zebkit_media_capture_on_progress(zebkit_media_capture* capture,
                                       zebkit_media_capture_func func,
                                       void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!capture || !zebkit::CurrentlyOnEngineThread())
+    return;
   capture->on_progress = func;
   capture->progress_data = data;
 }
@@ -597,24 +614,26 @@ void zebkit_media_capture_on_progress(zebkit_media_capture* capture,
 void zebkit_media_capture_on_done(zebkit_media_capture* capture,
                                   zebkit_media_capture_func func,
                                   void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!capture || !zebkit::CurrentlyOnEngineThread())
+    return;
   capture->on_done = func;
   capture->done_data = data;
 }
 
 void zebkit_media_capture_stop(zebkit_media_capture* capture) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!capture || !zebkit::CurrentlyOnEngineThread())
+    return;
   capture->Stop("stopped", std::string());
 }
 
 char* zebkit_media_capture_status(zebkit_media_capture* capture) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  return Duplicate(capture->Status());
+  if (!capture || !zebkit::CurrentlyOnEngineThread())
+    return nullptr;
+  return CopyString(capture->Status());
 }
 
 void zebkit_media_capture_free(zebkit_media_capture* capture) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!capture) {
+  if (!capture || !zebkit::CurrentlyOnEngineThread()) {
     return;
   }
   capture->released = true;

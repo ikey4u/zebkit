@@ -12,6 +12,8 @@ mod rpc;
 mod schema;
 mod stdio;
 mod tools;
+#[cfg(windows)]
+mod win;
 
 use bounds::Bounds;
 use std::collections::BTreeSet;
@@ -119,7 +121,9 @@ Transports (standard input and output when neither is given):
   --http-insecure-remote      Allow that.
   --http-token-file FILE      The bearer token: read from FILE, private to its owner,
                               or generated into it. Without it, one is generated
-                              and printed once on standard error.
+                              and printed once on standard error. On Windows a file
+                              made here is its owner's only; the access of one that
+                              is there is not checked.
   --http-allow-origin ORIGIN  A web client's Origin to accept. By default a request
                               with an Origin other than this server's own is refused.
   --http-allow-host NAME      A Host name besides the loopback names.
@@ -130,8 +134,32 @@ Bounds (everything is denied that is not given):
   --deny-tools LIST           Tools or groups taken away from those.
   --allow-origin ORIGIN       A web origin pages and net_fetch may reach, for every
                               request: https://example.com, https://*.example.com, or *
-                              for all public ones (not this machine or private
-                              addresses). Repeatable. None: no page can load anything.
+                              for all public ones: not this machine's or private
+                              names and addresses. Repeatable. None: no page can
+                              load anything. A response from an address of this
+                              machine or a local network (loopback, private,
+                              link-local, 100.64/10, ...) to a name that is not
+                              one of those (DNS rebinding) is refused once its
+                              headers come, before the page has any of it. Its
+                              request has been sent by then. Chromium's Local
+                              Network Access refuses a public page's requests to
+                              local addresses before they are sent (fetch, POST,
+                              beacons, images, frames, forms into frames), but
+                              not its own top-level navigation: a form POST to
+                              the page's own frame goes out, its answer refused.
+                              A page whose own response was refused never loads,
+                              so sends nothing more. All this holds unless:
+  --allow-local-network       Public names may be answered from local addresses,
+                              as behind a proxy (whose address the network sees)
+                              or with names of a local network's DNS; Local
+                              Network Access is granted too. Refused with
+                              --allow-origin '*': any public page could then
+                              reach this machine's and the local network's
+                              services through a name that resolves there.
+  --allow-local-network-for-any-origin
+                              --allow-local-network, with '*' too: only behind a
+                              proxy that resolves names itself, with no service
+                              of its own or of its network a page must not reach.
   --allow-read DIRECTORY      Files may be read under it. Repeatable. None: none.
   --allow-write DIRECTORY     Files may be read and written under it. Repeatable.
   --windows                   Pages and zebkit.ui have real windows. Default: none.
@@ -144,7 +172,9 @@ Bounds (everything is denied that is not given):
 The engine:
   --profile DIRECTORY         Its data, kept. Default: a private temporary directory.
   -- SWITCHES                 Chromium's switches, after --, as --no-sandbox. Those
-                              that would pass the bounds are refused.
+                              known to pass the bounds are refused; the list is a
+                              guard for the operator, not a boundary: give only
+                              switches you understand.
 
   --list-tools                Print the tools as JSON and exit.
   --version, --help
@@ -183,6 +213,7 @@ fn parse(args: &[String], bounds: &mut Bounds) -> Options {
     let (mut port, mut bind, mut remote) = (None, "127.0.0.1".to_string(), false);
     let (mut allow_origins, mut allow_hosts) = (Vec::new(), Vec::new());
     let (mut tools_given, mut denied): (Option<String>, Vec<String>) = (None, Vec::new());
+    let mut any_origin_local = false;
     let mut iterator = args.iter();
     while let Some(arg) = iterator.next() {
         let (name, inline) = match arg.split_once('=') {
@@ -218,6 +249,8 @@ fn parse(args: &[String], bounds: &mut Bounds) -> Options {
             "--allow-origin" => options.origins.push(value()),
             "--allow-read" => bounds.grant(&value(), false).unwrap_or_else(|why| fail(&why)),
             "--allow-write" => bounds.grant(&value(), true).unwrap_or_else(|why| fail(&why)),
+            "--allow-local-network" => bounds.local_network = true,
+            "--allow-local-network-for-any-origin" => (bounds.local_network, any_origin_local) = (true, true),
             "--windows" => bounds.windows = true,
             "--oauth-config" => options.oauth_config = Some(value()),
             "--allow-settings" => {
@@ -236,13 +269,35 @@ fn parse(args: &[String], bounds: &mut Bounds) -> Options {
             _ => fail(&format!("{arg}: unknown; see --help")),
         }
     }
+    // Under '*', a rebinding name of any public page would reach local services,
+    // Local Network Access granted: not without saying so by name.
+    if bounds.local_network && !any_origin_local && options.origins.iter().any(|origin| origin == "*") {
+        fail("--allow-local-network with --allow-origin '*' is refused: any public page could then reach this machine's and the local network's services through a name that resolves there. Name the origins, or, only behind a proxy that resolves names itself, give --allow-local-network-for-any-origin");
+    }
     for switch in &options.engine_switches {
         // Chromium takes `-name` as it takes `--name`; anything without a dash is
         // not a switch. Programs it would start count too.
+        // Prefixes, so that each takes its variants (remote-debugging-port and
+        // -pipe and -address, ignore-certificate-errors-spki-list, ...):
         let refused = [
-            "remote-debugging", "remote-allow-origins", "host-resolver-rules", "host-rules", "user-data-dir", "disable-web-security", "proxy-", "no-proxy-server", "playwright-port",
+            // Another way in: CDP, Playwright, the profile, the network's routing.
+            "remote-debugging", "remote-allow-origins", "host-resolver-rules", "host-rules", "user-data-dir", "proxy-", "no-proxy-server", "playwright-port",
+            // Which addresses count as local: Chromium's Local Network Access, behind
+            // the bounds' own check of the address that answered (check_address).
+            "ip-address-space-overrides",
+            // The web's own bounds: the same-origin policy, site isolation, V8.
+            "disable-web-security", "disable-site-isolation", "single-process", "js-flags", "allow-file-access",
+            // Features the bounds do not know: MojoJS (enable-blink-features=MojoJS)
+            // gives pages the browser's own interfaces.
+            "disable-features", "enable-features", "enable-blink-features", "force-webrtc-ip-handling-policy",
+            // TLS and mixed content: certificates not checked, http taken for a
+            // secure origin, http inside https pages, localhost's certificates.
+            "ignore-certificate-errors", "unsafely-treat-insecure-origin-as-secure", "allow-running-insecure-content", "allow-insecure-localhost",
+            // Files the engine would write outside --allow-write: the network's
+            // log, TLS keys, its log, its cache.
+            "log-net-log", "ssl-key-log-file", "log-file", "disk-cache-dir",
+            // Code the engine would load or programs it would start.
             "load-extension", "disable-extensions-except", "renderer-cmd-prefix", "utility-cmd-prefix", "gpu-launcher", "zygote-cmd-prefix", "browser-subprocess-path",
-            "disable-features", "force-webrtc-ip-handling-policy", "enable-features",
         ];
         let name = switch.trim_start_matches('-').to_ascii_lowercase();
         if !switch.starts_with('-') || refused.iter().any(|refused| name.starts_with(refused)) {
@@ -326,9 +381,10 @@ fn write_private(path: &str, text: &str) -> std::io::Result<()> {
     std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?.write_all(text.as_bytes())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 fn write_private(path: &str, text: &str) -> std::io::Result<()> {
-    std::fs::write(path, text)
+    use std::io::Write;
+    win::create_private(std::path::Path::new(path))?.write_all(text.as_bytes())
 }
 
 /// SIGTERM and SIGINT end the engine's loop, so that a temporary profile, which has
@@ -383,6 +439,15 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bounds = Bounds::default();
     let mut options = parse(&args, &mut bounds);
+    // The engine's data: the operator's profile, or here. Its own temporary
+    // files come here in any case: a browser context keeps what pages stored in
+    // a directory of the system's temporary one, which it would leave behind at
+    // the end. TMPDIR is set while this is the process's only thread (setting
+    // the environment with other threads running is unsound); every refusal
+    // from here on removes the directory (fail).
+    KEEPS_PROFILE.store(options.profile.is_some(), std::sync::atomic::Ordering::SeqCst);
+    let temporary = make_temporary();
+    std::env::set_var("TMPDIR", &temporary);
     #[cfg(unix)]
     quit_on_signals();
 
@@ -399,13 +464,6 @@ fn main() {
         (config, generated)
     });
 
-    // Last of what can refuse before the engine, the rest removes it. The engine's
-    // data: the operator's profile, or here. Its own temporary files come here in
-    // any case: a browser context keeps what pages stored in a directory of the
-    // system's temporary one, which it would leave behind at the end.
-    KEEPS_PROFILE.store(options.profile.is_some(), std::sync::atomic::Ordering::SeqCst);
-    let temporary = make_temporary();
-    std::env::set_var("TMPDIR", &temporary);
     let profile = options.profile.clone().unwrap_or_else(|| temporary.join("profile").display().to_string());
 
     let mut engine_args = vec!["zebkit-mcp".to_string(), format!("--user-data-dir={profile}"), format!("--host-resolver-rules={rules}")];
@@ -450,9 +508,12 @@ fn main() {
             let shown = shown.strip_suffix(":0").unwrap_or(&shown).to_string();
             match http::listen(config) {
                 Ok(port) => {
-                    eprintln!("zebkit-mcp: listening on http://{shown}:{port}/mcp");
+                    // One write: whoever reads the address has the token too.
+                    let listening = format!("zebkit-mcp: listening on http://{shown}:{port}/mcp");
                     if generated {
-                        eprintln!("zebkit-mcp: bearer token (shown once): {token}");
+                        eprintln!("{listening}\nzebkit-mcp: bearer token (shown once): {token}");
+                    } else {
+                        eprintln!("{listening}");
                     }
                 }
                 Err(why) => return refuse_in_engine(&why),

@@ -8,6 +8,7 @@
 #include <string>
 #include <utility>
 
+#include "base/functional/bind.h"
 #include "base/strings/sys_string_conversions.h"
 #include "content/public/browser/web_contents.h"
 #include "zebkit/engine/engine.h"
@@ -15,13 +16,11 @@
 
 namespace zebkit {
 
-bool ShowSignInDialog(content::WebContents* contents, const std::u16string& title,
-                      const std::u16string& message, SignInAnswer& answer) {
+base::OnceClosure ShowSignInDialog(content::WebContents* contents, const std::u16string& title,
+                                   const std::u16string& message, SignInAnswer& answer) {
   if (HasNoDisplay(contents))
-    return false;
+    return base::OnceClosure();
   NSWindow* window = contents->GetTopLevelNativeWindow().GetNativeNSWindow();
-  if (!window)
-    return false;
   NSAlert* alert = [[NSAlert alloc] init];
   alert.messageText = base::SysUTF16ToNSString(title);
   alert.informativeText = base::SysUTF16ToNSString(message);
@@ -37,18 +36,19 @@ bool ShowSignInDialog(content::WebContents* contents, const std::u16string& titl
   alert.accessoryView = fields;
   alert.window.initialFirstResponder = username;
   auto shared = std::make_shared<SignInAnswer>(std::move(answer));
-  // A sheet: it answers after this returns, as the views dialog does.
-  [alert beginSheetModalForWindow:window
-                completionHandler:^(NSModalResponse response) {
-                  if (!*shared)
-                    return;
-                  if (response == NSAlertFirstButtonReturn)
-                    std::move(*shared).Run(std::make_pair(base::SysNSStringToUTF16(username.stringValue),
-                                                          base::SysNSStringToUTF16(password.stringValue)));
-                  else
-                    std::move(*shared).Run(std::nullopt);
-                }];
-  return true;
+  return PresentMacAlert(
+      alert, window,
+      base::BindOnce(^(NSModalResponse response) {
+        if (!*shared)
+          return;
+        if (response == NSAlertFirstButtonReturn) {
+          std::move(*shared).Run(std::make_pair(
+              base::SysNSStringToUTF16(username.stringValue),
+              base::SysNSStringToUTF16(password.stringValue)));
+        } else {
+          std::move(*shared).Run(std::nullopt);
+        }
+      }));
 }
 
 }  // namespace zebkit

@@ -1,0 +1,21 @@
+Use Skia's byte-limited image cache on iOS.
+
+The standalone iOS framework runs PDFium without a Chromium process to
+install base::DiscardableMemoryAllocator. Downsampling a PDF image can
+build a mipmap and call SkDiscardableMemory::Create with no allocator.
+Use Skia's built-in fixed-budget cache for these allocations on iOS.
+
+diff --git a/skia/config/SkUserConfig.h b/skia/config/SkUserConfig.h
+--- a/skia/config/SkUserConfig.h
++++ b/skia/config/SkUserConfig.h
+@@ -162,7 +162,10 @@
+ // Temporarily enable new strike cache pinning logic, for staging.
+ #define SK_STRIKE_CACHE_DOESNT_AUTO_CHECK_PINNERS
+ 
++#if !defined(SK_BUILD_FOR_IOS)
++// The standalone iOS framework has no Chromium discardable-memory allocator.
+ #define SK_USE_DISCARDABLE_SCALEDIMAGECACHE
++#endif
+ 
+ // glGetError() forces a sync with gpu process on chrome
+ #define GR_GL_CHECK_ERROR_START 0

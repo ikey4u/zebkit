@@ -63,6 +63,7 @@
 #include "zebkit/engine/automation_network.h"
 #include "zebkit/engine/automation_scripts.h"
 #include "zebkit/engine/automation_trace.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/view.h"
 #include "zebkit/engine/include/zebkit/automation.h"
 #include "zebkit/engine/include/zebkit/hooks.h"
@@ -546,8 +547,11 @@ class Connection {
   explicit Connection(SendFunc send) : send_(std::move(send)) {}
 
   ~Connection() {
-    // No more events to this connection, before its pages go.
+    // No more events to this connection, before its pages go; not to a view
+    // that is not the page's any more.
     for (const auto& [view, guid] : pages_) {
+      if (!PageAlive(view))
+        continue;
       zebkit_automation_on_event(view, nullptr, nullptr);
       zebkit_view_on_window_open(view, nullptr, nullptr);
     }
@@ -820,6 +824,16 @@ class Connection {
   std::map<std::string, Object> objects_;
   std::map<std::string, std::string> known_;
   std::map<zebkit_view*, std::string> pages_;
+  // Each key's view, which may go without a Page.close (a host that replaced
+  // the view's automation function): its entry is stale then. It stays until
+  // that Page.close, which a closing view's automation still sends after the
+  // view has gone, but is never followed, and a later view at the same
+  // address replaces it.
+  std::map<zebkit_view*, base::WeakPtr<zebkit_view>> page_views_;
+  bool PageAlive(zebkit_view* view) const {
+    auto found = page_views_.find(view);
+    return found != page_views_.end() && found->second;
+  }
   // page.close()s waiting for their page's close event.
   std::map<std::string, std::vector<int>> close_replies_;
   // request.response() and allHeaders() of a request still going, by its
@@ -1922,7 +1936,13 @@ std::string Connection::AdoptPage(const std::string& context_guid,
     if (object.type == "Frame" && object.page == reserved)
       Adopt(reserved, guid);
   }
+  // An entry of a view that has gone, at this address: not this view's.
+  if (pages_.contains(view) && !PageAlive(view)) {
+    pages_.erase(view);
+    page_views_.erase(view);
+  }
   pages_[view] = reserved;
+  page_views_[view] = view->GetWeakPtr();
   zebkit_automation_on_event(view, &Connection::OnEvent, this);
   PreparePage(view, context_guid);
   for (auto& [har_id, har] : hars_) {
@@ -2612,6 +2632,7 @@ void Connection::PageEvent(const std::string& page_guid,
     }
     for (auto it = pages_.begin(); it != pages_.end(); ++it) {
       if (it->second == page_guid) {
+        page_views_.erase(it->first);
         pages_.erase(it);
         break;
       }
@@ -4428,7 +4449,7 @@ std::vector<zebkit_view*> Connection::ContextViews(const std::string& context) {
   std::vector<zebkit_view*> views;
   for (const auto& [view, page_guid] : pages_) {
     Object* page = Find(page_guid);
-    if (page && page->context == context)
+    if (page && page->context == context && PageAlive(view))
       views.push_back(view);
   }
   return views;
@@ -4783,7 +4804,7 @@ void Connection::Tracing(int id,
   std::string page_guid;
   for (const auto& [page_view, page] : pages_) {
     Object* object = Find(page);
-    if (object && object->context == tracing->context) {
+    if (object && object->context == tracing->context && PageAlive(page_view)) {
       view = page_view;
       page_guid = page;
       break;
@@ -5903,7 +5924,12 @@ class Socket : public net::HttpServer::Delegate {
   }
 
   // net::HttpServer::Delegate
-  void OnConnect(int connection) override {}
+  // HttpServer's 1 MiB is too little for a full-page screenshot or a route's
+  // body: DevTools' own handler's limits.
+  void OnConnect(int connection) override {
+    server_->SetSendBufferSize(connection, 256 * 1024 * 1024);
+    server_->SetReceiveBufferSize(connection, 100 * 1024 * 1024);
+  }
   void OnHttpRequest(int connection, const net::HttpServerRequestInfo&) override {
     server_->Send404(connection, kAnnotation);
   }
@@ -5945,19 +5971,29 @@ class Endpoint {
   }
 
   void Listen(int port, zebkit_automation_listen_func func, void* data) {
-    if (thread_) {
+    if (port < 0 || port > 65535) {
+      if (func)
+        func(nullptr, "zebkit: a port is from 0 to 65535", data);
+      return;
+    }
+    // Listening: its url. Starting: told with the first caller.
+    if (port_) {
       const std::string url = Url();
       if (func)
         func(url.c_str(), nullptr, data);
       return;
     }
-    thread_ = std::make_unique<base::Thread>("zebkit-playwright");
-    base::Thread::Options options(base::MessagePumpType::IO, 0);
-    if (!thread_->StartWithOptions(std::move(options))) {
-      thread_.reset();
-      if (func)
-        func(nullptr, "zebkit: the endpoint's thread could not start", data);
+    waiting_.emplace_back(func, data);
+    if (socket_)
       return;
+    if (!thread_) {
+      thread_ = std::make_unique<base::Thread>("zebkit-playwright");
+      base::Thread::Options options(base::MessagePumpType::IO, 0);
+      if (!thread_->StartWithOptions(std::move(options))) {
+        thread_.reset();
+        Tell(0);
+        return;
+      }
     }
     path_ = "/" + base::UnguessableToken::Create().ToString();
     socket_ = new Socket(
@@ -5969,22 +6005,30 @@ class Endpoint {
         FROM_HERE,
         base::BindOnce([](Socket* socket, int port) { return socket->Listen(port); },
                        socket_, port),
-        base::BindOnce(
-            [](Endpoint* self, zebkit_automation_listen_func func, void* data, int port) {
-              self->port_ = port;
-              if (!func)
-                return;
-              if (!port) {
-                func(nullptr, "zebkit: the endpoint could not listen", data);
-                return;
-              }
-              const std::string url = self->Url();
-              func(url.c_str(), nullptr, data);
-            },
-            base::Unretained(this), func, data));
+        base::BindOnce(&Endpoint::Tell, base::Unretained(this)));
   }
 
  private:
+  // The port listened on, or 0: every caller waiting is told. After a failed
+  // listen nothing is left of it, and a later call tries again.
+  void Tell(int port) {
+    port_ = port;
+    if (!port && socket_) {
+      thread_->task_runner()->DeleteSoon(FROM_HERE, socket_.get());
+      socket_ = nullptr;
+    }
+    const std::string url = port ? Url() : std::string();
+    for (auto [func, data] : std::exchange(waiting_, {})) {
+      if (!func)
+        continue;
+      if (port)
+        func(url.c_str(), nullptr, data);
+      else
+        func(nullptr, thread_ ? "zebkit: the endpoint could not listen"
+                              : "zebkit: the endpoint's thread could not start", data);
+    }
+  }
+
   std::string Url() const {
     return "ws://127.0.0.1:" + base::NumberToString(port_) + path_;
   }
@@ -6013,6 +6057,7 @@ class Endpoint {
   // Lives on the thread, as long as the engine.
   raw_ptr<Socket> socket_ = nullptr;
   int port_ = 0;
+  std::vector<std::pair<zebkit_automation_listen_func, void*>> waiting_;
   // Random, in the url the host is given: launchServer()'s wsPath.
   std::string path_;
   std::map<int, std::unique_ptr<Connection>> connections_;
@@ -6023,6 +6068,11 @@ class Endpoint {
 }  // namespace zebkit
 
 void zebkit_automation_listen(int port, zebkit_automation_listen_func func, void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread()) {
+    // Told at once, on the caller's thread: there is no engine's thread to tell it on.
+    if (func)
+      func(nullptr, "zebkit_automation_listen is for the engine's thread", data);
+    return;
+  }
   zebkit::Endpoint::Get()->Listen(port, func, data);
 }

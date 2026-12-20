@@ -61,6 +61,10 @@ class WindowPlatform {
   virtual void DragRegionsChanged(Window* window) {}
   // A page's fullscreen, with pageFullscreen "window": the window's too.
   virtual void SetFullscreen(Window* window, bool fullscreen) {}
+  // Detaches @window's page from its own platform shell window and hides the
+  // shell before transferring ownership of its WebContents to an outer
+  // WebContents (ZEBKIT_EMBED_FRAME / InnerWebContents).
+  virtual void DetachContentsForInnerAttach(Window* window) {}
 };
 
 // Once, as the browser starts: what windows need of the system.

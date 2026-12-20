@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <map>
@@ -251,14 +252,69 @@ struct Rotation {
   }
 };
 
+ByteString BlendModeOf(const CPDF_Dictionary& dict) {
+  const ByteString direct = dict.GetNameFor("BM");
+  if (!direct.IsEmpty())
+    return direct;
+  RetainPtr<const CPDF_Dictionary> ap = dict.GetDictFor("AP");
+  if (!ap)
+    return ByteString();
+  RetainPtr<const CPDF_Stream> stream = ap->GetStreamFor("N");
+  if (!stream) {
+    RetainPtr<const CPDF_Dictionary> states = ap->GetDictFor("N");
+    const ByteString state = dict.GetNameFor("AS");
+    if (states && !state.IsEmpty())
+      stream = states->GetStreamFor(state.AsStringView());
+  }
+  RetainPtr<const CPDF_Dictionary> stream_dict =
+      stream ? stream->GetDict() : nullptr;
+  RetainPtr<const CPDF_Dictionary> resources =
+      stream_dict ? stream_dict->GetDictFor("Resources") : nullptr;
+  RetainPtr<const CPDF_Dictionary> states =
+      resources ? resources->GetDictFor("ExtGState") : nullptr;
+  if (!states)
+    return ByteString();
+  ByteString fallback;
+  CPDF_DictionaryLocker locker(states);
+  for (const auto& [key, item] : locker) {
+    RetainPtr<const CPDF_Object> obj = item ? item->GetDirect() : nullptr;
+    const CPDF_Dictionary* gs = obj ? obj->AsDictionary() : nullptr;
+    if (!gs)
+      continue;
+    ByteString bm = gs->GetNameFor("BM");
+    if (bm.IsEmpty()) {
+      if (RetainPtr<const CPDF_Array> arr = gs->GetArrayFor("BM")) {
+        for (size_t i = 0; i < arr->size(); ++i) {
+          const ByteString candidate = arr->GetByteStringAt(i);
+          if (candidate.IsEmpty())
+            continue;
+          if (candidate != "Normal") {
+            bm = candidate;
+            break;
+          }
+          if (bm.IsEmpty())
+            bm = candidate;
+        }
+      }
+    }
+    if (bm.IsEmpty())
+      continue;
+    if (bm != "Normal")
+      return bm;
+    if (fallback.IsEmpty())
+      fallback = bm;
+  }
+  return fallback;
+}
+
 // What every generated appearance starts with: the opacity and the blend.
 void WriteState(CPDF_Document* document,
                 const CPDF_Dictionary& annot,
+                const ByteString& blend,
                 std::string& out,
                 Resources& resources) {
   const double opacity =
       annot.KeyExist("CA") ? std::clamp<double>(annot.GetFloatFor("CA"), 0, 1) : 1;
-  const ByteString blend = annot.GetByteStringFor("BM");
   if (opacity >= 1 && (blend.IsEmpty() || blend == "Normal"))
     return;
   auto state = document->New<CPDF_Dictionary>();
@@ -567,7 +623,9 @@ void ParseDefaultAppearance(const ByteString& da, TextStyle* style, std::optiona
       style->family.clear();
       const std::string& name = tokens[i - 2];
       for (size_t k = 1; k < name.size(); ++k) {
-        if (name[k] == '#' && k + 2 < name.size()) {
+        if (name[k] == '#' && k + 2 < name.size() &&
+            std::isxdigit(static_cast<unsigned char>(name[k + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(name[k + 2]))) {
           style->family.push_back(static_cast<char>(strtol(name.substr(k + 1, 2).c_str(), nullptr, 16)));
           k += 2;
         } else {
@@ -1160,8 +1218,12 @@ bool NeedsOtherFont(const WideString& text) {
   return false;
 }
 
-// Word-wrapped runs inside @area, top down.
-void LayOutText(Generator& g, std::vector<Paragraph>& paragraphs, const Box& area, std::string& out) {
+// Word-wrapped runs inside @area, top down. @vertical_align: 0 top, 1 middle, 2 bottom.
+void LayOutText(Generator& g,
+                std::vector<Paragraph>& paragraphs,
+                const Box& area,
+                std::string& out,
+                int vertical_align = 0) {
   struct Piece {
     const TextFont* font = nullptr;
     const TextStyle* style = nullptr;
@@ -1169,9 +1231,20 @@ void LayOutText(Generator& g, std::vector<Paragraph>& paragraphs, const Box& are
     double width = 0;
     bool space = false;
   };
-  double y = area.t;
-  for (Paragraph& paragraph : paragraphs) {
-    std::vector<Piece> pieces;
+  struct LaidLine {
+    size_t paragraph_index = 0;
+    size_t start = 0;
+    size_t end = 0;
+    double width = 0;
+    double tallest = 12;
+    int align = 0;
+  };
+  std::vector<std::vector<Piece>> all_pieces(paragraphs.size());
+  std::vector<LaidLine> lines;
+  double total_height = 0;
+  for (size_t p = 0; p < paragraphs.size(); ++p) {
+    Paragraph& paragraph = paragraphs[p];
+    std::vector<Piece>& pieces = all_pieces[p];
     double tallest = 0;
     for (const Run& run : paragraph.runs) {
       // What the standard fonts lack, in the font given for that.
@@ -1224,31 +1297,42 @@ void LayOutText(Generator& g, std::vector<Paragraph>& paragraphs, const Box& are
       }
       if (tallest_here == 0)
         tallest_here = tallest;
-      const double baseline = y - tallest_here;
-      if (baseline < area.b - tallest_here)
-        return;
-      double x = area.l;
-      if (paragraph.align == 1)
-        x += (area.width() - line_width) / 2;
-      else if (paragraph.align == 2)
-        x += area.width() - line_width;
-      for (size_t i = at; i < end; ++i) {
-        const Piece& piece = pieces[i];
-        if (!piece.space) {
-          WriteText(out, *piece.font, piece.encoded, piece.style->size, piece.style->color, x, baseline);
-          if (piece.style->underline) {
-            StrokeColor(out, piece.style->color);
-            out += "0.5 w\n";
-            Move(out, x, baseline - 1.5);
-            Line(out, x + piece.width, baseline - 1.5);
-            out += "S\n";
-          }
-        }
-        x += piece.width;
-      }
-      y -= tallest_here * 1.2;
+      lines.push_back({p, at, end, line_width, tallest_here, paragraph.align});
+      total_height += tallest_here * 1.2;
       at = end;
     } while (at < pieces.size());
+  }
+  double y = area.t;
+  if (vertical_align == 1 && total_height < area.height()) {
+    y = area.t - (area.height() - total_height) / 2;
+  } else if (vertical_align == 2 && total_height < area.height()) {
+    y = area.b + total_height;
+  }
+  for (const LaidLine& line : lines) {
+    const double baseline = y - line.tallest;
+    if (baseline < area.b - line.tallest)
+      return;
+    double x = area.l;
+    if (line.align == 1)
+      x += (area.width() - line.width) / 2;
+    else if (line.align == 2)
+      x += area.width() - line.width;
+    const std::vector<Piece>& pieces = all_pieces[line.paragraph_index];
+    for (size_t i = line.start; i < line.end; ++i) {
+      const Piece& piece = pieces[i];
+      if (!piece.space) {
+        WriteText(out, *piece.font, piece.encoded, piece.style->size, piece.style->color, x, baseline);
+        if (piece.style->underline) {
+          StrokeColor(out, piece.style->color);
+          out += "0.5 w\n";
+          Move(out, x, baseline - 1.5);
+          Line(out, x + piece.width, baseline - 1.5);
+          out += "S\n";
+        }
+      }
+      x += piece.width;
+    }
+    y -= line.tallest * 1.2;
   }
 }
 
@@ -1327,8 +1411,11 @@ bool GenerateFreeText(Generator& g) {
   local += "q\n";
   Rectangle(local, shape.l, shape.b, std::max(shape.width(), 0.0), std::max(shape.height(), 0.0));
   local += "W n\n";
+  const int vertical_align = dict.KeyExist("EPDF:VerticalAlignment")
+                                 ? std::clamp(dict.GetIntegerFor("EPDF:VerticalAlignment"), 0, 2)
+                                 : 0;
   if (text_area.width() > 0 && text_area.height() > 0)
-    LayOutText(g, paragraphs, text_area, local);
+    LayOutText(g, paragraphs, text_area, local, vertical_align);
   local += "Q\n";
 
   const double rotation = RotationOf(dict);
@@ -1633,9 +1720,53 @@ bool GenerateIcon(Generator& g, const char* fallback, Rgb color) {
   return true;
 }
 
-// After PDFium's own generator: the annotation's /BM into its state.
-void ApplyBlend(CPDF_Dictionary& dict) {
-  const ByteString blend = dict.GetByteStringFor("BM");
+// A redaction mark's preview appearance (ISO 32000-2, 12.5.6.23): outline in
+// /C (default red) over its quadrilaterals or its rectangle.
+bool GenerateRedact(Generator& g) {
+  CPDF_Dictionary& dict = *g.annot;
+  const Box given = GivenBox(dict);
+  if (given.width() <= 0 || given.height() <= 0)
+    return false;
+  const Rgb stroke = ColorOf(dict, "C").value_or(Rgb{1.0, 0.0, 0.0});
+  const double width = std::max(BorderWidth(dict, 1), 0.5);
+  StrokeColor(g.out, stroke);
+  Num(g.out, width);
+  g.out += "w\n" + DashOperator(dict);
+  RetainPtr<const CPDF_Array> quads = dict.GetArrayFor("QuadPoints");
+  if (quads && quads->size() >= 8) {
+    for (size_t i = 0; i + 7 < quads->size(); i += 8) {
+      const double x1 = quads->GetFloatAt(i), y1 = quads->GetFloatAt(i + 1);
+      const double x2 = quads->GetFloatAt(i + 2), y2 = quads->GetFloatAt(i + 3);
+      const double x3 = quads->GetFloatAt(i + 4), y3 = quads->GetFloatAt(i + 5);
+      const double x4 = quads->GetFloatAt(i + 6), y4 = quads->GetFloatAt(i + 7);
+      Move(g.out, x1, y1);
+      Line(g.out, x2, y2);
+      Line(g.out, x4, y4);
+      Line(g.out, x3, y3);
+      g.out += "h\nS\n";
+      for (double x : {x1, x2, x3, x4})
+        for (double y : {y1, y2, y3, y4})
+          g.bounds.Add(x, y);
+    }
+    g.bounds.Inflate(width / 2);
+  } else {
+    const double inset = width / 2;
+    const double w = std::max(given.width() - width, 0.0);
+    const double h = std::max(given.height() - width, 0.0);
+    Rectangle(g.out, given.l + inset, given.b + inset, w, h);
+    g.out += "S\n";
+    g.bounds.Add(given.l, given.b);
+    g.bounds.Add(given.r, given.t);
+  }
+  g.Finish(given, false);
+  return true;
+}
+
+// After PDFium's own generator: the annotation's /BM (or prior ExtGState blend)
+// into its state.
+void ApplyBlend(CPDF_Dictionary& dict, const ByteString& inherited_blend) {
+  const ByteString blend =
+      !dict.GetByteStringFor("BM").IsEmpty() ? dict.GetByteStringFor("BM") : inherited_blend;
   if (blend.IsEmpty())
     return;
   RetainPtr<CPDF_Dictionary> ap = dict.GetMutableDictFor("AP");
@@ -1654,9 +1785,12 @@ void ApplyBlend(CPDF_Dictionary& dict) {
 }
 
 // What RegenerateAppearance() does for types PDFium draws.
-void RegenerateByPdfium(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, CPDF_Dictionary& dict) {
+void RegenerateByPdfium(FPDF_DOCUMENT document,
+                        FPDF_ANNOTATION annot,
+                        CPDF_Dictionary& dict,
+                        const ByteString& blend) {
   RegenerateAppearance(document, annot);
-  ApplyBlend(dict);
+  ApplyBlend(dict, blend);
 }
 
 }  // namespace
@@ -1716,8 +1850,9 @@ bool GenerateAppearance(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, Appearanc
     return false;
   if (dict->KeyExist(kOwnKey))
     return false;
+  const ByteString blend = BlendModeOf(*dict);
   Generator g(pdf, dict.Get(), fonts);
-  WriteState(pdf, *dict, g.out, g.resources);
+  WriteState(pdf, *dict, blend, g.out, g.resources);
   const FPDF_ANNOTATION_SUBTYPE subtype = FPDFAnnot_GetSubtype(annot);
   switch (subtype) {
     case FPDF_ANNOT_LINE:
@@ -1739,8 +1874,10 @@ bool GenerateAppearance(FPDF_DOCUMENT document, FPDF_ANNOTATION annot, Appearanc
       return GenerateIcon(g, "Note", {1, 0.9, 0.3});
     case FPDF_ANNOT_FILEATTACHMENT:
       return GenerateIcon(g, "PushPin", {0.7, 0.8, 1});
+    case FPDF_ANNOT_REDACT:
+      return GenerateRedact(g);
     default:
-      RegenerateByPdfium(document, annot, *dict);
+      RegenerateByPdfium(document, annot, *dict, blend);
       return true;
   }
 }
@@ -1903,7 +2040,8 @@ bool SetCanvasAppearance(FPDF_DOCUMENT document,
   const Box given = GivenBox(*dict);
   Resources resources;
   std::string out;
-  WriteState(pdf, *dict, out, resources);
+  const ByteString blend = BlendModeOf(*dict);
+  WriteState(pdf, *dict, blend, out, resources);
   const double rotation = RotationOf(*dict);
   Rotation r(rotation, given);
   Bounds bounds;
@@ -1971,7 +2109,8 @@ bool SetPageAppearance(FPDF_DOCUMENT document,
         source_box.height() > 0) {
       Resources resources;
       std::string out;
-      WriteState(pdf, *dict, out, resources);
+      const ByteString blend = BlendModeOf(*dict);
+  WriteState(pdf, *dict, blend, out, resources);
       const double rotation = RotationOf(*dict);
       Rotation r(rotation, given);
       Bounds bounds;

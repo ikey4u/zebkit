@@ -38,10 +38,6 @@
 #include "printing/buildflags/buildflags.h"
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/web/web_element.h"
-#include "zebkit/engine/automation.h"
-#include "zebkit/engine/automation.mojom.h"
-#include "zebkit/engine/call.h"
-#include "zebkit/engine/page_call.mojom.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/page_internal.h"
 #include "zebkit/engine/view.h"
@@ -109,13 +105,6 @@ class PrintManager : public printing::PrintManager,
                             const ui::AXTreeUpdate& accessibility_tree) override {
     mojo::ReportBadMessage("no print preview");
   }
-#endif
-#if BUILDFLAG(IS_ANDROID)
-  void SetupScriptedPrintAndroid(
-      SetupScriptedPrintAndroidCallback callback) override {
-    std::move(callback).Run();
-  }
-  void PdfWritingDone(int page_count) override {}
 #endif
 
   WEB_CONTENTS_USER_DATA_KEY_DECL();
@@ -216,24 +205,14 @@ void PrintToPdf(content::WebContents* contents,
           std::move(callback)));
 }
 
-void RendererClient::DidInitializeWorkerContextOnWorkerThread(
-    v8::Local<v8::Context> context) {
-  AutomationWorkerStarted(context);
-}
-
-void RendererClient::RenderFrameCreated(content::RenderFrame* render_frame) {
+void InstallPrintAgent(content::RenderFrame* render_frame) {
   // Deletes itself with the frame.
   new printing::PrintRenderFrameHelper(render_frame,
                                        std::make_unique<PrintDelegate>());
-  InstallChromeObject(render_frame);
-  InstallMediaCaptureAgent(render_frame);
-  InstallAutomationAgent(render_frame);
-  InstallPageCallAgent(render_frame);
 }
 
-void BrowserClient::RegisterAssociatedInterfaceBindersForRenderFrameHost(
-    content::RenderFrameHost& render_frame_host,
-    blink::AssociatedInterfaceRegistry& associated_registry) {
+void AddPrintBinder(content::RenderFrameHost& render_frame_host,
+                    blink::AssociatedInterfaceRegistry& associated_registry) {
   associated_registry.AddInterface<printing::mojom::PrintManagerHost>(
       base::BindRepeating(
           [](content::RenderFrameHost* frame,
@@ -246,10 +225,6 @@ void BrowserClient::RegisterAssociatedInterfaceBindersForRenderFrameHost(
                                                         frame);
           },
           &render_frame_host));
-  associated_registry.AddInterface<mojom::AutomationHost>(
-      base::BindRepeating(&BindAutomationHost, &render_frame_host));
-  associated_registry.AddInterface<mojom::PageCallHost>(
-      base::BindRepeating(&BindPageCallHost, &render_frame_host));
 }
 
 }  // namespace zebkit
@@ -260,24 +235,29 @@ void zebkit_view_print_to_pdf(zebkit_view* view,
                               const char* options_json,
                               zebkit_pdf_func func,
                               void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  // Closed first, the view tells it before on_close (zebkit_view::AddCancel()).
+  const int id = view->AddCancel(base::BindOnce(
+      [](zebkit_view* view, zebkit_pdf_func func, void* data) {
+        if (func)
+          func(view, nullptr, 0, "the view was closed", data);
+      },
+      base::Unretained(view), func, data));
   zebkit::PrintToPdf(
       view->web_contents(), options_json ? options_json : "",
       base::BindOnce(
-          [](base::WeakPtr<zebkit_view> view, zebkit_pdf_func func, void* data,
+          [](base::WeakPtr<zebkit_view> view, int id, zebkit_pdf_func func, void* data,
              scoped_refptr<base::RefCountedMemory> pdf,
              const std::string& error, bool invalid_params) {
-            if (!func)
+            if (!view || !view->TakeCancel(id) || !func)
               return;
-            // A view closed meanwhile is still the pointer the application
-            // has, and is told.
-            zebkit_view* raw = view.get();
             if (!pdf) {
-              func(raw, nullptr, 0, error.c_str(), data);
+              func(view.get(), nullptr, 0, error.c_str(), data);
               return;
             }
-            func(raw, pdf->data(), pdf->size(), nullptr, data);
+            func(view.get(), pdf->data(), pdf->size(), nullptr, data);
           },
-          view->GetWeakPtr(), func, data));
+          view->GetWeakPtr(), id, func, data));
 }
 
 }  // extern "C"

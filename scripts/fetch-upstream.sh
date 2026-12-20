@@ -21,6 +21,21 @@ if [[ "$ZEBKIT_HOST" == macos ]]; then
         export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
     fi
 fi
+# Platforms built here besides the host's, for libzebkit without the engine
+# (docs/MOBILE.md): ZEBKIT_TARGET_OS="android" (or "android ios" on a Mac),
+# and those the checkout was synced with before
+# adds them to .gclient's target_os, whose dependencies (Android's NDK and
+# SDK) gclient then fetches.
+# Systems added once stay: a later run without ZEBKIT_TARGET_OS (dist.sh,
+# build.sh) keeps what the checkout was synced with, instead of syncing it
+# again without them.
+synced_os="$(cut -s -d' ' -f2 "$GCLIENT_DIR/.zebkit-synced" 2>/dev/null | tr '+' ' ' || true)"
+# No other system is no line, which grep reports as a failure.
+extra_os="$(printf '%s\n' ${ZEBKIT_TARGET_OS:-} $synced_os | { grep . | grep -vx "$checkout_os" || true; } | sort -u | tr '\n' ' ' | sed 's/ $//')"
+if [[ -n "$extra_os" ]]; then
+    checkout_os="$checkout_os+${extra_os// /+}"
+fi
+gclient_os="${checkout_os//+/ }"
 
 stamp="$GCLIENT_DIR/.zebkit-stamp"
 synced="$GCLIENT_DIR/.zebkit-synced"
@@ -47,15 +62,19 @@ recorded_os="${recorded_os:-linux}"
 link_engine() {
     mkdir -p "$SRC_DIR/zebkit"
     ln -sfn "$ZEBKIT_ROOT/src/engine" "$SRC_DIR/zebkit/engine"
+    # The version, as //zebkit/VERSION for src/engine/BUILD.gn: a link made
+    # here, not one in the repository, which a checkout without symbolic links
+    # (Windows) would turn into a file holding its target.
+    ln -sfn "$ZEBKIT_ROOT/VERSION" "$SRC_DIR/zebkit/VERSION"
     # zebkit's configuration of FFmpeg (scripts/ffmpeg-config.sh).
     ln -sfn "$ZEBKIT_ROOT/src/ffmpeg" "$SRC_DIR/zebkit/ffmpeg"
     # What scripts/macos-toolchain.sh set up for building macOS on Linux:
-    # Apple's SDK in a copy of Xcode, and what DEPS fetches for a macOS
-    # checkout.
+    # Apple's SDK in a copy of Xcode (zsdk), and what DEPS fetches for a
+    # macOS checkout.
     local macos="$SDK_DIR/macos"
-    if [[ "$ZEBKIT_HOST" == linux && -d "$macos/xcode" ]]; then
+    if [[ "$ZEBKIT_HOST" == linux && -d "$MACOS_SDK/xcode" && -d "$macos/cipd" ]]; then
         mkdir -p "$SRC_DIR/build/mac_files"
-        ln -sfn "$macos/xcode" "$SRC_DIR/build/mac_files/xcode_binaries"
+        ln -sfn "$MACOS_SDK/xcode" "$SRC_DIR/build/mac_files/xcode_binaries"
         ln -sfn "$macos/cipd/mig" "$SRC_DIR/third_party/mig/bin"
         # ui/gl/resources holds nothing else since Chromium 157.
         mkdir -p "$SRC_DIR/ui/gl/resources"
@@ -141,7 +160,7 @@ solutions = [{
         "checkout_pgo_profiles": $checkout_pgo,
     },
 }]
-target_os = ["$checkout_os"]
+target_os = [$(printf '"%s", ' $gclient_os | sed 's/, $//')]
 EOF
 
 # Undo the previous series: files it created are removed, files it changed

@@ -53,6 +53,7 @@
 #include "base/check.h"
 #include "base/containers/flat_map.h"
 #include "base/functional/bind.h"
+#include "base/functional/callback_helpers.h"
 #include "base/memory/raw_ptr.h"
 #include "base/memory/read_only_shared_memory_region.h"
 #include "base/memory/ref_counted.h"
@@ -60,9 +61,13 @@
 #include "base/memory/unsafe_shared_memory_region.h"
 #include "base/memory/weak_ptr.h"
 #include "base/no_destructor.h"
+#include "base/scoped_multi_source_observation.h"
 #include "base/numerics/clamped_math.h"
 #include "base/strings/utf_string_conversions.h"
+#include "base/task/sequenced_task_runner.h"
+#include "base/task/thread_pool.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "base/unguessable_token.h"
 #include "build/build_config.h"
 #include "components/input/native_web_keyboard_event.h"
@@ -72,6 +77,7 @@
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/embedder_widget_hooks.h"
 #include "content/public/browser/gpu_data_manager.h"
+#include "content/public/browser/gpu_data_manager_observer.h"
 #include "gpu/config/gpu_info.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/render_widget_host.h"
@@ -108,6 +114,7 @@
 #include "ui/gfx/geometry/rect_conversions.h"
 #include "ui/gfx/geometry/size_conversions.h"
 #include "ui/gfx/gpu_memory_buffer_handle.h"
+#include "zebkit/engine/c_api_util.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/offscreen.h"
 #include "zebkit/engine/page_internal.h"
@@ -131,6 +138,7 @@
 
 #if BUILDFLAG(IS_MAC)
 #include <IOSurface/IOSurfaceRef.h>
+#include <mach/kern_return.h>
 
 #include <deque>
 
@@ -170,6 +178,12 @@ class Buffer : public base::RefCountedThreadSafe<Buffer> {
   base::WritableSharedMemoryMapping writable_mapping;
   int fd = -1;
   void* handle = nullptr;  // Windows' file mapping, in place of fd.
+  // Where the pixels start in a GPU handle's shared memory, and its rows'
+  // stride (0: the frame's own).
+  size_t offset = 0;
+  size_t stride = 0;
+  // When a frame last came in it (FrameStream::BufferFor()).
+  uint64_t used = 0;
   // A GPU buffer: an IOSurface, or a dmabuf's planes.
   gfx::GpuMemoryBufferHandle gpu;
 
@@ -192,6 +206,13 @@ class Buffer : public base::RefCountedThreadSafe<Buffer> {
   friend class base::RefCountedThreadSafe<Buffer>;
   ~Buffer() = default;
 };
+
+// @buffer used now, for the eviction of the least recently used.
+const scoped_refptr<Buffer>& Used(const scoped_refptr<Buffer>& buffer) {
+  static uint64_t clock = 0;
+  buffer->used = ++clock;
+  return buffer;
+}
 
 uint64_t NextBufferId() {
   static uint64_t next = 0;
@@ -228,13 +249,23 @@ struct Surface {
 };
 #endif
 
+#if BUILDFLAG(IS_MAC)
+bool CopyIntoSurface(gfx::ScopedIOSurface surface,
+                     scoped_refptr<Buffer> buffer,
+                     const uint8_t* pixels,
+                     size_t stride,
+                     const gfx::Rect& region);
+#endif
+
 // The frames of one widget, the view's page or a popup: a capturer on its
 // frame sink, and what the application holds of them.
-class FrameStream : public viz::mojom::FrameSinkVideoConsumer {
+class FrameStream : public viz::mojom::FrameSinkVideoConsumer,
+                    public content::GpuDataManagerObserver {
  public:
   FrameStream(Offscreen* owner, zebkit_frame_layer layer)
       : owner_(owner), layer_(layer) {}
   ~FrameStream() override {
+    WatchGpu(false);
     if (capturer_)
       capturer_->StopAndResetConsumer();
     // Frames the application holds outlive the stream; a held one is let go.
@@ -282,6 +313,14 @@ class FrameStream : public viz::mojom::FrameSinkVideoConsumer {
       const media::CaptureVersion& capture_version) override {}
   void OnFrameWithEmptyRegionCapture() override {}
   void OnStopped() override;
+  // content::GpuDataManagerObserver: GPU buffers asked for follow what the
+  // GPU process turned out to be.
+  void OnGpuInfoUpdate() override { ApplyBuffers(); }
+  void OnGpuProcessCrashed() override { ApplyBuffers(); }
+  void WatchGpu(bool watch);
+  // Starts the capturer, or starts it again when the buffers it should use
+  // have changed.
+  void ApplyBuffers();
   void OnLog(const std::string& message) override {
     // What the capturer says, for --enable-logging --v=1.
     VLOG(1) << "zebkit: off-screen frames: " << message;
@@ -289,12 +328,31 @@ class FrameStream : public viz::mojom::FrameSinkVideoConsumer {
 
   scoped_refptr<Buffer> BufferFor(media::mojom::VideoBufferHandlePtr data);
   void Deliver(std::unique_ptr<Frame> frame);
+  // @frame to the application, whose it is until it releases it.
+  void Hand(std::unique_ptr<Frame> frame);
 #if BUILDFLAG(IS_MAC)
   // macOS: a frame read back into shared memory, copied into an IOSurface
   // of the stream's own (the part that changed since that surface last
-  // held a frame), which the application gets in its place.
-  void CopyToSurface(Frame* frame);
+  // held a frame), which the application gets in its place. The surface
+  // and the part are chosen here; the copy is made on copier_, a sequence
+  // of the thread pool, and the frame goes on from Copied(), in order.
+  struct SurfaceCopy {
+    gfx::ScopedIOSurface ref;
+    uint64_t id = 0;
+    gfx::Rect region;
+  };
+  std::optional<SurfaceCopy> PrepareCopy(Frame* frame);
+  void Copied(std::unique_ptr<Frame> frame, uint64_t surface_id,
+              gfx::ScopedIOSurface ref, bool copied);
+  // A frame that needed no copy, behind one still being made (Deliver()).
+  void Queued(std::unique_ptr<Frame> frame);
   bool copy_to_surface_ = false;
+  scoped_refptr<base::SequencedTaskRunner> copier_;
+  // Frames on copier_, copied or queued behind a copy: until it is back to
+  // 0, a frame that needs no copy goes behind them, so that frames reach
+  // the application in order (after ApplyBuffers() turned the copies off,
+  // or when no surface could be made for one).
+  int on_copier_ = 0;
   std::vector<Surface> surfaces_;
   // The damage of the frames delivered lately, by sequence.
   std::deque<std::pair<uint64_t, gfx::Rect>> history_;
@@ -306,6 +364,10 @@ class FrameStream : public viz::mojom::FrameSinkVideoConsumer {
   std::unique_ptr<viz::ClientFrameSinkVideoCapturer> capturer_;
   viz::mojom::BufferFormatPreference preference_ =
       viz::mojom::BufferFormatPreference::kDefault;
+  zebkit_frame_buffers buffers_asked_ = ZEBKIT_BUFFERS_AUTO;
+  bool watching_gpu_ = false;
+  // capturer_ has been started.
+  bool capturing_ = false;
   gfx::Size pixel_size_;
   gfx::Rect bounds_css_;
   uint64_t sequence_ = 0;
@@ -323,6 +385,58 @@ class FrameStream : public viz::mojom::FrameSinkVideoConsumer {
   base::WeakPtrFactory<FrameStream> weak_factory_{this};
 };
 
+class Offscreen;
+
+// The off-screen view of each widget its pages draw in, for the widget hooks
+// (a cursor, a screen), without a walk of every view's frames. A widget is
+// here from its frame's creation (or its popup's showing) until it goes or
+// its view does.
+class WidgetOwners : public content::RenderWidgetHostObserver {
+ public:
+  static WidgetOwners& Get() {
+    static base::NoDestructor<WidgetOwners> owners;
+    return *owners;
+  }
+
+  void Add(content::RenderWidgetHost* widget, Offscreen* owner) {
+    if (!widget)
+      return;
+    auto [it, added] = owners_.try_emplace(widget, owner);
+    if (added)
+      observations_.AddObservation(widget);
+    else
+      it->second = owner;
+  }
+
+  Offscreen* Find(content::RenderWidgetHost* widget) const {
+    auto it = owners_.find(widget);
+    return it != owners_.end() ? it->second.get() : nullptr;
+  }
+
+  void RemoveOwner(Offscreen* owner) {
+    for (auto it = owners_.begin(); it != owners_.end();) {
+      if (it->second != owner) {
+        ++it;
+        continue;
+      }
+      observations_.RemoveObservation(it->first);
+      it = owners_.erase(it);
+    }
+  }
+
+ private:
+  // content::RenderWidgetHostObserver
+  void RenderWidgetHostDestroyed(content::RenderWidgetHost* widget) override {
+    observations_.RemoveObservation(widget);
+    owners_.erase(widget);
+  }
+
+  std::map<content::RenderWidgetHost*, raw_ptr<Offscreen>> owners_;
+  base::ScopedMultiSourceObservation<content::RenderWidgetHost,
+                                     content::RenderWidgetHostObserver>
+      observations_{this};
+};
+
 // What an off-screen view has besides its zebkit_view.
 class Offscreen : public content::WebContentsObserver,
                   public content::RenderWidgetHostObserver {
@@ -332,6 +446,10 @@ class Offscreen : public content::WebContentsObserver,
 
   static Offscreen* Of(zebkit_view* view);
   static Offscreen* OfContents(content::WebContents* contents);
+  // The view a widget of a page draws in: its frames', its popup's. With
+  // @walk, a widget not seen yet is looked for in every off-screen view's
+  // frames (one whose frame is still being made).
+  static Offscreen* OfWidget(content::RenderWidgetHost* widget, bool walk);
   static std::map<zebkit_view*, Offscreen*>& All();
 
   zebkit_view* view() const { return view_; }
@@ -366,10 +484,11 @@ class Offscreen : public content::WebContentsObserver,
     if (on_frame_)
       on_frame_(view_, frame, on_frame_data_);
   }
+  // The application takes frames.
+  bool wants_frames() const { return !!on_frame_; }
 
   void PopupShown(content::RenderWidgetHost* popup, const gfx::Rect& screen);
   void CursorChanged(const ui::Cursor& cursor);
-  bool Owns(content::RenderWidgetHost* widget);
   bool IsPopup(content::RenderWidgetHost* widget) const { return widget && widget == popup_; }
 
   zebkit_frame_buffers buffers() const { return buffers_; }
@@ -385,6 +504,7 @@ class Offscreen : public content::WebContentsObserver,
 
  private:
   // content::WebContentsObserver
+  void RenderFrameCreated(content::RenderFrameHost* frame) override;
   void RenderFrameHostChanged(content::RenderFrameHost* old_host,
                               content::RenderFrameHost* new_host) override;
   void RenderViewReady() override;
@@ -403,6 +523,8 @@ class Offscreen : public content::WebContentsObserver,
   // the caret follow it.
   void AttachMainWidget();
   void ClosePopup();
+  // The forced frames after a resize (SetSize()).
+  void RefreshAfterResize();
   void CaretChanged();
   void PlaceWindow();
   gfx::Size PixelSize(content::RenderWidgetHostView* view) const;
@@ -439,12 +561,12 @@ class Offscreen : public content::WebContentsObserver,
   // A view's scale on Windows (ApplyScale()).
   void ApplyScale();
 #endif
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   float own_scale_ = 1;
-#endif
 #if BUILDFLAG(IS_LINUX)
   std::optional<display::Display> own_display_;
 #endif
+  base::OneShotTimer refresh_timer_;
+  int refresh_step_ = 0;
   base::WeakPtrFactory<Offscreen> weak_factory_{this};
 };
 
@@ -468,37 +590,69 @@ void FrameStream::Start(content::RenderWidgetHostView* view,
   if (!pixel_size_.IsEmpty())
     capturer_->SetResolutionConstraints(pixel_size_, pixel_size_, false);
   SetFrameRate(fps);
+  buffers_asked_ = buffers;
+  WatchGpu(buffers == ZEBKIT_BUFFERS_GPU);
+  ApplyBuffers();
+}
+
+void FrameStream::WatchGpu(bool watch) {
+  if (watch == watching_gpu_)
+    return;
+  watching_gpu_ = watch;
+  if (watch)
+    content::GpuDataManager::GetInstance()->AddObserver(this);
+  else
+    content::GpuDataManager::GetInstance()->RemoveObserver(this);
+}
+
+void FrameStream::ApplyBuffers() {
+  if (!capturer_)
+    return;
   // IOSurfaces on macOS, which the GPU draws into; on Linux shared memory
   // by default, which every system has: a dmabuf needs a GPU that makes
   // them, and a host that imports them.
-  bool gpu = buffers == ZEBKIT_BUFFERS_GPU;
-  // Without a GPU (SwiftShader, software compositing) there are no GPU
-  // buffers to ask for: viz would stop on the request.
-  if (!content::GpuDataManager::GetInstance()->HardwareAccelerationEnabled())
+  bool gpu = buffers_asked_ == ZEBKIT_BUFFERS_GPU;
+  // Only once the GPU process has said what it is, and it is a GPU: without
+  // one (SwiftShader, software compositing) a request for GPU buffers makes
+  // each GPU process die, and Chromium ends the engine after a few. Until
+  // then, and after a fall back, shared memory (OnGpuInfoUpdate() asks again).
+  content::GpuDataManager* gpu_data = content::GpuDataManager::GetInstance();
+  if (!gpu_data->IsEssentialGpuInfoAvailable() || !gpu_data->HardwareAccelerationEnabled())
     gpu = false;
 #if BUILDFLAG(IS_WIN)
   // viz asks for a shared texture the GPU process cannot make where D3D's shared
   // images are not there, as under VMware's display adapter, and the GPU process
   // dies on it.
-  if (!content::GpuDataManager::GetInstance()->GetGPUInfo().shared_image_d3d)
+  if (!gpu_data->GetGPUInfo().shared_image_d3d)
     gpu = false;
 #endif
+  const auto preference =
+      gpu ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
+          : viz::mojom::BufferFormatPreference::kDefault;
+  const bool restart = capturing_;
+  if (restart && preference == preference_)
+    return;
+  if (restart) {
+    VLOG(1) << "zebkit: off-screen frames: GPU buffers " << (gpu ? "usable" : "not usable") << " now";
+    capturer_->StopAndResetConsumer();
+  }
 #if BUILDFLAG(IS_MAC)
   // IOSurfaces by default: the GPU's read back, copied into surfaces of
   // the engine's. viz's own IOSurfaces (ZEBKIT_BUFFERS_GPU) come only for
   // a page in a window on the screen for now.
-  copy_to_surface_ = !gpu && buffers != ZEBKIT_BUFFERS_SHARED_MEMORY;
+  copy_to_surface_ = !gpu && buffers_asked_ != ZEBKIT_BUFFERS_SHARED_MEMORY;
   surfaces_.clear();
   history_.clear();
 #endif
-  preference_ = gpu
-                    ? viz::mojom::BufferFormatPreference::kPreferMappableSharedImage
-                    : viz::mojom::BufferFormatPreference::kDefault;
+  preference_ = preference;
   force_next_ = true;
+  capturing_ = true;
   capturer_->Start(this, preference_);
 }
 
 void FrameStream::Stop() {
+  WatchGpu(false);
+  capturing_ = false;
   if (!capturer_)
     return;
   capturer_->StopAndResetConsumer();
@@ -555,7 +709,7 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
       return nullptr;
     key = "shm:" + region.GetGUID().ToString();
     if (auto it = buffers_.find(key); it != buffers_.end())
-      return it->second;
+      return Used(it->second);
     buffer->read_only = std::move(region);
     buffer->read_only_mapping = buffer->read_only.Map();
     if (!buffer->read_only_mapping.IsValid())
@@ -571,7 +725,7 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
       return nullptr;
     key = "shm:" + region.GetGUID().ToString();
     if (auto it = buffers_.find(key); it != buffers_.end())
-      return it->second;
+      return Used(it->second);
     buffer->writable = std::move(region);
     buffer->writable_mapping = buffer->writable.Map();
     if (!buffer->writable_mapping.IsValid())
@@ -585,12 +739,15 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
     gfx::GpuMemoryBufferHandle& handle = data->get_gpu_memory_buffer_handle();
     switch (handle.type) {
       case gfx::SHARED_MEMORY_BUFFER: {
+        // Before the region is moved out of the handle.
+        buffer->offset = handle.offset;
+        buffer->stride = handle.stride;
         base::UnsafeSharedMemoryRegion region = std::move(handle).region();
         if (!region.IsValid())
           return nullptr;
         key = "shm:" + region.GetGUID().ToString();
         if (auto it = buffers_.find(key); it != buffers_.end())
-          return it->second;
+          return Used(it->second);
         buffer->writable = std::move(region);
         buffer->writable_mapping = buffer->writable.Map();
         if (!buffer->writable_mapping.IsValid())
@@ -609,7 +766,7 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
           return nullptr;
         key = "iosurface:" + std::to_string(IOSurfaceGetID(surface));
         if (auto it = buffers_.find(key); it != buffers_.end())
-          return it->second;
+          return Used(it->second);
         buffer->gpu = std::move(handle);
         break;
       }
@@ -620,7 +777,7 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
           return nullptr;
         key = "dxgi:" + dxgi.token().ToString();
         if (auto it = buffers_.find(key); it != buffers_.end())
-          return it->second;
+          return Used(it->second);
         buffer->gpu = std::move(handle);
         break;
       }
@@ -635,7 +792,7 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
         key = "dmabuf:" + std::to_string(info.st_dev) + ":" +
               std::to_string(info.st_ino);
         if (auto it = buffers_.find(key); it != buffers_.end())
-          return it->second;
+          return Used(it->second);
         buffer->gpu = std::move(handle);
         break;
       }
@@ -648,10 +805,15 @@ scoped_refptr<Buffer> FrameStream::BufferFor(
   }
   buffer->id = NextBufferId();
   // A pool is recreated when the size changes: buffers of an old one are
-  // not seen again. Keep a pool's worth.
-  if (buffers_.size() >= 16)
-    buffers_.clear();
-  buffers_[key] = buffer;
+  // not seen again. Keep a pool's worth, the least recently used going
+  // first, so that a live buffer keeps its id (the application's cache).
+  if (buffers_.size() >= 16) {
+    auto oldest = std::min_element(buffers_.begin(), buffers_.end(), [](const auto& a, const auto& b) {
+      return a.second->used < b.second->used;
+    });
+    buffers_.erase(oldest);
+  }
+  buffers_[key] = Used(buffer);
   return buffer;
 }
 
@@ -714,15 +876,9 @@ void FrameStream::OnFrameCaptured(
       info->strides ? info->strides->stride_by_plane[0]
                     : static_cast<size_t>(info->coded_size.width()) * 4;
   if (const uint8_t* memory = buffer->memory()) {
-    size_t base_offset = 0;
-    if (buffer->gpu.type == gfx::SHARED_MEMORY_BUFFER)
-      base_offset = buffer->gpu.offset;
     out.kind = ZEBKIT_FRAME_SHARED_MEMORY;
-    out.stride = buffer->gpu.type == gfx::SHARED_MEMORY_BUFFER &&
-                         buffer->gpu.stride
-                     ? buffer->gpu.stride
-                     : stride;
-    out.offset = base_offset + visible.y() * out.stride + visible.x() * 4;
+    out.stride = buffer->stride ? buffer->stride : stride;
+    out.offset = buffer->offset + visible.y() * out.stride + visible.x() * 4;
     out.size = buffer->size();
     out.pixels = memory + out.offset;
     out.fd = buffer->fd;
@@ -776,11 +932,53 @@ void FrameStream::Deliver(std::unique_ptr<Frame> frame) {
   frame->frame.damage = frame->damage.data();
   frame->frame.damage_count = frame->damage.size();
   frame->frame.sequence = ++sequence_;
-#if BUILDFLAG(IS_MAC)
-  if (copy_to_surface_ && frame->frame.kind == ZEBKIT_FRAME_SHARED_MEMORY)
-    CopyToSurface(frame.get());
-#endif
+  // Out from now on, while it is being copied too.
   ++in_flight_;
+#if BUILDFLAG(IS_MAC)
+  if (copy_to_surface_ && frame->frame.kind == ZEBKIT_FRAME_SHARED_MEMORY) {
+    if (std::optional<SurfaceCopy> copy = PrepareCopy(frame.get())) {
+      // Not on this thread: a full-damage 4K frame is 33 MB. The frame
+      // keeps its buffer, and the capturer does not reuse it, until
+      // Copied(); one sequence, whose replies come in the order of the
+      // copies, keeps the frames in order.
+      if (!copier_) {
+        copier_ = base::ThreadPool::CreateSequencedTaskRunner(
+            {base::TaskPriority::USER_BLOCKING,
+             base::TaskShutdownBehavior::SKIP_ON_SHUTDOWN});
+      }
+      // Bound first: the reply takes the frame.
+      auto copy_task =
+          base::BindOnce(&CopyIntoSurface, copy->ref, frame->buffer,
+                         frame->frame.pixels, frame->frame.stride, copy->region);
+      auto reply = base::BindOnce(&FrameStream::Copied, weak_factory_.GetWeakPtr(),
+                                  std::move(frame), copy->id, std::move(copy->ref));
+      ++on_copier_;
+      copier_->PostTaskAndReplyWithResult(FROM_HERE, std::move(copy_task),
+                                          std::move(reply));
+      return;
+    }
+  }
+  if (on_copier_ > 0) {
+    // An earlier frame is still being copied: this one goes after it.
+    ++on_copier_;
+    copier_->PostTaskAndReply(FROM_HERE, base::DoNothing(),
+                              base::BindOnce(&FrameStream::Queued,
+                                             weak_factory_.GetWeakPtr(),
+                                             std::move(frame)));
+    return;
+  }
+#endif
+  Hand(std::move(frame));
+}
+
+void FrameStream::Hand(std::unique_ptr<Frame> frame) {
+  if (!owner_->wants_frames()) {
+    // Turned off (zebkit_view_on_frame(view, NULL, NULL)) while the frame
+    // was being copied: nobody takes it, so it is let go here, and its
+    // place among those out with it.
+    Release(frame.release());
+    return;
+  }
   // The application's until it releases it.
   Frame* given = frame.release();
   owner_->DeliverFrame(&given->frame);
@@ -802,7 +1000,7 @@ void FrameStream::Release(Frame* frame) {
 }
 
 #if BUILDFLAG(IS_MAC)
-void FrameStream::CopyToSurface(Frame* frame) {
+std::optional<FrameStream::SurfaceCopy> FrameStream::PrepareCopy(Frame* frame) {
   zebkit_frame& out = frame->frame;
   const gfx::Size size(out.width, out.height);
   const uint64_t sequence = out.sequence;
@@ -827,7 +1025,7 @@ void FrameStream::CopyToSurface(Frame* frame) {
     fresh.ref = gfx::CreateIOSurface(size, viz::SinglePlaneFormat::kBGRA_8888,
                                      /*should_clear=*/false);
     if (!fresh.ref)
-      return;  // Shared memory, then.
+      return std::nullopt;  // Shared memory, then.
     fresh.id = NextBufferId();
     fresh.size = size;
     surfaces_.push_back(std::move(fresh));
@@ -846,32 +1044,71 @@ void FrameStream::CopyToSurface(Frame* frame) {
     }
   }
   region.Intersect(gfx::Rect(size));
+  // The surface is the frame's from now on: what the next frame copies into
+  // another one is counted from this picture.
+  surface->in_use = true;
+  surface->sequence = sequence;
+  return SurfaceCopy{surface->ref, surface->id, region};
+}
 
-  IOSurfaceRef ref = surface->ref.get();
-  IOSurfaceLock(ref, 0, nullptr);
+// On the copier's sequence: @region of the frame at @pixels (rows of @stride
+// bytes, in @buffer, which stays mapped while this runs) into @surface.
+// False when the surface could not be locked.
+bool CopyIntoSurface(gfx::ScopedIOSurface surface,
+                     scoped_refptr<Buffer> buffer,
+                     const uint8_t* pixels,
+                     size_t stride,
+                     const gfx::Rect& region) {
+  IOSurfaceRef ref = surface.get();
+  if (IOSurfaceLock(ref, 0, nullptr) != KERN_SUCCESS)
+    return false;
   uint8_t* base = static_cast<uint8_t*>(IOSurfaceGetBaseAddress(ref));
   const size_t row_bytes = IOSurfaceGetBytesPerRow(ref);
   for (int y = region.y(); y < region.bottom(); ++y) {
     memcpy(base + y * row_bytes + region.x() * 4,
-           out.pixels + y * out.stride + region.x() * 4, region.width() * 4);
+           pixels + y * stride + region.x() * 4, region.width() * 4);
   }
   IOSurfaceUnlock(ref, 0, nullptr);
-  surface->in_use = true;
-  surface->sequence = sequence;
+  return true;
+}
 
-  frame->surface.reset(ref, base::scoped_policy::RETAIN);
+void FrameStream::Queued(std::unique_ptr<Frame> frame) {
+  --on_copier_;
+  Hand(std::move(frame));
+}
+
+void FrameStream::Copied(std::unique_ptr<Frame> frame,
+                         uint64_t surface_id,
+                         gfx::ScopedIOSurface ref,
+                         bool copied) {
+  --on_copier_;
+  if (!copied) {
+    // Not locked: the frame goes as shared memory, as it came, and the
+    // surface's picture is not known any more.
+    for (Surface& surface : surfaces_) {
+      if (surface.id == surface_id) {
+        surface.in_use = false;
+        surface.sequence = 0;
+      }
+    }
+    Hand(std::move(frame));
+    return;
+  }
+  zebkit_frame& out = frame->frame;
   out.kind = ZEBKIT_FRAME_IOSURFACE;
-  out.iosurface = ref;
-  out.buffer_id = surface->id;
+  out.iosurface = ref.get();
+  out.buffer_id = surface_id;
   out.pixels = nullptr;
   out.stride = 0;
   out.fd = -1;
   out.size = 0;
   out.offset = 0;
+  frame->surface = std::move(ref);
   // Copied: the capturer has its buffer back now.
   frame->callbacks->Done();
   frame->done = true;
   frame->buffer = nullptr;
+  Hand(std::move(frame));
 }
 #endif
 
@@ -898,20 +1135,18 @@ void OnPopupShown(content::WebContents* contents,
 // the popup's page, laid out at its view's scale, would be cut to a corner.
 void OnScreenInfos(content::RenderWidgetHost* widget, display::ScreenInfos* infos) {
   if (!infos || infos->screen_infos.empty()) return;
-  for (const auto& [view, offscreen] : Offscreen::All()) {
-    if (!offscreen->Owns(widget)) continue;
+  Offscreen* offscreen = Offscreen::OfWidget(widget, /*walk=*/true);
+  if (!offscreen) return;
 #if BUILDFLAG(IS_LINUX)
-    if (zebkit_is_headless() && !offscreen->IsPopup(widget)) return;
+  if (zebkit_is_headless() && !offscreen->IsPopup(widget)) return;
 #endif
-    auto& current = infos->mutable_current();
-    current.device_scale_factor = offscreen->scale();
-    gfx::Size screen_size = offscreen->size();
-    screen_size.Enlarge(1024, 1024);
-    current.rect.set_size(screen_size);
-    current.available_rect = current.rect;
-    current.display_color_spaces = gfx::DisplayColorSpaces();
-    return;
-  }
+  auto& current = infos->mutable_current();
+  current.device_scale_factor = offscreen->scale();
+  gfx::Size screen_size = offscreen->size();
+  screen_size.Enlarge(1024, 1024);
+  current.rect.set_size(screen_size);
+  current.available_rect = current.rect;
+  current.display_color_spaces = gfx::DisplayColorSpaces();
 }
 #endif
 
@@ -929,17 +1164,8 @@ void InstallHooks() {
   content::SetEmbedderWidgetHooks(hooks);
 }
 
-// Legacy platforms without a per-view backend still share their display scale.
-#if !BUILDFLAG(IS_LINUX) && !BUILDFLAG(IS_MAC) && !BUILDFLAG(IS_WIN)
-float g_scale = 1;
-#endif
-
 float Offscreen::scale() const {
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   return own_scale_;
-#else
-  return g_scale;
-#endif
 }
 
 Offscreen::Offscreen(zebkit_view* view, const gfx::Size& size, float scale)
@@ -958,19 +1184,11 @@ Offscreen::Offscreen(zebkit_view* view, const gfx::Size& size, float scale)
   // page, rather than a menu of the system's.
   std::ignore = web_contents()->ForbidExternalPopupMenus().Release();
 #endif
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
+  web_contents()->ForEachRenderFrameHost([this](content::RenderFrameHost* frame) {
+    WidgetOwners::Get().Add(frame->GetRenderWidgetHost(), this);
+  });
   if (scale > 0) own_scale_ = scale;
   UpdateDisplay();
-#else
-  const bool rescale = scale > 0 && scale != g_scale;
-  if (scale > 0)
-    g_scale = scale;
-  UpdateDisplay();
-  if (rescale) {
-    for (auto& [other, offscreen] : All())
-      offscreen->PlaceWindow();
-  }
-#endif
   PlaceWindow();
   AttachMainWidget();
 #if BUILDFLAG(IS_WIN)
@@ -982,6 +1200,7 @@ Offscreen::~Offscreen() {
   ClosePopup();
   if (main_widget_)
     main_widget_->RemoveObserver(this);
+  WidgetOwners::Get().RemoveOwner(this);
   All().erase(view_);
 #if BUILDFLAG(IS_LINUX)
   if (own_display_)
@@ -1000,9 +1219,30 @@ Offscreen* Offscreen::Of(zebkit_view* view) {
 }
 
 Offscreen* Offscreen::OfContents(content::WebContents* contents) {
-  for (auto& [view, offscreen] : All()) {
-    if (offscreen->web_contents() == contents)
+  zebkit_view* view = ViewOf(contents);
+  return view ? Of(view) : nullptr;
+}
+
+Offscreen* Offscreen::OfWidget(content::RenderWidgetHost* widget, bool walk) {
+  if (!widget)
+    return nullptr;
+  if (Offscreen* found = WidgetOwners::Get().Find(widget))
+    return found;
+  if (!walk)
+    return nullptr;
+  for (const auto& [view, offscreen] : All()) {
+    if (!offscreen->web_contents())
+      continue;
+    bool found = false;
+    offscreen->web_contents()->ForEachRenderFrameHost(
+        [&](content::RenderFrameHost* frame) {
+          if (frame->GetRenderWidgetHost() == widget)
+            found = true;
+        });
+    if (found) {
+      WidgetOwners::Get().Add(widget, offscreen);
       return offscreen;
+    }
   }
   return nullptr;
 }
@@ -1066,14 +1306,10 @@ void Offscreen::UpdateDisplay() {
   // does not fit below its <select> in the view still opens below it.
   largest.Enlarge(1024, 1024);
   display::Display display = display::Screen::Get()->GetPrimaryDisplay();
-#if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   // Preserve the native density of unrelated headless/window views. Owned
   // widgets get their independent density through OnScreenInfos, on Windows
   // through ApplyScale(), instead.
   const float backing_scale = display.device_scale_factor();
-#else
-  const float backing_scale = g_scale;
-#endif
   headless::SetDisplayGeometry(
       display, gfx::Rect(gfx::ScaleToCeiledSize(largest, backing_scale)),
       gfx::Insets(), backing_scale);
@@ -1122,7 +1358,6 @@ void Offscreen::ApplyScale() {
 void Offscreen::SetSize(const gfx::Size& size, float scale) {
   if (!size.IsEmpty())
     size_ = size;
-#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_MAC) || BUILDFLAG(IS_WIN)
   if (scale > 0) own_scale_ = scale;
 #if BUILDFLAG(IS_WIN)
   // The scale first: the window's new size is then laid out and drawn at it, in one
@@ -1145,35 +1380,22 @@ void Offscreen::SetSize(const gfx::Size& size, float scale) {
   if (auto* main = MainWidget())
     main->SynchronizeVisualProperties();
 #endif
-#else
-  // A new scale is every off-screen view's on this platform.
-  const bool rescale = scale > 0 && scale != g_scale;
-  if (scale > 0)
-    g_scale = scale;
-  UpdateDisplay();
-  if (rescale) {
-    for (auto& [view, offscreen] : All())
-      offscreen->PlaceWindow();
-  } else {
-    PlaceWindow();
-  }
-#endif
   main_.SetPixelSize(gfx::ScaleToCeiledSize(size_, this->scale()));
 #if BUILDFLAG(IS_WIN) || BUILDFLAG(IS_LINUX)
   // The page's last frame at the new size can come before the capturer has it, and
-  // an idle page sends no other.
-  for (int ms : {150, 500, 1200}) {
-    base::SingleThreadTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE,
-        base::BindOnce(
-            [](base::WeakPtr<Offscreen> self) {
-              if (self)
-                self->main_.RequestFrame();
-            },
-            weak_factory_.GetWeakPtr()),
-        base::Milliseconds(ms));
-  }
+  // an idle page sends no other: a forced frame 150, 500 and 1200 ms after the
+  // last resize, one timer however many resizes there are.
+  refresh_step_ = 0;
+  refresh_timer_.Start(FROM_HERE, base::Milliseconds(150), this, &Offscreen::RefreshAfterResize);
 #endif
+}
+
+void Offscreen::RefreshAfterResize() {
+  main_.RequestFrame();
+  static constexpr int kNext[] = {350, 700};
+  if (refresh_step_ < static_cast<int>(std::size(kNext)))
+    refresh_timer_.Start(FROM_HERE, base::Milliseconds(kNext[refresh_step_++]), this,
+                         &Offscreen::RefreshAfterResize);
 }
 
 void Offscreen::AttachMainWidget() {
@@ -1190,6 +1412,7 @@ void Offscreen::AttachMainWidget() {
   if (!widget)
     return;
   widget->AddObserver(this);
+  WidgetOwners::Get().Add(widget, this);
 #if BUILDFLAG(IS_MAC) || BUILDFLAG(IS_LINUX)
   content::NotifyEmbedderWidgetScreenInfoChanged(widget);
 #endif
@@ -1271,6 +1494,9 @@ void Offscreen::SetBuffers(zebkit_frame_buffers buffers) {
   buffers_ = buffers;
   if (main_.started())
     main_.Start(MainView(), PixelSize(MainView()), buffers_, fps_);
+  // An open popup's frames in the new kind too.
+  if (popup_frames_ && popup_frames_->started() && popup_ && popup_->GetView())
+    popup_frames_->Start(popup_->GetView(), PixelSize(popup_->GetView()), buffers_, fps_);
 }
 
 void Offscreen::RequestFrame() {
@@ -1318,19 +1544,6 @@ void Offscreen::CaretChanged() {
   }
 }
 
-bool Offscreen::Owns(content::RenderWidgetHost* widget) {
-  if (!widget || !web_contents())
-    return false;
-  if (widget == popup_ || widget == MainWidget())
-    return true;
-  bool found = false;
-  web_contents()->ForEachRenderFrameHost([&](content::RenderFrameHost* frame) {
-    if (frame->GetRenderWidgetHost() == widget)
-      found = true;
-  });
-  return found;
-}
-
 // ---- Popups ----------------------------------------------------------------
 
 void Offscreen::PopupShown(content::RenderWidgetHost* popup,
@@ -1341,6 +1554,7 @@ void Offscreen::PopupShown(content::RenderWidgetHost* popup,
     return;
   popup_ = popup;
   popup_->AddObserver(this);
+  WidgetOwners::Get().Add(popup, this);
   popup_bounds_ = screen;
   popup_bounds_.Offset(-main->GetViewBounds().OffsetFromOrigin());
 #if BUILDFLAG(IS_LINUX)
@@ -1417,8 +1631,14 @@ content::RenderWidgetHost* Offscreen::KeyTarget() {
   return main ? content::GetFocusedRenderWidgetHost(main) : nullptr;
 }
 
+void Offscreen::RenderFrameCreated(content::RenderFrameHost* frame) {
+  WidgetOwners::Get().Add(frame->GetRenderWidgetHost(), this);
+}
+
 void Offscreen::RenderFrameHostChanged(content::RenderFrameHost* old_host,
                                        content::RenderFrameHost* new_host) {
+  if (new_host)
+    WidgetOwners::Get().Add(new_host->GetRenderWidgetHost(), this);
   if (new_host && new_host->IsInPrimaryMainFrame())
     AttachMainWidget();
 }
@@ -1437,6 +1657,8 @@ void Offscreen::WebContentsDestroyed() {
 }
 
 // ---- Input -----------------------------------------------------------------
+
+}  // namespace
 
 int BlinkModifiers(unsigned modifiers) {
   int out = 0;
@@ -1464,6 +1686,8 @@ int BlinkModifiers(unsigned modifiers) {
     out |= blink::WebInputEvent::kIsAutoRepeat;
   return out;
 }
+
+namespace {
 
 blink::WebPointerProperties::Button BlinkButton(zebkit_mouse_button button) {
   using Button = blink::WebPointerProperties::Button;
@@ -1791,12 +2015,10 @@ void Offscreen::CursorChanged(const ui::Cursor& cursor) {
 
 void OnCursorChanged(content::RenderWidgetHost* widget,
                      const ui::Cursor& cursor) {
-  for (auto& [view, offscreen] : Offscreen::All()) {
-    if (offscreen->Owns(widget)) {
-      offscreen->CursorChanged(cursor);
-      return;
-    }
-  }
+  // A widget's cursor comes from a live frame, which RenderFrameCreated()
+  // has told of.
+  if (Offscreen* offscreen = Offscreen::OfWidget(widget, /*walk=*/false))
+    offscreen->CursorChanged(cursor);
 }
 
 void OnPopupShown(content::WebContents* contents,
@@ -1807,6 +2029,10 @@ void OnPopupShown(content::WebContents* contents,
 }
 
 }  // namespace
+
+void DestroyOffscreen(zebkit_view* view) {
+  delete Offscreen::Of(view);
+}
 
 void MakeOffscreenLike(zebkit_view* opener, zebkit_view* popup,
                        const blink::mojom::WindowFeatures& features) {
@@ -1843,12 +2069,33 @@ zebkit_view* zebkit_view_new_offscreen_in(zebkit_context* context,
                                           int width,
                                           int height,
                                           float scale) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  char* error = nullptr;
+  zebkit_view* view =
+      zebkit_view_new_offscreen_ex(context, url, width, height, scale, &error);
+  if (!view && error)
+    LOG(ERROR) << "zebkit: " << error;
+  free(error);
+  return view;
+}
+
+zebkit_view* zebkit_view_new_offscreen_ex(zebkit_context* context,
+                                          const char* url,
+                                          int width,
+                                          int height,
+                                          float scale,
+                                          char** error) {
+  if (error)
+    *error = nullptr;
+  auto fail = [error](std::string_view why) -> zebkit_view* {
+    zebkit::SetError(error, why);
+    return nullptr;
+  };
+  if (!zebkit::CurrentlyOnEngineThread())
+    return fail("views are made on the engine's thread");
 #if BUILDFLAG(IS_WIN)
   if (!zebkit_is_headless()) {
-    LOG(ERROR) << "zebkit: off-screen views are for a process without "
-                  "windows on Windows (--headless)";
-    return nullptr;
+    return fail("off-screen views are for a process without windows on "
+                "Windows (--headless)");
   }
 #elif BUILDFLAG(IS_LINUX)
   // Their root's stub platform window is X11's and headless's so far: on
@@ -1856,22 +2103,23 @@ zebkit_view* zebkit_view_new_offscreen_in(zebkit_context* context,
   auto* linux_ui = ui::LinuxUiDelegate::GetInstance();
   if (!zebkit_is_headless() && linux_ui &&
       linux_ui->GetBackend() == ui::LinuxUiBackend::kWayland) {
-    LOG(ERROR) << "zebkit: off-screen views are not done on Wayland yet: "
-                  "use X11 (the default) or --headless";
-    return nullptr;
+    return fail("off-screen views are not done on Wayland yet: use X11 (the "
+                "default) or --headless");
   }
 #endif
   const gfx::Size size(width > 0 ? width : 800, height > 0 ? height : 600);
+  std::string why;
   zebkit_view* view = zebkit::NewView(context, url, size.width(), size.height(),
-                                      zebkit::Window::Kind::kOffscreen);
+                                      zebkit::Window::Kind::kOffscreen, nullptr, &why);
   if (!view)
-    return nullptr;
+    return fail(why);
   // Deleted with the page (Offscreen::WebContentsDestroyed).
   new Offscreen(view, size, scale);
   return view;
 }
 
 bool zebkit_view_is_offscreen(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
   return Offscreen::Of(view) != nullptr;
 }
 
@@ -1879,6 +2127,7 @@ void zebkit_view_set_size(zebkit_view* view,
                           int width,
                           int height,
                           float scale) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view)) {
     offscreen->SetSize(gfx::Size(std::max(width, 0), std::max(height, 0)),
                        scale);
@@ -1888,6 +2137,7 @@ void zebkit_view_set_size(zebkit_view* view,
 }
 
 void zebkit_view_on_frame(zebkit_view* view, zebkit_frame_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SetOnFrame(func, data);
 }
@@ -1910,22 +2160,26 @@ void zebkit_frame_release(const zebkit_frame* frame) {
 }
 
 void zebkit_view_set_frame_rate(zebkit_view* view, double fps) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SetFrameRate(fps);
 }
 
 void zebkit_view_set_max_frames_in_flight(zebkit_view* view, int count) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SetMaxInFlight(count);
 }
 
 void zebkit_view_set_frame_buffers(zebkit_view* view,
                                    zebkit_frame_buffers buffers) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SetBuffers(buffers);
 }
 
 void zebkit_view_request_frame(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->RequestFrame();
 }
@@ -1945,6 +2199,7 @@ void zebkit_view_send_mouse(zebkit_view* view,
                             zebkit_mouse_button button,
                             int click_count,
                             unsigned modifiers) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SendMouse(type, x, y, button, click_count, modifiers);
 }
@@ -1957,17 +2212,20 @@ void zebkit_view_send_wheel(zebkit_view* view,
                             bool precise,
                             zebkit_wheel_phase phase,
                             unsigned modifiers) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view))
     offscreen->SendWheel(x, y, delta_x, delta_y, precise, phase, modifiers);
 }
 
 void zebkit_view_send_key(zebkit_view* view, const zebkit_key_event* event) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view); offscreen && event)
     offscreen->SendKey(*event);
 }
 
 bool zebkit_view_send_key_with_commands(zebkit_view* view, const zebkit_key_event* event,
                                         const zebkit_edit_command* commands, size_t count) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
   Offscreen* offscreen = Offscreen::Of(view);
   if (!offscreen || !event || count > 128 || (count && (!commands || event->type != ZEBKIT_KEY_DOWN)))
     return false;
@@ -1985,6 +2243,7 @@ void zebkit_view_ime_set_composition(zebkit_view* view,
                                      const char* text,
                                      int selection_start,
                                      int selection_end) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   const std::u16string composition = base::UTF8ToUTF16(text ? text : "");
   const int length = static_cast<int>(composition.size());
   base::DictValue params;
@@ -1997,12 +2256,14 @@ void zebkit_view_ime_set_composition(zebkit_view* view,
 }
 
 void zebkit_view_ime_commit(zebkit_view* view, const char* text) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   base::DictValue params;
   params.Set("text", text ? text : "");
   view->Send("Input.insertText", std::move(params));
 }
 
 void zebkit_view_ime_cancel(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   // An empty composition takes the composition away.
   base::DictValue params;
   params.Set("text", "");
@@ -2012,43 +2273,22 @@ void zebkit_view_ime_cancel(zebkit_view* view) {
 }
 
 void zebkit_view_on_caret(zebkit_view* view, zebkit_caret_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view)) {
     offscreen->SetOnCaret(func, data);
   }
 }
 
 void zebkit_view_set_focus(zebkit_view* view, bool focused) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view)) {
     view->offscreen_focused_ = focused;
     offscreen->SetFocus(focused);
   }
 }
 
-bool zebkit_view_on_authentication(zebkit_view* view,
-                                   zebkit_authentication_func func,
-                                   void* data) {
-  if (!view)
-    return false;
-  zebkit::AuthenticationHandlerChanged(view);
-  view->on_authentication_ = func;
-  view->on_authentication_data_ = data;
-  return true;
-}
-
-bool zebkit_view_authentication_action(zebkit_view* view, const char* json) {
-  return view && json && zebkit::AuthenticationAction(view, json);
-}
-
-bool zebkit_view_set_authentication_ui(zebkit_view* view, bool enabled) {
-  if (!view)
-    return false;
-  view->authentication_ui_enabled_ = enabled;
-  if (!enabled)
-    zebkit::AuthenticationPolicyDisabled(view);
-  return true;
-}
-
 void zebkit_view_on_cursor(zebkit_view* view, zebkit_cursor_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view)) {
     offscreen->on_cursor_ = func;
     offscreen->on_cursor_data_ = data;
@@ -2056,6 +2296,7 @@ void zebkit_view_on_cursor(zebkit_view* view, zebkit_cursor_func func, void* dat
 }
 
 void zebkit_view_on_popup(zebkit_view* view, zebkit_popup_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (Offscreen* offscreen = Offscreen::Of(view)) {
     offscreen->on_popup_ = func;
     offscreen->on_popup_data_ = data;

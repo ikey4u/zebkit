@@ -83,9 +83,13 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
     textPath(text, x, y) { return this.#op('textPath', String(text), x, y); }
     // The list of operations, for what takes one.
     get operations() { return this.#ops; }
-    // {width, height, data}: RGBA, not premultiplied.
-    pixels() { return send('canvas', 'render', [this.width, this.height, this.#ops, 'pixels']); }
-    png() { return send('canvas', 'render', [this.width, this.height, this.#ops, 'png']); }
+    // {width, height, data}: RGBA, not premultiplied. @over: pixels to draw
+    // over ({data} or bytes, width * height * 4, as pixels() gives them),
+    // the canvas's own picture when null (zebkit_canvas_wrap()).
+    pixels(over = null) { return send('canvas', 'render', [this.width, this.height, this.#ops, 'pixels', over?.data ?? over]); }
+    png(over = null) { return send('canvas', 'render', [this.width, this.height, this.#ops, 'png', over?.data ?? over]); }
+    // The advance of @text in the font set last, in the canvas's units.
+    measureText(text) { return send('canvas', 'measure', [this.width || 1, this.height || 1, this.#ops, String(text)]); }
   }
 
   // zebkit.pdf.use(plugin): what every document opened from now on runs through.
@@ -403,7 +407,10 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
     }
     flattenAnnotation(index, annotation) {
       return this.#around('annotation.flatten', {page: index, index: annotation},
-                          ({page, index: at}) => this.#call('flattenAnnotation', page, at));
+                          ({page, index: at}) => {
+                            this.#ocr.delete(page);
+                            return this.#call('flattenAnnotation', page, at);
+                          });
     }
     // A page of another open document, as vectors, the appearance of a stamp.
     stampFromPage(index, annotation, source, sourcePage) {
@@ -455,14 +462,20 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
     }
     flatten(index, {print = false} = {}) {
       return this.#around('flatten', {page: index, print},
-                          ({page, print: forPrint}) => this.#call('flatten', page, forPrint));
+                          ({page, print: forPrint}) => {
+                            this.#ocr.delete(page);
+                            return this.#call('flatten', page, forPrint);
+                          });
     }
     // Takes what is under the areas ([[l, b, r, t], ...]; null for the
     // page's redaction marks) out of the page for good, a box of fill
     // (0xRRGGBBAA, 0 for none) over each. The number of areas.
     redact(index, areas = null, fill = 0x000000ff) {
       return this.#around('redact', {page: index, areas: areas ? [...areas].map((a) => [...a]) : null, fill},
-                          ({page, areas: chosen, fill: color}) => this.#call('redact', page, chosen, color));
+                          ({page, areas: chosen, fill: color}) => {
+                            this.#ocr.delete(page);
+                            return this.#call('redact', page, chosen, color);
+                          });
     }
     attachments() { return this.#call('attachments'); }
     attachment(index) { return this.#call('attachment', index); }
@@ -480,7 +493,10 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
     resetForm() { return this.#around('form.reset', {}, () => this.#call('resetForm')); }
     rotatePage(index, rotation) {
       return this.#around('page.rotate', {page: index, rotation},
-                          ({page, rotation: r}) => this.#call('rotatePage', page, r));
+                          ({page, rotation: r}) => {
+                            this.#ocr.delete(page);
+                            return this.#call('rotatePage', page, r);
+                          });
     }
     deletePages(pages) {
       return this.#around('page.delete', {pages: [...pages]}, ({pages: p}) => {
@@ -528,7 +544,21 @@ inline constexpr char kPdfScript[] = R"js(((send) => {
         const hook = eventHook(plugin, 'before', 'open');
         if (hook) current = decided(await hook(current), current, 'open');
       }
-      return started(await send('pdf', 'open', [source, current.password ?? null]), plugins);
+      const chosen = typeof source === 'string' ? current.path : source;
+      return started(await send('pdf', 'open', [chosen, current.password ?? null]), plugins);
+    },
+    // On-demand disk streaming via zebkit_pdf_open_file(); from a page, gated
+    // by the host's global "open" before-hook so only authorized paths open.
+    openFile: async (path, {password = null} = {}) => {
+      if (typeof path !== 'string' || !path)
+        throw new TypeError('openFile() takes a non-empty file path string');
+      const plugins = [...allPlugins];
+      let current = {event: 'open', path, password};
+      for (const plugin of plugins) {
+        const hook = eventHook(plugin, 'before', 'open');
+        if (hook) current = decided(await hook(current), current, 'open');
+      }
+      return started(await send('pdf', 'openFile', [current.path, current.password ?? null]), plugins);
     },
     // An empty document, to build from others' pages.
     create: async () => started(await send('pdf', 'create', []), [...allPlugins]),

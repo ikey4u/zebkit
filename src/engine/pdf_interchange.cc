@@ -147,8 +147,10 @@ void DropReferences(base::Value& value) {
 
 // What travels in entries of its own, standard or not: what the attributes do not say.
 bool TravelsAsEntry(const std::string& key, const std::vector<std::string>& prefixes) {
-  if (key == "Measure" || key == "IT" || key == "ZebkitStampText" || key == "BM" || key == "ZebkitBox")
+  if (key == "Measure" || key == "IT" || key == "ZebkitStampText" ||
+      key == "BM" || key == "ZebkitBox" || key == "EPDF:VerticalAlignment") {
     return true;
+  }
   for (const std::string& prefix : prefixes) {
     if (base::StartsWith(key, prefix))
       return true;
@@ -381,20 +383,24 @@ std::string WriteXfdf(zebkit_pdf* pdf, const std::vector<Written>& all) {
       if (const std::string element = RootElementOf(*rich); !element.empty())
         children += "<contents-richtext>" + element + "</contents-richtext>\n";
     }
+    base::DictValue carried;
     if (const base::DictValue* entries = a.FindDict("entries")) {
       // In "entries" a string that starts with a slash has another before it.
       if (const std::string* da = entries->FindString("DA"))
         children += "<defaultappearance>" + Xml(base::StartsWith(*da, "//") ? da->substr(1) : *da) + "</defaultappearance>\n";
       if (const std::string* ds = entries->FindString("DS"))
         children += "<defaultstyle>" + Xml(*ds) + "</defaultstyle>\n";
-      base::DictValue carried;
       for (const auto [key, value] : *entries) {
         if (TravelsAsEntry(key, prefixes))
           carried.Set(key, value.Clone());
       }
-      if (!carried.empty())
-        children += "<zebkit-entries>" + Xml(base::WriteJson(carried).value_or("{}")) + "</zebkit-entries>\n";
     }
+    if (const std::string* blend = a.FindString("blend");
+        blend && !blend->empty() && !carried.contains("BM")) {
+      carried.Set("BM", "/" + *blend);
+    }
+    if (!carried.empty())
+      children += "<zebkit-entries>" + Xml(base::WriteJson(carried).value_or("{}")) + "</zebkit-entries>\n";
     if (const base::ListValue* ink = a.FindList("ink")) {
       children += "<inklist>\n";
       for (const base::Value& stroke : *ink) {

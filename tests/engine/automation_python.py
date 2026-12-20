@@ -11,24 +11,12 @@ Exit 0 when every check passes.
 
 import math
 import os
-import re
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bindings", "python"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import zebkit  # noqa: E402
+from harness import check, finish, zebkit  # noqa: E402
 from zebkit.automation import Page, TimeoutError, expect, listen, new_context, run  # noqa: E402
-
-failures = []
-checks = 0
-
-
-def check(ok, what, detail=None):
-    global checks
-    checks += 1
-    print(("ok   " if ok else "FAIL ") + what + (": %r" % (detail,) if detail is not None else ""), flush=True)
-    if not ok:
-        failures.append(what)
 
 
 async def test(base):
@@ -150,10 +138,13 @@ async def test(base):
 
     await page.tracing.start(screenshots=True)
     await page.locator("#go").click()
-    trace = await page.tracing.stop(os.path.join(os.environ.get("TMPDIR", "/tmp"), "zebkit-python-%d.zip" % os.getpid()))
-    check(trace and open(trace, "rb").read(2) == b"PK", "tracing.stop() writes the zip", trace)
-    if trace:
-        os.unlink(trace)
+    zip_path = os.path.join(os.environ.get("TMPDIR", "/tmp"), "zebkit-python-%d.zip" % os.getpid())
+    try:
+        trace = await page.tracing.stop(zip_path)
+        check(trace and open(trace, "rb").read(2) == b"PK", "tracing.stop() writes the zip", trace)
+    finally:
+        if os.path.exists(zip_path):
+            os.unlink(zip_path)
 
     context = await new_context(viewport={"width": 640, "height": 480}, user_agent="zebkit-python-context")
     other = await context.new_page()
@@ -179,12 +170,12 @@ def main():
         def finished(done):
             if done._error is not None:
                 check(False, "the test ran to the end", repr(done._error))
-            print("%d of %d checks passed" % (checks - len(failures), checks), flush=True)
             zebkit.quit()
         future.add_done_callback(finished)
 
     code = zebkit.main(ready, ["python"] + sys.argv[2:])
-    sys.exit(1 if code or failures or not checks else 0)
+    result = finish()
+    sys.exit(1 if code else result)
 
 
 if __name__ == "__main__":

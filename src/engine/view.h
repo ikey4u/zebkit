@@ -20,6 +20,7 @@
 #include "base/values.h"
 #include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/devtools_agent_host_client.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_view_delegate.h"
 #include "url/gurl.h"
@@ -64,6 +65,10 @@ struct PageCall {
 
   // The page's view, for zebkit.app; null for the application's script.
   zebkit_view* view = nullptr;
+  // The page's document, and the application's script that called: what they
+  // open (zebkit.pdf) is theirs alone, and goes with them.
+  content::WeakDocumentPtr document;
+  const void* script = nullptr;
   CallReply reply;
   // Set beside reply for a page's call; either answers it.
   TextReply text_reply;
@@ -94,9 +99,27 @@ std::optional<std::string> GetBytes(const base::Value* value);
 // closed with it.
 void CallPdf(PageCall call);
 void ClosePdfsOf(const zebkit_view* view);
+// Those of a view's documents that have gone (navigated away, frame deleted).
+// While RenderFrameDeleted(@frame), that frame's too.
+void ClosePdfsOfGoneDocuments(const zebkit_view* view,
+                              const content::RenderFrameHost* frame = nullptr);
+// Those an application's script opened, when it ends.
+void ClosePdfsOfScript(const void* script);
 
 // The view of a page, or null.
 zebkit_view* ViewOf(content::WebContents* contents);
+// Closes @view as a task, when it is still open then: for a view closed by
+// what happens to another (its parent's window going), told inside that.
+void CloseSoon(base::WeakPtr<zebkit_view> view);
+// The paths of files dropped on @view's page, to its zebkit.pathForFile(),
+// before the page has the drop; @done runs once the page has them (or the
+// view has gone).
+void TellDroppedPaths(zebkit_view* view,
+                      const std::vector<base::FilePath>& paths,
+                      base::OnceClosure done);
+// The page's renderer stopped or started answering again
+// (zebkit_view_on_responsiveness()).
+void TellResponsiveness(content::WebContents* contents, bool responsive);
 
 // A new window a page asks for: to its view's application when it said so
 // (Window::SetNewWindowHandler()).
@@ -113,6 +136,12 @@ void HandlePopup(content::WebContents* opener,
 // window.open's features ask for when they do, else its opener's.
 void MakeOffscreenLike(zebkit_view* opener, zebkit_view* popup,
                        const blink::mojom::WindowFeatures& features);
+// The application's ZEBKIT_MODIFIER_* as Blink's (offscreen.cc), for
+// off-screen input and drags.
+int BlinkModifiers(unsigned modifiers);
+// A closing view's off-screen state goes before its on_close, so that what
+// it tells the application (a popup closing) has the view still alive.
+void DestroyOffscreen(zebkit_view* view);
 // Whether a window.open() waits, in the opener's script, for its popup's
 // DevTools session (automation holds popups as Chromium's DevTools does with
 // Target.setAutoAttach, so their first script has the context's scripts).
@@ -143,6 +172,9 @@ struct zebkit_view : public content::WebContentsObserver,
   ~zebkit_view() override;
 
   static std::set<zebkit_view*>& Views();
+  // Views are made in this order (Views() is in no order of theirs).
+  const uint64_t created_ = ++next_created_;
+  static inline uint64_t next_created_ = 0;
 
   zebkit::Window* window();
   void Close();
@@ -155,6 +187,10 @@ struct zebkit_view : public content::WebContentsObserver,
   // Loads @url, once the scripts for new documents that were just asked
   // for (zebkit.*, zebkit_view_add_script()) are in place.
   void LoadUrl(const GURL& url);
+  void Reload();
+  void GoBack();
+  void GoForward();
+  void Stop();
 
   // A script for every new document, before the page's own; with
   // @all_frames in other sites' frames too (their own targets), as
@@ -209,6 +245,17 @@ struct zebkit_view : public content::WebContentsObserver,
     return weak_factory_.GetWeakPtr();
   }
 
+  // One rule for what the application waits for: its callback is called
+  // once, by the operation, or as the view closes, by @cancel, with the view
+  // still alive and before on_close. AddCancel() gives the id the operation's
+  // answer passes to TakeCancel(), true while it is still to answer.
+  int AddCancel(base::OnceClosure cancel) {
+    const int id = next_cancel_++;
+    cancels_[id] = std::move(cancel);
+    return id;
+  }
+  bool TakeCancel(int id) { return cancels_.erase(id) > 0; }
+
   // content::DevToolsAgentHostClient
   void DispatchProtocolMessage(content::DevToolsAgentHost* agent_host,
                                base::span<const uint8_t> message) override;
@@ -228,6 +275,11 @@ struct zebkit_view : public content::WebContentsObserver,
       int32_t line, const std::u16string& source,
       const std::optional<std::u16string>& stack) override;
   void WebContentsDestroyed() override;
+  void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
+
+  // zebkit_view_on_process_gone() and zebkit_view_on_responsiveness(): told
+  // after the fact, as a task.
+  void TellProcess(bool responsiveness, base::DictValue event);
 
   zebkit_load_func on_load_ = nullptr;
   // Made without a URL: the about:blank it starts on is not reported.
@@ -244,8 +296,14 @@ struct zebkit_view : public content::WebContentsObserver,
   void* on_title_data_ = nullptr;
   zebkit_view_func on_close_ = nullptr;
   void* on_close_data_ = nullptr;
-  // The window's title, when the application gave one.
-  std::optional<std::string> window_title_;
+  zebkit_process_func on_process_gone_ = nullptr;
+  void* on_process_gone_data_ = nullptr;
+  uint64_t process_gone_generation_ = 0;
+  zebkit_process_func on_responsiveness_ = nullptr;
+  void* on_responsiveness_data_ = nullptr;
+  uint64_t responsiveness_generation_ = 0;
+  // Told unresponsive and not responsive since: only changes are told.
+  bool unresponsive_ = false;
   zebkit_url_func on_new_window_ = nullptr;
   void* on_new_window_data_ = nullptr;
   zebkit_window_open_func on_window_open_ = nullptr;
@@ -262,10 +320,14 @@ struct zebkit_view : public content::WebContentsObserver,
   void* on_navigation_data_ = nullptr;
   zebkit_navigation_result_func on_navigation_result_ = nullptr;
   void* on_navigation_result_data_ = nullptr;
+  uint64_t navigation_result_generation_ = 0;
   base::DictValue settings_;
   std::optional<zebkit_popup_policy> popup_policy_;
   // "downloads" of the runtime settings: true denies when no function decides.
   std::optional<bool> deny_downloads_;
+  // "webrtcIpHandlingPolicy" of the runtime settings: one of Chromium's names
+  // (blink::kWebRTCIPHandling*), before the engine's and the startup switch.
+  std::optional<std::string> webrtc_ip_policy_;
   base::DictValue window_open_info_;
   zebkit_window_open_event_func on_window_open_event_ = nullptr;
   void* on_window_open_event_data_ = nullptr;
@@ -310,6 +372,9 @@ struct zebkit_view : public content::WebContentsObserver,
   zebkit_download_progress_func on_download_progress_ = nullptr;
   void* on_download_progress_data_ = nullptr;
   uint64_t download_generation_ = 0;
+  zebkit_download_result_func on_download_result_ = nullptr;
+  void* on_download_result_data_ = nullptr;
+  uint64_t download_result_generation_ = 0;
   uint32_t download_timeout_ms_ = 30000;
   zebkit_client_certificate_func on_client_certificate_ = nullptr;
   void* on_client_certificate_data_ = nullptr;
@@ -400,8 +465,36 @@ struct zebkit_view : public content::WebContentsObserver,
     void* data = nullptr;
   };
 
+  enum class NavigationActionKind {
+    kLoadUrl,
+    kReload,
+    kGoBack,
+    kGoForward,
+    kStop,
+  };
+  struct QueuedNavigation {
+    NavigationActionKind kind = NavigationActionKind::kLoadUrl;
+    GURL url;
+  };
+  // Tracks active navigation/observer/protocol frames on the stack so
+  // NavigationController operations invoked reentrantly defer to a UI task
+  // instead of tripping Chromium's in_navigate_to_pending_entry_ CHECK.
+  class ScopedNavigationGuard {
+   public:
+    explicit ScopedNavigationGuard(zebkit_view* view);
+    ScopedNavigationGuard(const ScopedNavigationGuard&) = delete;
+    ScopedNavigationGuard& operator=(const ScopedNavigationGuard&) = delete;
+    ~ScopedNavigationGuard();
+
+   private:
+    base::WeakPtr<zebkit_view> view_;
+  };
+
   bool EnsureSession();
   void MaybeRunDeferredLoad();
+  void QueueNavigation(NavigationActionKind kind, const GURL& url = GURL());
+  void FlushQueuedNavigation();
+  void FlushCrashedSetups();
   void DispatchCommand(base::DictValue message);
   void FlushTargetCommands(const std::string& target);
   void SendTargetCommand(const std::string& target, const std::string& method,
@@ -424,6 +517,8 @@ struct zebkit_view : public content::WebContentsObserver,
   scoped_refptr<content::DevToolsAgentHost> devtools_;
   int next_id_ = 1;
   std::map<int, Reply> pending_;
+  std::map<int, base::OnceClosure> cancels_;
+  int next_cancel_ = 1;
   // A tab session survives primary-frame swaps. Commands are routed only to
   // the page target that was primary when the host issued them.
   std::map<std::string, std::string> protocol_sessions_;
@@ -460,6 +555,13 @@ struct zebkit_view : public content::WebContentsObserver,
   // without them.
   int scripts_pending_ = 0;
   std::optional<GURL> deferred_load_;
+  bool deferred_load_posted_ = false;
+  int navigation_reentrancy_depth_ = 0;
+  std::optional<QueuedNavigation> queued_navigation_;
+  bool queued_navigation_posted_ = false;
+  // Init scripts and UA overrides requested while the renderer is crashed;
+  // applied once a recovery navigation swaps in a live RenderFrameHost.
+  std::vector<base::OnceClosure> crashed_setups_;
   std::map<std::string, GrantEntry> grants_;
   std::map<std::string, Binding> bindings_;
   base::WeakPtrFactory<zebkit_view> weak_factory_{this};

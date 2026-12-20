@@ -527,13 +527,9 @@ bool Finite(double a, double b = 0, double c = 0, double d = 0, double e = 0,
          std::isfinite(d) && std::isfinite(e) && std::isfinite(f);
 }
 
-char* Copy(const std::string& text) {
-  return strdup(text.c_str());
-}
-
 void Failed(char** error, const std::string& message) {
   if (error)
-    *error = Copy(message);
+    *error = strdup(message.c_str());
 }
 
 }  // namespace
@@ -739,7 +735,8 @@ zebkit_canvas* WrapCanvasInPageSpace(uint8_t* rgba,
                                      int height,
                                      size_t stride,
                                      const double m[6]) {
-  zebkit_canvas* canvas = zebkit_canvas_wrap(rgba, width, height, stride, 0, nullptr);
+  zebkit_canvas* canvas = zebkit_canvas_wrap(
+      rgba, width, height, stride, ZEBKIT_CANVAS_UNPREMULTIPLIED, nullptr);
   if (!canvas)
     return nullptr;
   canvas->base = {m[0], m[1], m[2], m[3], m[4], m[5]};

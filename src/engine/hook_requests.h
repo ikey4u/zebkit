@@ -1,7 +1,9 @@
-// The asked model of docs/ROADMAP_HOOKS.md for one hook: single-use requests
+// The asked model of docs/HOOKS.md for one hook: single-use requests
 // on the engine's thread, with a deadline, whose function is the view's or that
 // of the view that opened it (zebkit_view::Decider), and whose outcome is told
-// afterwards. Traits names the hook's members of zebkit_view and its decisions.
+// afterwards, as every hook's ({state, reason}, <zebkit/hooks.h>). Traits names
+// the hook's members of zebkit_view and its decisions. Every asked hook but
+// permissions (permissions.cc, with what is remembered) keeps its requests here.
 
 #ifndef ZEBKIT_ENGINE_HOOK_REQUESTS_H_
 #define ZEBKIT_ENGINE_HOOK_REQUESTS_H_
@@ -24,6 +26,7 @@
 #include "base/time/time.h"
 #include "base/values.h"
 #include "content/public/browser/browser_thread.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/view.h"
 
 namespace zebkit {
@@ -49,6 +52,16 @@ class HookRequests {
   bool Ready() const {
     return active_ && content::BrowserThread::CurrentlyOn(content::BrowserThread::UI);
   }
+  // What an unanswered request does (a deadline passed, a function replaced):
+  // Traits::Unanswered(view) when it depends on the view (navigation's
+  // fail-closed), else Traits::Unanswered().
+  static Decision Unanswered(zebkit_view* view) {
+    if constexpr (requires { Traits::Unanswered(view); })
+      return Traits::Unanswered(view);
+    else
+      return Traits::Unanswered();
+  }
+
   // Ends every request with the refusal, for the engine going down.
   void Stop() {
     active_ = false;
@@ -76,7 +89,9 @@ class HookRequests {
     if (count >= 1024)
       return false;
     const uintptr_t id = next_++;
-    const uint32_t timeout = view->*(Traits::kTimeout);
+    // The deadline of the view that decides, a popup's opener's included.
+    zebkit_view* decider = view->Decider(Traits::kHandler);
+    const uint32_t timeout = (decider ? decider : view)->*(Traits::kTimeout);
     metadata.Set("id", base::NumberToString(id));
     metadata.Set("state", "pending");
     metadata.Set("timeoutMs", static_cast<int>(timeout));
@@ -147,13 +162,13 @@ class HookRequests {
 
   // zebkit_view_on_<hook>: replacing a function ends what it was asked.
   void Install(zebkit_view* view, auto function, void* data) {
-    if (!Ready() || !view || !view->web_contents())
+    if (!Ready() || !zebkit::LiveView(view) || !view->web_contents())
       return;
     if (view->*(Traits::kHandler) == function && view->*(Traits::kData) == data)
       return;
     auto weak = view->GetWeakPtr();
     for (uintptr_t id : IdsOf(view)) {
-      Settle(id, Traits::Unanswered(), "handler-changed");
+      Settle(id, Unanswered(view), "handler-changed");
       if (!weak)
         return;
     }
@@ -162,16 +177,23 @@ class HookRequests {
   }
 
   void Observe(zebkit_view* view, auto function, void* data) {
-    if (!Ready() || !view || !view->web_contents())
+    if (!Ready() || !zebkit::LiveView(view) || !view->web_contents())
       return;
     ++(view->*(Traits::kGeneration));
     view->*(Traits::kResult) = function;
     view->*(Traits::kResultData) = data;
   }
 
+  // For new requests; those past their deadline already are settled first.
   bool SetTimeout(zebkit_view* view, uint32_t milliseconds) {
-    if (!Ready() || !view || !view->web_contents() || !milliseconds || milliseconds > 300000)
+    if (!Ready() || !zebkit::LiveView(view) || !view->web_contents() || !milliseconds || milliseconds > 300000)
       return false;
+    auto weak = view->GetWeakPtr();
+    for (uintptr_t id : IdsOf(view)) {
+      Check(id);
+      if (!weak)
+        return false;
+    }
     view->*(Traits::kTimeout) = milliseconds;
     return true;
   }
@@ -201,7 +223,7 @@ class HookRequests {
     if (!entry->view || !entry->view->web_contents())
       self.Settle(id, Traits::Refusal(), "cancelled");
     else if (base::TimeTicks::Now() >= entry->deadline)
-      self.Settle(id, Traits::Unanswered(), "timeout");
+      self.Settle(id, Unanswered(entry->view.get()), "timeout");
   }
 
   static void Deliver(uintptr_t id) {
@@ -216,7 +238,7 @@ class HookRequests {
       return;
     }
     if (!(decider->*(Traits::kHandler))) {
-      self.Settle(id, Traits::Unanswered(), "handler-changed");
+      self.Settle(id, Unanswered(view.get()), "handler-changed");
       return;
     }
     const std::string json = base::WriteJson(entry->metadata).value_or("{}");
@@ -226,20 +248,26 @@ class HookRequests {
     function(view.get(), reinterpret_cast<typename Traits::Request*>(id), json.c_str(), data);
   }
 
+  // To the view's result function, or that of the opener it inherits from,
+  // as Tell<> (page_hooks.cc) tells.
   static void Report(base::WeakPtr<zebkit_view> view, base::DictValue event) {
-    if (!view || !(view.get()->*(Traits::kResult)))
+    if (!view)
+      return;
+    zebkit_view* teller = view->Decider(Traits::kResult);
+    if (!teller || !(teller->*(Traits::kResult)))
       return;
     base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
         FROM_HERE,
         base::BindOnce(
-            [](base::WeakPtr<zebkit_view> view, uint64_t generation, std::string json) {
-              if (!view || view.get()->*(Traits::kGeneration) != generation ||
-                  !(view.get()->*(Traits::kResult)))
+            [](base::WeakPtr<zebkit_view> view, base::WeakPtr<zebkit_view> teller, uint64_t generation,
+               std::string json) {
+              if (!view || !teller || teller.get()->*(Traits::kGeneration) != generation ||
+                  !(teller.get()->*(Traits::kResult)))
                 return;
-              auto function = view.get()->*(Traits::kResult);
-              function(view.get(), json.c_str(), view.get()->*(Traits::kResultData));
+              auto function = teller.get()->*(Traits::kResult);
+              function(view.get(), json.c_str(), teller.get()->*(Traits::kResultData));
             },
-            view, view.get()->*(Traits::kGeneration),
+            view, teller->GetWeakPtr(), teller->*(Traits::kGeneration),
             base::WriteJson(event).value_or("{}")));
   }
 

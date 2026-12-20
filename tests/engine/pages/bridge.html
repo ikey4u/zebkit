@@ -80,6 +80,14 @@ async function runBridgeTests() {
     return zebkit.pathForFile(new File([], 'report.pdf')) === '/tmp/a/report.pdf' &&
         zebkit.pathForFile(new File([], 'other.pdf')) === '' && zebkit.pathForFile('x') === '';
   });
+  await test('pdf.openFile fails closed without global open hook', async () => {
+    try {
+      await zebkit.pdf.openFile('/etc/hosts');
+      return false;
+    } catch (e) {
+      return /not allowed/i.test(String((e && e.message) || e));
+    }
+  });
   return results;
 }
 </script>

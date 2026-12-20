@@ -1,3 +1,4 @@
+#include "zebkit/engine/c_api_util.h"
 #include "zebkit/engine/window_options.h"
 
 #include <cmath>
@@ -20,15 +21,12 @@ constexpr int kMaxDimension = 1 << 15;
 
 constexpr const char* kCreationFields[] = {"width", "height", "frame", "fallback", "show"};
 constexpr const char* kRuntimeFields[] = {
-    "minWidth", "minHeight", "resizable", "x", "y", "title", "controls", "background",
-    "appearance", "pageFullscreen", "dragRegions",
+    "minWidth", "minHeight", "maxWidth", "maxHeight", "resizable", "minimizable", "maximizable",
+    "closable", "fullscreenable", "movable", "alwaysOnTop", "alwaysOnTopLevel", "opacity", "aspectRatio",
+    "contentProtection", "skipTaskbar",
+    "visibleOnAllWorkspaces", "shadow", "x", "y", "title", "controls", "background",
+    "appearance", "pageFullscreen", "dragRegions", "attachedOrder", "overlayRegions",
 };
-
-bool Fail(std::string* error, std::string message) {
-  if (error)
-    *error = std::move(message);
-  return false;
-}
 
 bool IsCreationField(std::string_view key) {
   for (const char* field : kCreationFields)
@@ -76,22 +74,34 @@ bool Field(const base::DictValue& dict, std::string_view key, std::string* error
   if (!value)
     return true;
   nested = value->GetIfDict();
-  return nested ? true : Fail(error, std::string(key) + ": expected an object");
+  return nested ? true : SetError(error, std::string(key) + ": expected an object");
+}
+
+void MergeGivenDict(base::DictValue& target, const base::DictValue& patch) {
+  for (auto [key, value] : patch) {
+    if (const base::DictValue* sub_patch = value.GetIfDict()) {
+      if (base::DictValue* sub_target = target.FindDict(key)) {
+        MergeGivenDict(*sub_target, *sub_patch);
+        continue;
+      }
+    }
+    target.Set(key, value.Clone());
+  }
 }
 
 bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std::string* error) {
   for (auto [key, value] : dict) {
     if (!IsCreationField(key) && !IsRuntimeField(key))
-      return Fail(error, "unknown window option: " + key);
-    if (popup && key == "dragRegions")
-      return Fail(error, "dragRegions: a popup never has its opener's regions");
+      return SetError(error, "unknown window option: " + key);
+    if (popup && (key == "dragRegions" || key == "attachedOrder" || key == "overlayRegions"))
+      return SetError(error, key + ": not supported on popups");
   }
   auto integer = [&](const char* key, int low, int high, int* out) {
     const base::Value* value = dict.Find(key);
     if (!value)
       return true;
     return Integer(*value, low, high, out) ||
-           Fail(error, std::string(key) + ": expected an integer from " + base::NumberToString(low) + " to " +
+           SetError(error, std::string(key) + ": expected an integer from " + base::NumberToString(low) + " to " +
                            base::NumberToString(high));
   };
   auto boolean = [&](const char* key, bool* out) {
@@ -99,7 +109,7 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
     if (!value)
       return true;
     if (!value->is_bool())
-      return Fail(error, std::string(key) + ": expected a boolean");
+      return SetError(error, std::string(key) + ": expected a boolean");
     *out = value->GetBool();
     return true;
   };
@@ -120,7 +130,7 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
     std::string expected;
     for (const char* name : names)
       expected += (expected.empty() ? "" : ", ") + std::string(name);
-    return Fail(error, std::string(key) + ": expected one of " + expected);
+    return SetError(error, std::string(key) + ": expected one of " + expected);
   };
 
   int width = options->size.width(), height = options->size.height();
@@ -142,22 +152,53 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
   if (!integer("minWidth", 0, kMaxDimension, &min_width) || !integer("minHeight", 0, kMaxDimension, &min_height))
     return false;
   options->minimum = gfx::Size(min_width, min_height);
-  if (!boolean("resizable", &options->resizable))
+  int max_width = options->maximum.width(), max_height = options->maximum.height();
+  if (!integer("maxWidth", 0, kMaxDimension, &max_width) || !integer("maxHeight", 0, kMaxDimension, &max_height))
     return false;
+  // 0 is no limit; one under the minimum is no window at all.
+  if (max_width && max_width < options->minimum.width())
+    return SetError(error, "maxWidth: less than minWidth");
+  if (max_height && max_height < options->minimum.height())
+    return SetError(error, "maxHeight: less than minHeight");
+  options->maximum = gfx::Size(max_width, max_height);
+  if (!boolean("resizable", &options->resizable) || !boolean("minimizable", &options->minimizable) ||
+      !boolean("maximizable", &options->maximizable) || !boolean("closable", &options->closable) ||
+      !boolean("fullscreenable", &options->fullscreenable) || !boolean("movable", &options->movable) ||
+      !boolean("alwaysOnTop", &options->always_on_top) || !boolean("skipTaskbar", &options->skip_taskbar) ||
+      !boolean("visibleOnAllWorkspaces", &options->visible_on_all_workspaces) ||
+      !boolean("shadow", &options->shadow) || !boolean("contentProtection", &options->content_protection))
+    return false;
+  int level = static_cast<int>(options->on_top_level);
+  if (!choice("alwaysOnTopLevel", {"floating", "status", "screen-saver"}, &level))
+    return false;
+  options->on_top_level = static_cast<WindowOptions::OnTopLevel>(level);
+  if (const base::Value* value = dict.Find("aspectRatio")) {
+    const double ratio = value->is_int() || value->is_double() ? value->GetDouble() : -1;
+    if (!std::isfinite(ratio) || ratio < 0 || ratio > 100)
+      return SetError(error, "aspectRatio: expected a number from 0 (none) to 100, width over height");
+    options->aspect_ratio = ratio;
+  }
+  if (const base::Value* value = dict.Find("opacity")) {
+    const double opacity = value->is_int() || value->is_double() ? value->GetDouble() : -1;
+    if (!std::isfinite(opacity) || opacity < 0 || opacity > 1)
+      return SetError(error, "opacity: expected a number from 0 to 1");
+    options->opacity = static_cast<float>(opacity);
+  }
   const bool has_x = dict.Find("x"), has_y = dict.Find("y");
   if (has_x != has_y)
-    return Fail(error, "x and y: both or neither");
+    return SetError(error, "x and y: both or neither");
   if (has_x) {
     int x = 0, y = 0;
     if (!integer("x", -kMaxDimension, kMaxDimension, &x) || !integer("y", -kMaxDimension, kMaxDimension, &y))
       return false;
     options->position = gfx::Point(x, y);
+    options->position_specified = true;
   }
   if (const base::Value* title = dict.Find("title")) {
     if (title->is_none())
       options->title.reset();
     else if (!title->is_string() || title->GetString().size() > 4096)
-      return Fail(error, "title: expected a string of at most 4096 bytes, or null for the page's");
+      return SetError(error, "title: expected a string of at most 4096 bytes, or null for the page's");
     else
       options->title = base::UTF8ToUTF16(title->GetString());
   }
@@ -167,19 +208,19 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
   if (controls) {
     for (auto [key, value] : *controls)
       if (key != "height" && key != "color" && key != "symbolColor")
-        return Fail(error, "controls: unknown key " + key);
+        return SetError(error, "controls: unknown key " + key);
     if (const base::Value* value = controls->Find("height");
         value && !Integer(*value, 0, 200, &options->controls_height))
-      return Fail(error, "controls.height: expected an integer from 0 to 200");
+      return SetError(error, "controls.height: expected an integer from 0 to 200");
     SkColor color;
     if (const base::Value* value = controls->Find("color")) {
       if (!Color(*value, &color))
-        return Fail(error, "controls.color: expected #rrggbb or #rrggbbaa");
+        return SetError(error, "controls.color: expected #rrggbb or #rrggbbaa");
       options->controls_color = color;
     }
     if (const base::Value* value = controls->Find("symbolColor")) {
       if (!Color(*value, &color))
-        return Fail(error, "controls.symbolColor: expected #rrggbb or #rrggbbaa");
+        return SetError(error, "controls.symbolColor: expected #rrggbb or #rrggbbaa");
       options->symbol_color = color;
     }
   }
@@ -188,7 +229,7 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
     if (value->is_none())
       options->background.reset();
     else if (!Color(*value, &color))
-      return Fail(error, "background: expected #rrggbb or #rrggbbaa, or null");
+      return SetError(error, "background: expected #rrggbb or #rrggbbaa, or null");
     else
       options->background = color;
   }
@@ -207,35 +248,63 @@ bool Apply(const base::DictValue& dict, bool popup, WindowOptions* options, std:
   if (regions) {
     for (auto [key, value] : *regions)
       if (key != "source" && key != "origins")
-        return Fail(error, "dragRegions: unknown key " + key);
+        return SetError(error, "dragRegions: unknown key " + key);
     int source = static_cast<int>(options->drag_source);
     const base::Value* given = regions->Find("source");
     if (given) {
       if (!given->is_string())
-        return Fail(error, "dragRegions.source: expected none, css or host");
+        return SetError(error, "dragRegions.source: expected none, css or host");
       const std::string& name = given->GetString();
       if (name == "none") source = 0;
       else if (name == "css") source = 1;
       else if (name == "host") source = 2;
-      else return Fail(error, "dragRegions.source: expected none, css or host");
+      else return SetError(error, "dragRegions.source: expected none, css or host");
     }
     std::vector<url::Origin> origins = options->drag_origins;
     if (const base::Value* list = regions->Find("origins")) {
       if (!list->is_list() || list->GetList().size() > kMaxOrigins)
-        return Fail(error, "dragRegions.origins: expected a list of at most 64 origins");
+        return SetError(error, "dragRegions.origins: expected a list of at most 64 origins");
       origins.clear();
       for (const base::Value& item : list->GetList()) {
         const GURL url(item.is_string() ? item.GetString() : std::string());
         url::Origin origin = url::Origin::Create(url);
         if (!url.is_valid() || origin.opaque() || origin.Serialize() != item.GetString())
-          return Fail(error, "dragRegions.origins: expected serialized origins, such as https://app.example");
+          return SetError(error, "dragRegions.origins: expected serialized origins, such as https://app.example");
         origins.push_back(std::move(origin));
       }
     }
     if (source == 1 && origins.empty())
-      return Fail(error, "dragRegions: css needs the origins whose pages may set regions");
+      return SetError(error, "dragRegions: css needs the origins whose pages may set regions");
     options->drag_source = static_cast<WindowOptions::DragSource>(source);
     options->drag_origins = std::move(origins);
+  }
+  int attached_order = static_cast<int>(options->attached_order);
+  if (!choice("attachedOrder", {"above", "below"}, &attached_order))
+    return false;
+  options->attached_order = static_cast<WindowOptions::AttachedOrder>(attached_order);
+  if (const base::Value* overlays = dict.Find("overlayRegions")) {
+    if (!overlays->is_list() || overlays->GetList().size() > kMaxRegions)
+      return SetError(error, "overlayRegions: expected a list of at most 1024 rectangles");
+    std::vector<gfx::Rect> parsed_overlays;
+    parsed_overlays.reserve(overlays->GetList().size());
+    for (const base::Value& item : overlays->GetList()) {
+      const base::DictValue* rect = item.GetIfDict();
+      if (!rect)
+        return SetError(error, "overlayRegions: each is {x, y, width, height}");
+      for (auto [key, value] : *rect)
+        if (key != "x" && key != "y" && key != "width" && key != "height")
+          return SetError(error, "overlayRegions: unknown key " + key);
+      int x = 0, y = 0, w = 0, h = 0;
+      const base::Value *vx = rect->Find("x"), *vy = rect->Find("y"),
+                        *vw = rect->Find("width"), *vh = rect->Find("height");
+      if (!vx || !vy || !vw || !vh || !Integer(*vx, -kMaxDimension, kMaxDimension, &x) ||
+          !Integer(*vy, -kMaxDimension, kMaxDimension, &y) ||
+          !Integer(*vw, 0, kMaxDimension, &w) || !Integer(*vh, 0, kMaxDimension, &h))
+        return SetError(error, "overlayRegions: x, y, width and height are integers, width and height not negative");
+      if (w > 0 && h > 0)
+        parsed_overlays.emplace_back(x, y, w, h);
+    }
+    options->overlay_regions = std::move(parsed_overlays);
   }
   return true;
 }
@@ -255,8 +324,23 @@ WindowOptions& WindowOptions::operator=(const WindowOptions& other) {
   fallback_to_system = other.fallback_to_system;
   show = other.show;
   minimum = other.minimum;
+  maximum = other.maximum;
   resizable = other.resizable;
+  minimizable = other.minimizable;
+  maximizable = other.maximizable;
+  closable = other.closable;
+  fullscreenable = other.fullscreenable;
+  movable = other.movable;
+  always_on_top = other.always_on_top;
+  opacity = other.opacity;
+  on_top_level = other.on_top_level;
+  aspect_ratio = other.aspect_ratio;
+  content_protection = other.content_protection;
+  skip_taskbar = other.skip_taskbar;
+  visible_on_all_workspaces = other.visible_on_all_workspaces;
+  shadow = other.shadow;
   position = other.position;
+  position_specified = other.position_specified;
   title = other.title;
   controls_height = other.controls_height;
   controls_color = other.controls_color;
@@ -266,6 +350,8 @@ WindowOptions& WindowOptions::operator=(const WindowOptions& other) {
   page_fullscreen = other.page_fullscreen;
   drag_source = other.drag_source;
   drag_origins = other.drag_origins;
+  attached_order = other.attached_order;
+  overlay_regions = other.overlay_regions;
   given = other.given.Clone();
   return *this;
 }
@@ -273,31 +359,31 @@ WindowOptions& WindowOptions::operator=(const WindowOptions& other) {
 bool ParseWindowOptions(std::string_view json, bool at_creation, const WindowOptions& base,
                         WindowOptions* out, std::string* error) {
   if (json.size() > kMaxJson)
-    return Fail(error, "window options: at most 64 KiB of JSON");
+    return SetError(error, "window options: at most 64 KiB of JSON");
   std::optional<base::Value> parsed = base::JSONReader::Read(json, base::JSON_PARSE_RFC);
   if (!parsed || !parsed->is_dict())
-    return Fail(error, "window options: expected a JSON object");
+    return SetError(error, "window options: expected a JSON object");
   const base::DictValue& dict = parsed->GetDict();
   if (!at_creation) {
     for (auto [key, value] : dict)
       if (IsCreationField(key))
-        return Fail(error, "requires-recreate: " + key + " is fixed when the window is made");
+        return SetError(error, "requires-recreate: " + key + " is fixed when the window is made");
   }
   WindowOptions options = base;
+  options.position_specified = false;
   if (!Apply(dict, false, &options, error))
     return false;
-  for (auto [key, value] : dict)
-    options.given.Set(key, value.Clone());
+  MergeGivenDict(options.given, dict);
   *out = std::move(options);
   return true;
 }
 
 bool ParsePopupWindowOptions(std::string_view json, WindowOptions* out, std::string* error) {
   if (json.size() > kMaxJson)
-    return Fail(error, "window options: at most 64 KiB of JSON");
+    return SetError(error, "window options: at most 64 KiB of JSON");
   std::optional<base::Value> parsed = base::JSONReader::Read(json, base::JSON_PARSE_RFC);
   if (!parsed || !parsed->is_dict())
-    return Fail(error, "window options: expected a JSON object");
+    return SetError(error, "window options: expected a JSON object");
   WindowOptions options;
   if (!Apply(parsed->GetDict(), true, &options, error))
     return false;
@@ -306,10 +392,39 @@ bool ParsePopupWindowOptions(std::string_view json, WindowOptions* out, std::str
   return true;
 }
 
+std::string UnsupportedOption(const WindowCapabilities& capabilities, const WindowOptions& options) {
+  struct {
+    const char* name;
+    bool asked;
+    bool honoured;
+    const char* capability;
+  } const checks[] = {
+      {"alwaysOnTop", options.always_on_top, capabilities.always_on_top, "alwaysOnTop"},
+      {"alwaysOnTopLevel", options.on_top_level != WindowOptions::OnTopLevel::kFloating, capabilities.on_top_levels,
+       "onTopLevels"},
+      {"opacity", options.opacity != 1, capabilities.opacity, "opacity"},
+      {"aspectRatio", options.aspect_ratio != 0, capabilities.aspect_ratio, "aspectRatio"},
+      {"contentProtection", options.content_protection, capabilities.content_protection, "contentProtection"},
+      {"minimizable", !options.minimizable, capabilities.buttons, "buttons"},
+      {"maximizable", !options.maximizable, capabilities.buttons, "buttons"},
+      {"closable", !options.closable, capabilities.buttons, "buttons"},
+      {"movable", !options.movable, capabilities.movable, "movable"},
+      {"skipTaskbar", options.skip_taskbar, capabilities.skip_taskbar, "skipTaskbar"},
+      {"visibleOnAllWorkspaces", options.visible_on_all_workspaces, capabilities.visible_on_all_workspaces,
+       "visibleOnAllWorkspaces"},
+      {"shadow", !options.shadow, capabilities.shadow, "shadow"},
+  };
+  for (const auto& check : checks)
+    if (check.asked && !check.honoured)
+      return std::string("unsupported: ") + check.name + " for this window on this system (capabilities." +
+             check.capability + " is false)";
+  return std::string();
+}
+
 std::optional<WindowAction> WindowActionNamed(std::string_view name) {
   using A = WindowAction;
   for (A action : {A::kShow, A::kHide, A::kMinimize, A::kMaximize, A::kRestore, A::kFullscreen,
-                   A::kExitFullscreen, A::kClose})
+                   A::kExitFullscreen, A::kClose, A::kCenter, A::kRequestAttention, A::kCancelAttention})
     if (name == WindowActionName(action))
       return action;
   return std::nullopt;
@@ -325,35 +440,38 @@ const char* WindowActionName(WindowAction action) {
     case WindowAction::kFullscreen: return "fullscreen";
     case WindowAction::kExitFullscreen: return "exit-fullscreen";
     case WindowAction::kClose: return "close";
+    case WindowAction::kCenter: return "center";
+    case WindowAction::kRequestAttention: return "request-attention";
+    case WindowAction::kCancelAttention: return "cancel-attention";
   }
   return "";
 }
 
 bool ParseDragRegions(std::string_view json, std::vector<DragRegion>* out, std::string* error) {
   if (json.size() > kMaxJson)
-    return Fail(error, "drag regions: at most 64 KiB of JSON");
+    return SetError(error, "drag regions: at most 64 KiB of JSON");
   std::optional<base::Value> parsed = base::JSONReader::Read(json, base::JSON_PARSE_RFC);
   if (!parsed || !parsed->is_list() || parsed->GetList().size() > kMaxRegions)
-    return Fail(error, "drag regions: expected a JSON array of at most 1024 rectangles");
+    return SetError(error, "drag regions: expected a JSON array of at most 1024 rectangles");
   std::vector<DragRegion> regions;
   for (const base::Value& item : parsed->GetList()) {
     const base::DictValue* rect = item.GetIfDict();
     int x = 0, y = 0, width = 0, height = 0;
     if (!rect)
-      return Fail(error, "drag regions: each is {x, y, width, height, drag}");
+      return SetError(error, "drag regions: each is {x, y, width, height, drag}");
     for (auto [key, value] : *rect)
       if (key != "x" && key != "y" && key != "width" && key != "height" && key != "drag")
-        return Fail(error, "drag regions: unknown key " + key);
+        return SetError(error, "drag regions: unknown key " + key);
     const base::Value *vx = rect->Find("x"), *vy = rect->Find("y"), *vw = rect->Find("width"),
                       *vh = rect->Find("height");
     if (!vx || !vy || !vw || !vh || !Integer(*vx, -kMaxDimension, kMaxDimension, &x) ||
         !Integer(*vy, -kMaxDimension, kMaxDimension, &y) || !Integer(*vw, 0, kMaxDimension, &width) ||
         !Integer(*vh, 0, kMaxDimension, &height))
-      return Fail(error, "drag regions: x, y, width and height are integers, width and height not negative");
+      return SetError(error, "drag regions: x, y, width and height are integers, width and height not negative");
     DragRegion region{gfx::Rect(x, y, width, height), true};
     if (const base::Value* drag = rect->Find("drag")) {
       if (!drag->is_bool())
-        return Fail(error, "drag regions: drag is a boolean");
+        return SetError(error, "drag regions: drag is a boolean");
       region.drag = drag->GetBool();
     }
     regions.push_back(region);

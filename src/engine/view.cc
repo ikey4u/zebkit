@@ -13,6 +13,9 @@
 #include <string.h>
 
 #include <algorithm>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <tuple>
@@ -26,8 +29,10 @@
 #include "base/files/file_path.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
+#include "base/memory/weak_ptr.h"
 #include "base/task/bind_post_task.h"
 #include "base/task/sequenced_task_runner.h"
+#include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/json/json_reader.h"
 #include "base/json/json_writer.h"
@@ -36,6 +41,8 @@
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/utf_string_conversions.h"
 #include "base/threading/thread_restrictions.h"
+#include "base/command_line.h"
+#include "components/embedder_support/switches.h"
 #include "content/public/browser/browser_task_traits.h"
 #include "content/public/browser/browser_thread.h"
 #include "content/public/browser/navigation_controller.h"
@@ -43,9 +50,11 @@
 #include "content/public/browser/reload_type.h"
 #include "content/public/browser/render_frame_host.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_user_data.h"
 #include "content/public/browser/web_contents_view_delegate.h"
 #include "content/public/common/drop_data.h"
 #include "content/public/browser/render_process_host.h"
+#include "content/public/browser/render_process_host_observer.h"
 #include "zebkit/engine/profile.h"
 #include "zebkit/engine/window.h"
 #include "mojo/public/cpp/bindings/callback_helpers.h"
@@ -55,6 +64,7 @@
 #include "url/gurl.h"
 #include "url/origin.h"
 #include "third_party/blink/public/mojom/devtools/console_message.mojom-shared.h"
+#include "zebkit/engine/device_choosers.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/permissions.h"
 #include "zebkit/engine/certificate_hooks.h"
@@ -64,12 +74,10 @@
 #include "zebkit/engine/popup_metadata.h"
 #include "zebkit/engine/settings.h"
 #include "zebkit/engine/pdf_script.h"
+#include "zebkit/engine/c_api_util.h"
+#include "zebkit/engine/webauthn.h"
 
 namespace {
-
-char* Copy(const std::string& text) {
-  return strdup(text.c_str());
-}
 
 // The page's side of zebkit.*, before any of the page's own script runs:
 // a call goes to the browser through __zebkit_call, a native function each
@@ -138,7 +146,8 @@ constexpr char kBridgeScript[] = R"js((() => {
     // [ok, the result's JSON or the message, its bytes]
     const answer = await native(module, method, json, parts);
     if (!answer[0]) throw new Error(answer[1]);
-    const value = parse(answer[1]);
+    // An empty answer is undefined (zebkit_call_resolve(call, NULL)).
+    const value = answer[1] === '' ? undefined : parse(answer[1]);
     return answer[2] ? decode(value, answer[2]) : value;
   };
   const api = (module, methods) => Object.freeze(Object.fromEntries(
@@ -151,7 +160,7 @@ constexpr char kBridgeScript[] = R"js((() => {
     fs: api('fs', ['readFile', 'readText', 'writeFile', 'readDir', 'stat', 'mkdir', 'remove']),
     compress: (format, bytes, level) => send('compress', 'compress', [format, bytes, level ?? -1]),
     decompress: (format, bytes) => send('compress', 'decompress', [format, bytes]),
-    crypto: api('crypto', ['digest', 'hmac', 'randomBytes']),
+    crypto: api('crypto', ['digest', 'hmac', 'randomBytes', 'aesGcmSeal', 'aesGcmOpen']),
     image: api('image', ['decode', 'encode']),
     url: api('url', ['parse', 'registrableDomain']),
     pdf,
@@ -162,24 +171,63 @@ constexpr char kBridgeScript[] = R"js((() => {
     pathForFile: (file) => {
       if (!(file instanceof File)) return '';
       if (filePaths.has(file)) return filePaths.get(file);
-      const path = dropped.find((p) => (p.split(/[\\/]/).pop() || p) === file.name) || '';
-      if (path) filePaths.set(file, path);
-      return path;
+      // A File the drop did not hand the page as it is (one copied, one of
+      // a frame the paths did not go to): by name, each path given once.
+      const index = dropped.findIndex((p, i) => !taken.has(i) && (p.split(/[\\/]/).pop() || p) === file.name);
+      if (index < 0) return '';
+      taken.add(index);
+      filePaths.set(file, dropped[index]);
+      return dropped[index];
     },
   };
   const filePaths = new WeakMap();
   let dropped = [];
+  let taken = new Set();
   Object.defineProperty(globalThis, '__zebkit_dropped', {
-    value: (paths) => { dropped = Array.isArray(paths) ? paths.map(String) : []; },
+    value: (paths) => { dropped = Array.isArray(paths) ? paths.map(String) : []; taken = new Set(); },
   });
+  // The drop's Files, before any handler of the page's sees them: in the order
+  // of its paths, so that each has its own, files of one name from two
+  // folders too. All or none: another drop's (an element's own) is left, and
+  // so is a drop the page made itself (not isTrusted).
+  const listen = EventTarget.prototype.addEventListener;
+  listen.call(globalThis, 'drop', (event) => {
+    if (!event.isTrusted) return;
+    const files = event.dataTransfer ? event.dataTransfer.files : null;
+    if (!files || files.length === 0 || files.length !== dropped.length) return;
+    for (let i = 0; i < files.length; ++i) {
+      if (files[i].name !== (dropped[i].split(/[\\/]/).pop() || dropped[i])) return;
+    }
+    for (let i = 0; i < files.length; ++i) {
+      filePaths.set(files[i], dropped[i]);
+      taken.add(i);
+    }
+  }, true);
   Object.defineProperty(globalThis, 'zebkit', {value: Object.freeze(zebkit), enumerable: false});
 })();)js";
+
+// The page's view, for ViewOf() without a walk of every view.
+class ViewOfContents : public content::WebContentsUserData<ViewOfContents> {
+ public:
+  zebkit_view* view() const { return view_; }
+
+ private:
+  friend class content::WebContentsUserData<ViewOfContents>;
+  ViewOfContents(content::WebContents* contents, zebkit_view* view)
+      : content::WebContentsUserData<ViewOfContents>(*contents), view_(view) {}
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+
+  const raw_ptr<zebkit_view> view_;
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(ViewOfContents);
 
 }  // namespace
 
 zebkit_view::zebkit_view(zebkit::Window* window)
     : content::WebContentsObserver(window->web_contents()) {
   Views().insert(this);
+  ViewOfContents::CreateForWebContents(window->web_contents(), this);
 }
 
 zebkit_view::~zebkit_view() {
@@ -191,7 +239,9 @@ zebkit_view::~zebkit_view() {
   zebkit::CancelPageHookRequests(this);
   Views().erase(this);
   zebkit::ClosePdfsOf(this);
-  zebkit::DetachView(this);
+  zebkit::DetachView(this, /*restore=*/false);
+  zebkit::CloseViewsAttachedTo(this);
+  zebkit::ForgetAttachedBatch(this);
   zebkit::ForgetAttachedNative(this);
   if (devtools_)
     devtools_->DetachClient(this);
@@ -232,6 +282,10 @@ bool zebkit_view::EnsureSession() {
   pages.Set("type", "page");
   pages.Set("exclude", false);
   filter.Append(std::move(pages));
+  base::DictValue webviews;
+  webviews.Set("type", "webview");
+  webviews.Set("exclude", false);
+  filter.Append(std::move(webviews));
   base::DictValue rest;
   rest.Set("exclude", true);
   filter.Append(std::move(rest));
@@ -469,7 +523,7 @@ void zebkit_view::ProtocolInitializationReply(const std::string& target,
     // left waiting would hold every later command and load for good.
     protocol_ready_targets_.insert(target);
     FailPending("the page initialization scripts could not be installed");
-    if (weak && web_contents()) web_contents()->Stop();
+    if (weak) Stop();
     if (weak) FlushTargetCommands(target);
     if (weak) MaybeRunDeferredLoad();
     return;
@@ -583,12 +637,8 @@ void zebkit_view::Grant(const std::string& origin,
     grants_.erase(origin);
     return;
   }
-  base::FilePath root;
-  if (!files_root.empty()) {
-    base::ScopedAllowBlockingForTesting allow_blocking;
-    root = base::MakeAbsoluteFilePath(zebkit::PathFromUTF8(files_root));
-  }
-  grants_[origin] = {allow, root};
+  // As given: zebkit.fs resolves it where it reads files, off this thread.
+  grants_[origin] = {allow, zebkit::PathFromUTF8(files_root)};
   InstallBridge();
 }
 
@@ -604,6 +654,14 @@ void zebkit_view::Bind(const std::string& name,
 void zebkit_view::InstallBridge() {
   if (bridge_installed_)
     return;
+  if (web_contents() && web_contents()->IsCrashed()) {
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view) {
+          if (view) view->InstallBridge();
+        },
+        GetWeakPtr()));
+    return;
+  }
   bridge_installed_ = true;
   Send("Page.enable", base::DictValue());
   SendScript(base::StrCat({"Object.defineProperty(globalThis, '__zebkit_pdf', "
@@ -614,6 +672,22 @@ void zebkit_view::InstallBridge() {
 
 void zebkit_view::AddScript(const std::string& source, Reply reply, bool all_frames,
                             bool run_immediately) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    auto held = std::make_shared<Reply>(std::move(reply));
+    const int cancel_id = AddCancel(base::BindOnce(
+        [](std::shared_ptr<Reply> held) {
+          if (*held) std::move(*held).Run(nullptr, "the view is closed");
+        },
+        held));
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, std::string source,
+           std::shared_ptr<Reply> held, bool all_frames, bool run_immediately) {
+          if (!view || !view->TakeCancel(cancel_id)) return;
+          view->AddScript(source, std::move(*held), all_frames, run_immediately);
+        },
+        GetWeakPtr(), cancel_id, source, held, all_frames, run_immediately));
+    return;
+  }
   if (all_frames) {
     protocol_all_frame_scripts_.insert(protocol_script_sources_.size());
     AttachFrames();
@@ -658,6 +732,15 @@ void zebkit_view::RefreshOtherProtocolTargets(const std::string& current) {
 
 void zebkit_view::AddWorldScript(const std::string& world, const std::string& source,
                                  bool main_frame_only) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, std::string world, std::string source,
+           bool main_frame_only) {
+          if (view) view->AddWorldScript(world, source, main_frame_only);
+        },
+        GetWeakPtr(), world, source, main_frame_only));
+    return;
+  }
   // As content scripts' all_frames: false. window and top cannot be replaced
   // by a page, and a script of a frame has them before anything else runs.
   const std::string script =
@@ -732,23 +815,174 @@ void zebkit_view::SendScript(const std::string& source, Reply reply, const std::
            weak_factory_.GetWeakPtr(), target, index, std::move(reply)));
 }
 
-void zebkit_view::LoadUrl(const GURL& url) {
-  const bool attaching = devtools_ && !protocol_attach_failed_ && web_contents() &&
-      !protocol_ready_targets_.contains(content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId());
-  if (scripts_pending_ > 0 || protocol_setups_pending_ > 0 || attaching || initial_blank_pending_) {
-    deferred_load_ = url;
+zebkit_view::ScopedNavigationGuard::ScopedNavigationGuard(zebkit_view* view)
+    : view_(view ? view->GetWeakPtr() : nullptr) {
+  if (view_)
+    ++view_->navigation_reentrancy_depth_;
+}
+
+zebkit_view::ScopedNavigationGuard::~ScopedNavigationGuard() {
+  if (view_ && view_->navigation_reentrancy_depth_ > 0)
+    --view_->navigation_reentrancy_depth_;
+}
+
+void zebkit_view::FlushCrashedSetups() {
+  if (crashed_setups_.empty() || !web_contents() || web_contents()->IsCrashed())
     return;
+  std::vector<base::OnceClosure> setups;
+  setups.swap(crashed_setups_);
+  auto weak = GetWeakPtr();
+  for (auto& setup : setups) {
+    std::move(setup).Run();
+    if (!weak)
+      return;
+  }
+}
+
+void zebkit_view::QueueNavigation(NavigationActionKind kind, const GURL& url) {
+  // A newer navigation request supersedes any older deferred URL waiting on
+  // setup completion (for example a load issued from a UA override callback).
+  deferred_load_.reset();
+  queued_navigation_ = QueuedNavigation{kind, url};
+  if (queued_navigation_posted_)
+    return;
+  queued_navigation_posted_ = true;
+  content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE, base::BindOnce(&zebkit_view::FlushQueuedNavigation, GetWeakPtr()));
+}
+
+void zebkit_view::FlushQueuedNavigation() {
+  queued_navigation_posted_ = false;
+  if (!queued_navigation_)
+    return;
+  if (navigation_reentrancy_depth_ > 0) {
+    queued_navigation_posted_ = true;
+    content::GetUIThreadTaskRunner({})->PostTask(
+        FROM_HERE, base::BindOnce(&zebkit_view::FlushQueuedNavigation, GetWeakPtr()));
+    return;
+  }
+  QueuedNavigation action = std::move(*queued_navigation_);
+  queued_navigation_.reset();
+  switch (action.kind) {
+    case NavigationActionKind::kLoadUrl:
+      LoadUrl(action.url);
+      break;
+    case NavigationActionKind::kReload:
+      Reload();
+      break;
+    case NavigationActionKind::kGoBack:
+      GoBack();
+      break;
+    case NavigationActionKind::kGoForward:
+      GoForward();
+      break;
+    case NavigationActionKind::kStop:
+      Stop();
+      break;
+  }
+}
+
+void zebkit_view::LoadUrl(const GURL& url) {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kLoadUrl, url);
+    return;
+  }
+  const bool crashed = web_contents() && web_contents()->IsCrashed();
+  if (crashed) {
+    // A crashed renderer cannot answer FallThrough protocol setup commands
+    // (init scripts, UA overrides) or finish an initial blank commit until a
+    // new navigation swaps the RenderFrameHost. Starting the navigation breaks
+    // that deadlock.
+    initial_blank_pending_ = false;
+  } else {
+    const bool attaching = devtools_ && !protocol_attach_failed_ && web_contents() &&
+        !protocol_ready_targets_.contains(content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId());
+    if (scripts_pending_ > 0 || protocol_setups_pending_ > 0 || attaching || initial_blank_pending_) {
+      deferred_load_ = url;
+      return;
+    }
   }
   // A caller can choose a replacement navigation inside a setup completion.
   // Once it can start immediately, it supersedes any older deferred URL.
+  queued_navigation_.reset();
   deferred_load_.reset();
-  if (zebkit::Window* s = window())
+  if (zebkit::Window* s = window()) {
+    ScopedNavigationGuard guard(this);
     s->LoadURL(url);
+  }
+}
+
+void zebkit_view::Reload() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kReload);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().Reload(content::ReloadType::NORMAL, false);
+  }
+}
+
+void zebkit_view::GoBack() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kGoBack);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents() && web_contents()->GetController().CanGoBack()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().GoBack();
+  }
+}
+
+void zebkit_view::GoForward() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kGoForward);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents() && web_contents()->GetController().CanGoForward()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->GetController().GoForward();
+  }
+}
+
+void zebkit_view::Stop() {
+  if (navigation_reentrancy_depth_ > 0) {
+    QueueNavigation(NavigationActionKind::kStop);
+    return;
+  }
+  queued_navigation_.reset();
+  deferred_load_.reset();
+  if (web_contents()) {
+    ScopedNavigationGuard guard(this);
+    web_contents()->Stop();
+  }
 }
 
 void zebkit_view::MaybeRunDeferredLoad() {
-  if (scripts_pending_ || protocol_setups_pending_ || initial_blank_pending_ || !deferred_load_ ||
-      !web_contents()) return;
+  if (!deferred_load_ || !web_contents()) return;
+  const bool crashed = web_contents()->IsCrashed();
+  if (!crashed && (scripts_pending_ || protocol_setups_pending_ || initial_blank_pending_))
+    return;
+  if (navigation_reentrancy_depth_ > 0) {
+    if (!deferred_load_posted_) {
+      deferred_load_posted_ = true;
+      content::GetUIThreadTaskRunner({})->PostTask(
+          FROM_HERE, base::BindOnce(
+              [](base::WeakPtr<zebkit_view> view) {
+                if (!view) return;
+                view->deferred_load_posted_ = false;
+                view->MaybeRunDeferredLoad();
+              },
+              GetWeakPtr()));
+    }
+    return;
+  }
   GURL url = std::move(*deferred_load_);
   deferred_load_.reset();
   LoadUrl(url);
@@ -765,13 +999,29 @@ void zebkit_view::SetUserAgent(const char* user_agent) {
 }
 
 void zebkit_view::SetUserAgentOverride(base::DictValue params, Reply reply) {
+  if (web_contents() && web_contents()->IsCrashed()) {
+    auto held = std::make_shared<Reply>(std::move(reply));
+    const int cancel_id = AddCancel(base::BindOnce(
+        [](std::shared_ptr<Reply> held) {
+          if (*held) std::move(*held).Run(nullptr, "the view is closed");
+        },
+        held));
+    crashed_setups_.push_back(base::BindOnce(
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, base::DictValue params,
+           std::shared_ptr<Reply> held) {
+          if (!view || !view->TakeCancel(cancel_id)) return;
+          view->SetUserAgentOverride(std::move(params), std::move(*held));
+        },
+        GetWeakPtr(), cancel_id, std::move(params), held));
+    return;
+  }
   const size_t submission = ++protocol_user_agent_submission_;
   auto saved = params.Clone();
   ++protocol_setups_pending_;
-  Send("Emulation.setUserAgentOverride", std::move(params),
-      base::BindOnce([](base::WeakPtr<zebkit_view> view, size_t submission,
-                       base::DictValue saved, Reply reply,
-                       const base::DictValue* result, const std::string& error) {
+  using Finish = base::OnceCallback<void(Reply, const base::DictValue*, const std::string&)>;
+  Finish finish = base::BindOnce([](base::WeakPtr<zebkit_view> view, size_t submission,
+                                    base::DictValue saved, Reply reply,
+                                    const base::DictValue* result, const std::string& error) {
         if (!view) return;
         // Persist only successfully validated overrides. In-flight replies
         // must not replace a newer successful setting with an older one.
@@ -793,7 +1043,39 @@ void zebkit_view::SetUserAgentOverride(base::DictValue params, Reply reply) {
         if (reply) std::move(reply).Run(result, error);
         if (!view || view->protocol_closing_) return;
         view->MaybeRunDeferredLoad();
-      }, GetWeakPtr(), submission, std::move(saved), std::move(reply)));
+      }, GetWeakPtr(), submission, std::move(saved));
+  // The session can answer inside Send() (bad characters in userAgent are
+  // refused at once): then the answer, and the deferred load after it, wait
+  // for a task, so that the caller is always told after its call returns
+  // (zebkit_view_set_user_agent_override()); loads wait meanwhile. A view
+  // closed first tells the caller so, still alive and before its on_close,
+  // as for an answer still in the session.
+  auto inside = std::make_shared<bool>(true);
+  Send("Emulation.setUserAgentOverride", std::move(params),
+      base::BindOnce([](base::WeakPtr<zebkit_view> view, std::shared_ptr<bool> inside,
+                        Finish finish, Reply reply,
+                        const base::DictValue* result, const std::string& error) {
+        if (!*inside || !view) {
+          std::move(finish).Run(std::move(reply), result, error);
+          return;
+        }
+        auto held = std::make_shared<Reply>(std::move(reply));
+        const int id = view->AddCancel(base::BindOnce(
+            [](std::shared_ptr<Reply> held) {
+              if (*held) std::move(*held).Run(nullptr, "the view is closed");
+            }, held));
+        std::optional<base::DictValue> answer;
+        if (result) answer = result->Clone();
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce(
+                [](base::WeakPtr<zebkit_view> view, int id, Finish finish,
+                   std::shared_ptr<Reply> held, std::optional<base::DictValue> answer,
+                   std::string error) {
+                  if (view && view->TakeCancel(id))
+                    std::move(finish).Run(std::move(*held), answer ? &*answer : nullptr, error);
+                }, view, id, std::move(finish), held, std::move(answer), error));
+      }, GetWeakPtr(), inside, std::move(finish), std::move(reply)));
+  *inside = false;
 }
 
 const zebkit_view::GrantEntry* zebkit_view::GrantFor(
@@ -816,6 +1098,7 @@ void zebkit_view::TakeCall(content::RenderFrameHost* frame,
       origin.scheme() == "file" ? std::string("file://") : origin.Serialize();
   const GrantEntry* grant = GrantFor(origin);
   call.allow = grant ? grant->allow : 0;
+  call.document = frame->GetWeakDocumentPtr();
   if (grant)
     call.files_root = grant->files_root;
   zebkit::HandlePageCall(std::move(call));
@@ -847,6 +1130,7 @@ void zebkit_view::CallApp(zebkit::PageCall call) {
 void zebkit_view::DispatchProtocolMessage(content::DevToolsAgentHost* host,
                                           base::span<const uint8_t> message) {
   if (protocol_closing_) return;
+  ScopedNavigationGuard guard(this);
   std::optional<base::Value> parsed = base::JSONReader::Read(
       std::string_view(reinterpret_cast<const char*>(message.data()),
                        message.size()),
@@ -991,7 +1275,7 @@ void zebkit_view::OnDidAddMessageToConsole(content::RenderFrameHost* frame,
       [](base::WeakPtr<zebkit_view> view, uint64_t generation, base::DictValue event) {
         if (!view || view->console_generation_ != generation || !view->on_console_) return;
         --view->console_pending_;
-        event.Set("dropped", base::NumberToString(view->console_dropped_));
+        event.Set("dropped", static_cast<double>(view->console_dropped_));
         view->console_dropped_ = 0;
         const std::string json = base::WriteJson(event).value_or("{}");
         auto function = view->on_console_; void* data = view->on_console_data_;
@@ -1000,8 +1284,11 @@ void zebkit_view::OnDidAddMessageToConsole(content::RenderFrameHost* frame,
 }
 
 void zebkit_view::DidStartNavigation(content::NavigationHandle* navigation) {
+  ScopedNavigationGuard guard(this);
   if (navigation->IsInPrimaryMainFrame() && !navigation->IsSameDocument()) {
     auto weak = GetWeakPtr();
+    FlushCrashedSetups();
+    if (!weak) return;
     zebkit::CancelHttpAuthRequests(this, "navigation");
     if (!weak) return;
     zebkit::CancelCertificateRequests(this, "navigation");
@@ -1012,6 +1299,7 @@ void zebkit_view::DidStartNavigation(content::NavigationHandle* navigation) {
 }
 
 void zebkit_view::DidFinishNavigation(content::NavigationHandle* navigation) {
+  ScopedNavigationGuard guard(this);
   if (navigation->IsInPrimaryMainFrame() && !navigation->IsSameDocument()) {
     auto weak = GetWeakPtr();
     zebkit::FinishCertificateNavigation(this, navigation->GetURL());
@@ -1023,6 +1311,7 @@ void zebkit_view::DidFinishNavigation(content::NavigationHandle* navigation) {
     if (!weak) return;
     zebkit::PageHooksFrameGone(this, nullptr);
     if (!weak) return;
+    zebkit::ClosePdfsOfGoneDocuments(this);
   }
   if (!navigation->IsInPrimaryMainFrame() || navigation->IsSameDocument())
     return;
@@ -1043,10 +1332,12 @@ void zebkit_view::DidFinishNavigation(content::NavigationHandle* navigation) {
 void zebkit_view::RenderFrameDeleted(content::RenderFrameHost* frame) {
   zebkit::PermissionFrameDeleted(this, frame);
   zebkit::PageHooksFrameGone(this, frame);
+  zebkit::ClosePdfsOfGoneDocuments(this, frame);
 }
 
 void zebkit_view::DidFinishLoad(content::RenderFrameHost* frame,
                                 const GURL& url) {
+  ScopedNavigationGuard guard(this);
   if (frame->IsInPrimaryMainFrame()) {
     zebkit::SpareAfterLoad(web_contents()->GetBrowserContext());
     Load(ZEBKIT_LOAD_FINISHED, url);
@@ -1056,19 +1347,82 @@ void zebkit_view::DidFinishLoad(content::RenderFrameHost* frame,
 void zebkit_view::DidFailLoad(content::RenderFrameHost* frame,
                               const GURL& url,
                               int error_code) {
+  ScopedNavigationGuard guard(this);
   if (frame->IsInPrimaryMainFrame())
     Load(ZEBKIT_LOAD_FAILED, url);
 }
 
 void zebkit_view::TitleWasSet(content::NavigationEntry* entry) {
+  ScopedNavigationGuard guard(this);
   if (on_title_) {
     const std::string title = base::UTF16ToUTF8(web_contents()->GetTitle());
     on_title_(this, title.c_str(), on_title_data_);
   }
 }
 
+void zebkit_view::PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) {
+  ScopedNavigationGuard guard(this);
+  // A hang ends with its process: told by the process event, not as an answer.
+  unresponsive_ = false;
+  // If the renderer died before the initial blank committed, release any
+  // deferred load so the view does not stay stuck waiting for that blank.
+  const bool blank_gone = initial_blank_pending_;
+  initial_blank_pending_ = false;
+  const char* reason = "abnormal-exit";
+  switch (status) {
+    case base::TERMINATION_STATUS_NORMAL_TERMINATION: reason = "clean-exit"; break;
+    case base::TERMINATION_STATUS_ABNORMAL_TERMINATION: reason = "abnormal-exit"; break;
+    case base::TERMINATION_STATUS_PROCESS_WAS_KILLED: reason = "killed"; break;
+    case base::TERMINATION_STATUS_PROCESS_CRASHED: reason = "crashed"; break;
+#if BUILDFLAG(IS_CHROMEOS)
+    case base::TERMINATION_STATUS_PROCESS_WAS_KILLED_BY_OOM: reason = "oom"; break;
+#endif
+#if BUILDFLAG(IS_ANDROID)
+    case base::TERMINATION_STATUS_OOM_PROTECTED: reason = "oom"; break;
+#endif
+    case base::TERMINATION_STATUS_LAUNCH_FAILED: reason = "launch-failed"; break;
+    case base::TERMINATION_STATUS_OOM: reason = "oom"; break;
+#if BUILDFLAG(IS_WIN)
+    case base::TERMINATION_STATUS_INTEGRITY_FAILURE: reason = "integrity-failure"; break;
+#endif
+    case base::TERMINATION_STATUS_EVICTED_FOR_MEMORY: reason = "memory-eviction"; break;
+    case base::TERMINATION_STATUS_STILL_RUNNING:
+    case base::TERMINATION_STATUS_MAX_ENUM: break;
+  }
+  base::DictValue event;
+  event.Set("reason", reason);
+  event.Set("exitCode", web_contents() ? web_contents()->GetCrashedErrorCode() : 0);
+  TellProcess(false, std::move(event));
+  if (blank_gone && deferred_load_)
+    MaybeRunDeferredLoad();
+}
+
+void zebkit_view::TellProcess(bool responsiveness, base::DictValue event) {
+  if (!(responsiveness ? on_responsiveness_ : on_process_gone_))
+    return;
+  // As a task: the page's observers are still being told, and the function
+  // may reload or close the view.
+  content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce(
+      [](base::WeakPtr<zebkit_view> view, bool responsiveness, uint64_t generation,
+         std::string json) {
+        if (!view)
+          return;
+        auto function = responsiveness ? view->on_responsiveness_ : view->on_process_gone_;
+        void* data = responsiveness ? view->on_responsiveness_data_ : view->on_process_gone_data_;
+        const uint64_t now = responsiveness ? view->responsiveness_generation_
+                                            : view->process_gone_generation_;
+        if (!function || now != generation)
+          return;
+        function(view.get(), json.c_str(), data);
+      },
+      GetWeakPtr(), responsiveness,
+      responsiveness ? responsiveness_generation_ : process_gone_generation_,
+      base::WriteJson(event).value_or("{}")));
+}
+
 void zebkit_view::WebContentsDestroyed() {
   protocol_closing_ = true;
+  crashed_setups_.clear();
   zebkit::CancelHttpAuthRequests(this, "cancelled");
   zebkit::CancelNavigationRequests(this, "cancelled");
   zebkit::CancelPermissionRequests(this, "cancelled");
@@ -1081,6 +1435,17 @@ void zebkit_view::WebContentsDestroyed() {
   on_authentication_ = nullptr;
   on_authentication_data_ = nullptr;
   FailPending("the view was closed");
+  // Only here: FailPending() also runs while the view stays open (its
+  // initialization failing, its page target going away).
+  while (!cancels_.empty()) {
+    std::map<int, base::OnceClosure> cancels;
+    cancels.swap(cancels_);
+    for (auto& [id, cancel] : cancels)
+      std::move(cancel).Run();
+  }
+  zebkit::DestroyOffscreen(this);
+  zebkit::ForgetEmbedView(this);
+  web_contents()->RemoveUserData(ViewOfContents::UserDataKey());
   Observe(nullptr);
   if (on_close_)
     on_close_(this, on_close_data_);
@@ -1139,11 +1504,25 @@ void HandlePopup(content::WebContents* opener,
   made->inherits_policy_ = true;
   made->popup_policy_ = view->popup_policy_;
   made->deny_downloads_ = view->deny_downloads_;
+  // The opener's WebRTC policy if it has one of its own, else the engine's,
+  // which the popup's contents already have (Window::CreateForContents).
+  made->webrtc_ip_policy_ = view->webrtc_ip_policy_;
+  ApplyWebRtcIpPolicy(popup->web_contents(), made);
   made->navigation_fail_closed_ = view->navigation_fail_closed_;
   made->permission_timeout_ms_ = view->permission_timeout_ms_;
   made->navigation_timeout_ms_ = view->navigation_timeout_ms_;
   made->certificate_timeout_ms_ = view->certificate_timeout_ms_;
   made->http_auth_timeout_ms_ = view->http_auth_timeout_ms_;
+  // Every hook's: what a popup with a function of its own starts with (while
+  // its opener decides, the opener's own deadline applies, hook_requests.h).
+  made->network_timeout_ms_ = view->network_timeout_ms_;
+  made->download_timeout_ms_ = view->download_timeout_ms_;
+  made->client_certificate_timeout_ms_ = view->client_certificate_timeout_ms_;
+  made->file_chooser_timeout_ms_ = view->file_chooser_timeout_ms_;
+  made->eye_dropper_timeout_ms_ = view->eye_dropper_timeout_ms_;
+  made->device_chooser_timeout_ms_ = view->device_chooser_timeout_ms_;
+  made->share_timeout_ms_ = view->share_timeout_ms_;
+  made->media_access_timeout_ms_ = view->media_access_timeout_ms_;
   MakeOffscreenLike(view, made, features);
   // Held while automation sets it up, then released after what that posted.
   const bool held = PopupStartsHeld();
@@ -1182,11 +1561,8 @@ PopupHoldFunc& PopupHoldHook() {
 }
 
 zebkit_view* ViewOf(content::WebContents* contents) {
-  for (zebkit_view* view : zebkit_view::Views()) {
-    if (view->web_contents() == contents)
-      return view;
-  }
-  return nullptr;
+  ViewOfContents* found = contents ? ViewOfContents::FromWebContents(contents) : nullptr;
+  return found ? found->view() : nullptr;
 }
 
 bool HandleNewWindow(content::WebContents* opener, const GURL& url) {
@@ -1213,26 +1589,25 @@ class ViewDelegate : public content::WebContentsViewDelegate {
       return;
     }
     base::ListValue paths;
-    for (const ui::FileInfo& file : drop_data.filenames)
+    std::vector<base::FilePath> files;
+    for (const ui::FileInfo& file : drop_data.filenames) {
       paths.Append(file.path.AsUTF8Unsafe());
+      files.push_back(file.path);
+    }
     const std::string json =
         base::WriteJson(base::Value(std::move(paths))).value_or("[]");
     view->on_drop_(view, json.c_str(), view->on_drop_data_);
     // The page's zebkit.pathForFile() knows the paths before the page gets
     // the drop: the drop goes on when the page has them.
-    base::DictValue params;
-    params.Set("expression",
-               "globalThis.__zebkit_dropped && __zebkit_dropped(" + json + ")");
-    view->Send("Runtime.evaluate", std::move(params),
-               base::BindOnce(
-                   [](base::WeakPtr<ViewDelegate> self,
-                      content::DropData drop_data,
-                      DropCompletionCallback callback,
-                      const base::DictValue*, const std::string&) {
-                     if (self)
-                       self->Drop(drop_data, std::move(callback));
-                   },
-                   weak_factory_.GetWeakPtr(), drop_data, std::move(callback)));
+    zebkit::TellDroppedPaths(
+        view, files,
+        base::BindOnce(
+            [](base::WeakPtr<ViewDelegate> self, content::DropData drop_data,
+               DropCompletionCallback callback) {
+              if (self)
+                self->Drop(drop_data, std::move(callback));
+            },
+            weak_factory_.GetWeakPtr(), drop_data, std::move(callback)));
   }
 
   gfx::NativeWindow GetNativeWindow() override {
@@ -1250,7 +1625,7 @@ class ViewDelegate : public content::WebContentsViewDelegate {
     // No function of the application's took it: the engine's default menu,
     // with the system's look, where there is a window (context_menu.cc).
     zebkit_view* view = ViewOf(content::WebContents::FromRenderFrameHost(&render_frame_host));
-    if (!view || !view->web_contents())
+    if (!zebkit::LiveView(view) || !view->web_contents())
       return;
     const uint64_t id = zebkit::CaptureContextMenu(view, render_frame_host, params);
     if (const zebkit::CapturedContextMenu* menu = zebkit::FindContextMenu(view, id))
@@ -1304,37 +1679,113 @@ std::unique_ptr<content::WebContentsViewDelegate> WrapViewDelegate(
   return std::make_unique<ViewDelegate>(contents, std::move(inner));
 }
 
+namespace {
+
 // What Chrome's ProfileDestroyer does: a closed context's profile goes when its
-// pages and their processes have, which is after they are closed, as content wants
-// it until then. @tries, at 100 ms: a process that does not go keeps the profile
-// (never deleted under it), and a task the engine's end drops loses only memory.
-void DestroyProfileWhenUnused(Profile* profile, int tries) {
-  bool used = false;
-  for (Window* window : Window::windows()) {
-    if (window->web_contents() && window->web_contents()->GetBrowserContext() == profile)
-      used = true;
+// pages and their processes have, which is after they are closed, as content
+// wants it until then. Never under a process still using it; at the engine's
+// end in any case (DestroyClosedProfiles()).
+class ClosedProfile : public content::RenderProcessHostObserver {
+ public:
+  explicit ClosedProfile(Profile* profile) : profile_(profile) {}
+  ~ClosedProfile() override {
+    for (content::RenderProcessHost* host : hosts_)
+      host->RemoveObserver(this);
+    ForgetAutomationContext(profile_);
+    ForgetContextCookies(profile_);
+    ForgetWorkerPolicy(profile_);
+    ForgetDeviceGrants(profile_);
+    Profile* profile = profile_;
+    profile_ = nullptr;
+    delete profile;
   }
-  if (!used) {
+
+  // True when nothing uses the profile any more.
+  bool Unused() {
+    for (Window* window : Window::windows()) {
+      if (window->web_contents() && window->web_contents()->GetBrowserContext() == profile_)
+        return false;
+    }
     // Lets go of the processes' keep-alives and of a spare.
-    profile->NotifyWillBeDestroyed();
+    profile_->NotifyWillBeDestroyed();
+    bool used = false;
     for (auto hosts = content::RenderProcessHost::AllHostsIterator(); !hosts.IsAtEnd();
          hosts.Advance()) {
-      if (hosts.GetCurrentValue()->GetBrowserContext() == profile)
-        used = true;
+      content::RenderProcessHost* host = hosts.GetCurrentValue();
+      if (host->GetBrowserContext() != profile_)
+        continue;
+      used = true;
+      if (hosts_.insert(host).second)
+        host->AddObserver(this);
     }
+    return !used;
   }
-  if (!used) {
-    ForgetAutomationContext(profile);
-    ForgetContextCookies(profile);
-    ForgetWorkerPolicy(profile);
-    delete profile;
-    return;
-  }
-  if (tries > 0) {
+
+  // Asked again when one of its processes goes (CheckSoon()), else every
+  // 100 ms while its pages close: one such chain, however many checks come.
+  void CheckLater() {
+    if (check_posted_)
+      return;
+    check_posted_ = true;
     base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE, base::BindOnce(&DestroyProfileWhenUnused, profile, tries - 1),
+        FROM_HERE,
+        base::BindOnce(&ClosedProfile::Check, weak_factory_.GetWeakPtr(), /*polled=*/true),
         base::Milliseconds(100));
   }
+  void CheckSoon() {
+    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE,
+        base::BindOnce(&ClosedProfile::Check, weak_factory_.GetWeakPtr(), /*polled=*/false));
+  }
+
+ private:
+  void Check(bool polled);
+
+  // content::RenderProcessHostObserver
+  void RenderProcessHostDestroyed(content::RenderProcessHost* host) override {
+    host->RemoveObserver(this);
+    hosts_.erase(host);
+    // Not now: the host is still among all hosts while it is destroyed.
+    CheckSoon();
+  }
+
+  raw_ptr<Profile> profile_;
+  std::set<raw_ptr<content::RenderProcessHost>> hosts_;
+  bool check_posted_ = false;
+  base::WeakPtrFactory<ClosedProfile> weak_factory_{this};
+};
+
+std::map<Profile*, std::unique_ptr<ClosedProfile>>& ClosedProfiles() {
+  static base::NoDestructor<std::map<Profile*, std::unique_ptr<ClosedProfile>>> profiles;
+  return *profiles;
+}
+
+void CheckClosedProfile(Profile* profile) {
+  auto it = ClosedProfiles().find(profile);
+  if (it == ClosedProfiles().end())
+    return;
+  if (it->second->Unused())
+    ClosedProfiles().erase(it);
+  else
+    it->second->CheckLater();
+}
+
+void ClosedProfile::Check(bool polled) {
+  if (polled)
+    check_posted_ = false;
+  // May delete this.
+  CheckClosedProfile(profile_);
+}
+
+}  // namespace
+
+void DestroyProfileWhenUnused(Profile* profile) {
+  ClosedProfiles()[profile] = std::make_unique<ClosedProfile>(profile);
+  CheckClosedProfile(profile);
+}
+
+void DestroyClosedProfiles() {
+  ClosedProfiles().clear();
 }
 
 }  // namespace zebkit
@@ -1342,7 +1793,8 @@ void DestroyProfileWhenUnused(Profile* profile, int tries) {
 extern "C" {
 
 zebkit_context* zebkit_context_new(void) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread() || zebkit::Window::IsShutDown())
+    return nullptr;
   auto* context = new zebkit_context;
   context->profile =
       std::make_unique<zebkit::Profile>(/*off_the_record=*/true);
@@ -1351,19 +1803,28 @@ zebkit_context* zebkit_context_new(void) {
 }
 
 void zebkit_context_close(zebkit_context* context) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!context)
+  if (!zebkit::CurrentlyOnEngineThread() || !context)
     return;
-  std::vector<zebkit_view*> views;
+  std::vector<base::WeakPtr<zebkit_view>> views;
   for (zebkit_view* view : zebkit_view::Views()) {
     if (view->web_contents() &&
         view->web_contents()->GetBrowserContext() == context->profile.get()) {
-      views.push_back(view);
+      views.push_back(view->GetWeakPtr());
     }
   }
-  for (zebkit_view* view : views)
-    view->Close();
-  zebkit::DestroyProfileWhenUnused(context->profile.release(), 300);
+  // As a task, as zebkit_view_close(): the caller may be in a callback of one
+  // of these pages, which must not be destroyed while it notifies.
+  content::GetUIThreadTaskRunner({})->PostTask(
+      FROM_HERE, base::BindOnce(
+                     [](std::vector<base::WeakPtr<zebkit_view>> views) {
+                       for (const auto& view : views) {
+                         if (view)
+                           view->Close();
+                       }
+                     },
+                     std::move(views)));
+  // Deleted once those have gone, or at the engine's end.
+  zebkit::DestroyProfileWhenUnused(context->profile.release());
   delete context;
 }
 
@@ -1387,16 +1848,25 @@ zebkit_view* NewView(zebkit_context* context,
                      int width,
                      int height,
                      Window::Kind kind,
-                     const WindowOptions* options) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (context && !context->profile)
+                     const WindowOptions* options,
+                     std::string* error) {
+  auto fail = [error](const char* why) -> zebkit_view* {
+    if (error)
+      *error = why;
     return nullptr;
+  };
+  if (!CurrentlyOnEngineThread())
+    return fail("views are made on the engine's thread");
+  if (context && !context->profile)
+    return fail("the context is closed");
+  if (Window::IsShutDown())
+    return fail("the engine is stopping");
   const bool sized = width > 0 && height > 0;
   zebkit::Window* window = zebkit::Window::Create(
       zebkit::ProfileOf(context), GURL(), nullptr,
       gfx::Size(sized ? width : 0, sized ? height : 0), kind, options);
   if (!window)
-    return nullptr;
+    return fail("the view's window could not be made");
   zebkit_view* view = new zebkit_view(window);
   // Without a URL, about:blank: it gives the view a renderer, which the
   // scripts for new documents are registered with, but its loading is not
@@ -1414,21 +1884,36 @@ bool HasNoDisplay(content::WebContents* contents) {
   return window && window->kind() == Window::Kind::kOffscreen;
 }
 
+bool CurrentlyOnEngineThread() {
+  return content::BrowserThread::CurrentlyOn(content::BrowserThread::UI);
+}
+
+bool LiveView(const zebkit_view* view) {
+  return CurrentlyOnEngineThread() && view &&
+         zebkit_view::Views().contains(const_cast<zebkit_view*>(view));
+}
+
 }  // namespace zebkit
 
 extern "C" {
 
 void zebkit_view_load_url(zebkit_view* view, const char* url) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->LoadUrl(GURL(url ? url : "about:blank"));
 }
 
-void zebkit_view_attach(zebkit_view* view,
+bool zebkit_view_attach(zebkit_view* view,
                         zebkit_view* parent,
                         int x,
                         int y,
                         int width,
                         int height) {
-  zebkit::AttachView(view, parent, gfx::Rect(x, y, width, height));
+  if (!zebkit::LiveView(view) || !zebkit::LiveView(parent))
+    return false;
+  if (!view->window() || view->window()->is_attached_as_inner())
+    return false;
+  zebkit::CancelPendingFrameEmbed(view, "superseded by zebkit_view_attach");
+  return zebkit::AttachView(view, parent, gfx::Rect(x, y, width, height));
 }
 
 void zebkit_view_set_bounds(zebkit_view* view,
@@ -1436,11 +1921,13 @@ void zebkit_view_set_bounds(zebkit_view* view,
                             int y,
                             int width,
                             int height) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (!zebkit::SetAttachedNativeBounds(view, gfx::Rect(x, y, width, height)))
     zebkit::SetAttachedBounds(view, gfx::Rect(x, y, width, height));
 }
 
 void zebkit_view_set_visible(zebkit_view* view, bool visible) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (!zebkit::SetAttachedNativeVisible(view, visible))
     zebkit::SetAttachedVisible(view, visible);
 }
@@ -1455,17 +1942,20 @@ bool zebkit_view_attach_native(zebkit_view* view,
   std::string failure;
   if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI))
     failure = "call it on the thread that started the engine";
-  else if (!view || !view->web_contents())
+  else if (!zebkit::LiveView(view) || !view->web_contents())
     failure = "the view is closed";
   else if (!native_parent)
     failure = "no window was given";
   else if (view->offscreen_view_)
     failure = "an off-screen view has no window to parent; its frames are the application's to draw";
-  else if (zebkit::AttachViewNative(view, native_parent, gfx::Rect(x, y, width, height), &failure))
-    return true;
-  if (error)
-    *error = strdup(failure.c_str());
-  return false;
+  else if (!view->window() || view->window()->is_attached_as_inner())
+    failure = "a frame-embedded view cannot be reparented";
+  else {
+    zebkit::CancelPendingFrameEmbed(view, "superseded by zebkit_view_attach_native");
+    if (zebkit::AttachViewNative(view, native_parent, gfx::Rect(x, y, width, height), &failure))
+      return true;
+  }
+  return zebkit::SetError(error, failure);
 }
 
 bool zebkit_view_get_native_window(zebkit_view* view, zebkit_native_window* window) {
@@ -1473,7 +1963,7 @@ bool zebkit_view_get_native_window(zebkit_view* view, zebkit_native_window* wind
     return false;
   *window = {};
   if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) ||
-      !view || !view->web_contents() || view->offscreen_view_ || zebkit_is_headless())
+      !zebkit::LiveView(view) || !view->web_contents() || view->offscreen_view_ || zebkit_is_headless())
     return false;
   const auto result = zebkit::NativeWindowForView(view);
   if (result.kind == ZEBKIT_NATIVE_WINDOW_NONE || !result.handle)
@@ -1485,18 +1975,26 @@ bool zebkit_view_get_native_window(zebkit_view* view, zebkit_native_window* wind
 bool zebkit_view_export_native_window(zebkit_view* view,
                                       zebkit_native_window_export_func callback,
                                       void* data) {
-  if (!callback || !view ||
+  if (!callback || !zebkit::LiveView(view) ||
       !content::BrowserThread::CurrentlyOn(content::BrowserThread::UI))
     return false;
   // Once, after this returns, on this thread, also when the platform drops
-  // the request (a window closed before the compositor answered).
+  // the request (a window closed before the compositor answered); NULL as
+  // the view closes first, before its on_close (zebkit_view::AddCancel()).
+  const int id = view->AddCancel(base::BindOnce(
+      [](zebkit_view* view, zebkit_native_window_export_func callback, void* data) {
+        callback(view, nullptr, data);
+      },
+      base::Unretained(view), callback, data));
   auto done = mojo::WrapCallbackWithDefaultInvokeIfNotRun(
       base::BindPostTaskToCurrentDefault(base::BindOnce(
-          [](zebkit_native_window_export_func callback, void* data,
+          [](base::WeakPtr<zebkit_view> view, int id,
+             zebkit_native_window_export_func callback, void* data,
              std::string handle) {
-            callback(data, handle.empty() ? nullptr : handle.c_str());
+            if (view && view->TakeCancel(id))
+              callback(view.get(), handle.empty() ? nullptr : handle.c_str(), data);
           },
-          callback, data)),
+          view->GetWeakPtr(), id, callback, data)),
       std::string());
   if (!view->web_contents() || view->offscreen_view_ || zebkit_is_headless()) {
     std::move(done).Run(std::string());
@@ -1507,23 +2005,22 @@ bool zebkit_view_export_native_window(zebkit_view* view,
 }
 
 bool zebkit_view_detach_native(zebkit_view* view) {
-  return content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) && view &&
-         zebkit::DetachViewNative(view);
+  return zebkit::LiveView(view) && zebkit::DetachViewNative(view);
 }
 
 void zebkit_view_set_title(zebkit_view* view, const char* title) {
-  if (title)
-    view->window_title_ = title;
-  else
-    view->window_title_.reset();
-  if (zebkit::Window* window = view->window())
-    window->UpdateTitle();
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  if (zebkit::Window* window = view->window()) {
+    window->SetTitle(title ? std::optional<std::u16string>(base::UTF8ToUTF16(title))
+                           : std::nullopt);
+  }
 }
 
 void zebkit_view_set_size_limits(zebkit_view* view,
                                  int min_width,
                                  int min_height,
                                  bool resizable) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (zebkit::Window* window = view->window()) {
     zebkit::SetWindowSizeLimits(
         window, gfx::Size(std::max(min_width, 0), std::max(min_height, 0)),
@@ -1532,6 +2029,7 @@ void zebkit_view_set_size_limits(zebkit_view* view,
 }
 
 void zebkit_view_focus(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   zebkit::Window* window = view->window();
   if (!window)
     return;
@@ -1544,12 +2042,14 @@ void zebkit_view_focus(zebkit_view* view) {
 void zebkit_view_on_new_window(zebkit_view* view,
                                zebkit_url_func func,
                                void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_new_window_ = func;
   view->on_new_window_data_ = data;
 }
 
 char* zebkit_view_get_target_id(zebkit_view* view) {
-  if (!view || !view->web_contents())
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, nullptr);
+  if (!view->web_contents())
     return nullptr;
   return strdup(content::DevToolsAgentHost::GetOrCreateFor(view->web_contents())
                     ->GetId().c_str());
@@ -1558,30 +2058,35 @@ char* zebkit_view_get_target_id(zebkit_view* view) {
 void zebkit_view_on_window_open(zebkit_view* view,
                                 zebkit_window_open_func func,
                                 void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_window_open_ = func;
   view->on_window_open_data_ = data;
 }
 
 void zebkit_view_on_drop(zebkit_view* view, zebkit_drop_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_drop_ = func;
   view->on_drop_data_ = data;
 }
 
 void zebkit_view_add_script(zebkit_view* view, const char* source) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (source && *source)
     view->AddScript(source);
 }
 
 void zebkit_view_stop(zebkit_view* view) {
-  if (view->web_contents())
-    view->web_contents()->Stop();
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  view->Stop();
 }
 
 bool zebkit_view_is_loading(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
   return view->web_contents() && view->web_contents()->IsLoading();
 }
 
 void zebkit_view_set_user_agent(zebkit_view* view, const char* user_agent) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   // For the view's session, as Chrome's own override for a tab: its
   // requests, navigator.userAgent and workers.
   view->SetUserAgent(user_agent);
@@ -1589,12 +2094,10 @@ void zebkit_view_set_user_agent(zebkit_view* view, const char* user_agent) {
 
 bool zebkit_view_set_user_agent_override(zebkit_view* view, const char* json,
                                          zebkit_result_func func, void* data) {
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI)) return false;
-  if (!view || !view->web_contents()) {
-    // Told, as for every other failure: its callers release what they gave it there.
-    if (func) func(view, nullptr, "the view is closed", data);
+  // False only where @func cannot be told (zebkit.h's rule: never called then).
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !zebkit::LiveView(view) ||
+      !view->web_contents())
     return false;
-  }
   const size_t size = json ? strnlen(json, 65537) : 0;
   auto parsed = size && size <= 65536
       ? base::JSONReader::Read(std::string_view(json, size), base::JSON_PARSE_RFC)
@@ -1611,23 +2114,37 @@ bool zebkit_view_set_user_agent_override(zebkit_view* view, const char* json,
       }
     }
   }
-  if (error) {
-    if (func) func(view, nullptr, error, data);
-    return false;
-  }
-  view->SetUserAgentOverride(std::move(parsed->GetDict()),
-      base::BindOnce([](base::WeakPtr<zebkit_view> view, zebkit_result_func func,
-                       void* data, const base::DictValue*, const std::string& error) {
+  auto told = base::BindOnce([](base::WeakPtr<zebkit_view> view, zebkit_result_func func,
+                                void* data, const base::DictValue*, const std::string& error) {
         if (view && func)
           func(view.get(), error.empty() ? "{}" : nullptr,
                error.empty() ? nullptr : error.c_str(), data);
-      }, view->GetWeakPtr(), func, data));
+      }, view->GetWeakPtr(), func, data);
+  if (error) {
+    // Told as any other answer, after this returns; nothing changed. A view
+    // closed first tells it so, still alive and before its on_close.
+    const int id = view->AddCancel(base::BindOnce(
+        [](zebkit_view* view, zebkit_result_func func, void* data) {
+          if (func) func(view, nullptr, "the view is closed", data);
+        }, base::Unretained(view), func, data));
+    base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+        FROM_HERE, base::BindOnce(
+            [](base::WeakPtr<zebkit_view> view, int id, zebkit_view::Reply told, std::string error) {
+              if (view && view->TakeCancel(id))
+                std::move(told).Run(nullptr, error);
+            }, view->GetWeakPtr(), id, std::move(told), std::string(error)));
+    return true;
+  }
+  view->SetUserAgentOverride(std::move(parsed->GetDict()), std::move(told));
   return true;
 }
 
 void zebkit_view_capture(zebkit_view* view,
                          zebkit_capture_func func,
                          void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  if (!func)
+    return;
   base::DictValue params;
   params.Set("format", "png");
   view->Send(
@@ -1650,24 +2167,22 @@ void zebkit_view_capture(zebkit_view* view,
 }
 
 void zebkit_view_reload(zebkit_view* view) {
-  if (view->web_contents())
-    view->web_contents()->GetController().Reload(content::ReloadType::NORMAL,
-                                                 false);
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  view->Reload();
 }
 
 void zebkit_view_go_back(zebkit_view* view) {
-  if (view->web_contents() && view->web_contents()->GetController().CanGoBack())
-    view->web_contents()->GetController().GoBack();
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  view->GoBack();
 }
 
 void zebkit_view_go_forward(zebkit_view* view) {
-  if (view->web_contents() &&
-      view->web_contents()->GetController().CanGoForward()) {
-    view->web_contents()->GetController().GoForward();
-  }
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  view->GoForward();
 }
 
 void zebkit_view_resize(zebkit_view* view, int width, int height) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (zebkit::SetAttachedNativeSize(view, gfx::Size(width, height)))
     return;
   if (zebkit::Window* window = view->window())
@@ -1675,6 +2190,7 @@ void zebkit_view_resize(zebkit_view* view, int width, int height) {
 }
 
 void zebkit_view_close(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   // As a task: the caller may be in a callback of the page, which must not
   // be destroyed while it notifies.
   content::GetUIThreadTaskRunner({})->PostTask(
@@ -1687,18 +2203,21 @@ void zebkit_view_close(zebkit_view* view) {
 }
 
 char* zebkit_view_get_url(zebkit_view* view) {
-  return Copy(view->web_contents()
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, nullptr);
+  return zebkit::CopyString(view->web_contents()
                   ? view->web_contents()->GetLastCommittedURL().spec()
                   : std::string());
 }
 
 char* zebkit_view_get_title(zebkit_view* view) {
-  return Copy(view->web_contents()
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, nullptr);
+  return zebkit::CopyString(view->web_contents()
                   ? base::UTF16ToUTF8(view->web_contents()->GetTitle())
                   : std::string());
 }
 
 void zebkit_view_on_load(zebkit_view* view, zebkit_load_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_load_ = func;
   view->on_load_data_ = data;
 }
@@ -1706,11 +2225,13 @@ void zebkit_view_on_load(zebkit_view* view, zebkit_load_func func, void* data) {
 void zebkit_view_on_title(zebkit_view* view,
                           zebkit_title_func func,
                           void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_title_ = func;
   view->on_title_data_ = data;
 }
 
 void zebkit_view_on_close(zebkit_view* view, zebkit_view_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_close_ = func;
   view->on_close_data_ = data;
 }
@@ -1719,7 +2240,7 @@ void zebkit_view_evaluate(zebkit_view* view,
                           const char* script,
                           zebkit_result_func func,
                           void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->Evaluate(script, func, data);
 }
 
@@ -1727,7 +2248,7 @@ void zebkit_view_grant(zebkit_view* view,
                        const char* origin,
                        unsigned allow,
                        const char* files_root) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (!origin)
     return;
   view->Grant(origin, allow & ZEBKIT_ALLOW_ALL, files_root ? files_root : "");
@@ -1737,14 +2258,31 @@ void zebkit_view_bind(zebkit_view* view,
                       const char* name,
                       zebkit_bind_func func,
                       void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (name && *name)
     view->Bind(name, func, data);
 }
 
 void zebkit_call_resolve(zebkit_call* call, const char* json) {
+  if (!call)
+    return;
+  if (!zebkit::CurrentlyOnEngineThread()) {
+    zebkit::PostEngineTask(
+        base::BindOnce(
+            [](zebkit_call* call, std::optional<std::string> json) {
+              zebkit_call_resolve(call, json ? json->c_str() : nullptr);
+            },
+            call, json ? std::optional<std::string>(json) : std::nullopt),
+        base::TimeDelta());
+    return;
+  }
   if (!json) {
-    std::move(call->reply).Run(true, base::Value());
+    // No JSON is undefined, as zebkit.h says: the bridge script reads an
+    // empty answer as that, where base::Value() would be null.
+    if (call->text_reply)
+      std::move(call->text_reply).Run(true, std::string_view());
+    else
+      std::move(call->reply).Run(true, base::Value());
     delete call;
     return;
   }
@@ -1753,6 +2291,22 @@ void zebkit_call_resolve(zebkit_call* call, const char* json) {
 
 void zebkit_call_resolve_json(zebkit_call* call, const char* json,
                               size_t length) {
+  if (!call)
+    return;
+  if (!zebkit::CurrentlyOnEngineThread()) {
+    // On the engine's thread, which the reply's page state is of.
+    zebkit::PostEngineTask(
+        base::BindOnce(
+            [](zebkit_call* call, std::optional<std::string> json) {
+              if (json)
+                zebkit_call_resolve_json(call, json->data(), json->size());
+              else
+                zebkit_call_resolve(call, nullptr);
+            },
+            call, json ? std::optional<std::string>(std::string(json, length)) : std::nullopt),
+        base::TimeDelta());
+    return;
+  }
   if (!json) {
     zebkit_call_resolve(call, nullptr);
     return;
@@ -1777,9 +2331,76 @@ void zebkit_call_resolve_json(zebkit_call* call, const char* json,
 }
 
 void zebkit_call_reject(zebkit_call* call, const char* message) {
+  if (!call)
+    return;
+  if (!zebkit::CurrentlyOnEngineThread()) {
+    zebkit::PostEngineTask(
+        base::BindOnce([](zebkit_call* call, std::string message) {
+                         zebkit_call_reject(call, message.c_str());
+                       },
+                       call, std::string(message ? message : "rejected")),
+        base::TimeDelta());
+    return;
+  }
   std::move(call->reply).Run(false,
                              base::Value(message ? message : "rejected"));
   delete call;
+}
+
+void zebkit_call_free(zebkit_call* call) {
+  zebkit_call_reject(call, "the application dropped the call");
+}
+
+// Which window.open()s a view's pages get (BrowserClient::CanCreateWindow()).
+bool zebkit_view_set_popup_policy(zebkit_view* view, zebkit_popup_policy policy) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
+  if (!view->web_contents() ||
+      (policy != ZEBKIT_POPUP_POLICY_BLOCK_WITHOUT_GESTURE &&
+       policy != ZEBKIT_POPUP_POLICY_ALLOW && policy != ZEBKIT_POPUP_POLICY_BLOCK))
+    return false;
+  view->popup_policy_ = policy;
+  return true;
+}
+
+zebkit_popup_policy zebkit_view_get_popup_policy(zebkit_view* view) {
+  // NULL, a closed view or another thread: the engine's policy, the view
+  // untouched.
+  if (zebkit::LiveView(view) && view->popup_policy_)
+    return *view->popup_policy_;
+  if (auto engine = zebkit::EnginePopupPolicy())
+    return *engine;
+  return base::CommandLine::ForCurrentProcess()->HasSwitch(embedder_support::kDisablePopupBlocking)
+      ? ZEBKIT_POPUP_POLICY_ALLOW : ZEBKIT_POPUP_POLICY_BLOCK_WITHOUT_GESTURE;
+}
+
+void zebkit_view_on_popup_blocked(zebkit_view* view, zebkit_popup_blocked_func func, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  view->on_popup_blocked_ = func;
+  view->on_popup_blocked_data_ = data;
+}
+
+// WebAuthn's (webauthn.cc), for every kind of view.
+bool zebkit_view_on_authentication(zebkit_view* view,
+                                   zebkit_authentication_func func,
+                                   void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
+  zebkit::AuthenticationHandlerChanged(view);
+  view->on_authentication_ = func;
+  view->on_authentication_data_ = data;
+  return true;
+}
+
+bool zebkit_view_authentication_action(zebkit_view* view, const char* json) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
+  return json && zebkit::AuthenticationAction(view, json);
+}
+
+bool zebkit_view_set_authentication_ui(zebkit_view* view, bool enabled) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
+  view->authentication_ui_enabled_ = enabled;
+  if (!enabled)
+    zebkit::AuthenticationPolicyDisabled(view);
+  return true;
 }
 
 }  // extern "C"
@@ -1787,8 +2408,8 @@ void zebkit_call_reject(zebkit_call* call, const char* message) {
 extern "C" bool zebkit_view_add_world_script(zebkit_view* view, const char* world,
                                              const char* source, bool main_frame_only,
                                              char** error) {
-  auto fail = [&](const char* message) { if (error) *error = strdup(message); return false; };
-  if (!view || !view->web_contents()) return fail("the view is closed");
+  auto fail = [&](const char* message) { return zebkit::SetError(error, message); };
+  if (!zebkit::LiveView(view) || !view->web_contents()) return fail("the view is closed");
   if (!source || !base::IsStringUTF8(source)) return fail("the script must be UTF-8");
   const std::string name = world ? world : "";
   if (name.size() > 256 || !base::IsStringUTF8(name)) return fail("a world's name is UTF-8 of at most 256 bytes");
@@ -1796,8 +2417,67 @@ extern "C" bool zebkit_view_add_world_script(zebkit_view* view, const char* worl
   return true;
 }
 
+extern "C" void zebkit_view_on_process_gone(zebkit_view* view, zebkit_process_func function, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  ++view->process_gone_generation_;
+  view->on_process_gone_ = function; view->on_process_gone_data_ = data;
+}
+
+extern "C" void zebkit_view_on_responsiveness(zebkit_view* view, zebkit_process_func function, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
+  ++view->responsiveness_generation_;
+  view->on_responsiveness_ = function; view->on_responsiveness_data_ = data;
+}
+
+namespace zebkit {
+
+void CloseSoon(base::WeakPtr<zebkit_view> view) {
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(
+                     [](base::WeakPtr<zebkit_view> view) {
+                       if (view)
+                         view->Close();
+                     },
+                     std::move(view)));
+}
+
+void TellDroppedPaths(zebkit_view* view,
+                      const std::vector<base::FilePath>& paths,
+                      base::OnceClosure done) {
+  base::ListValue list;
+  for (const base::FilePath& path : paths)
+    list.Append(path.AsUTF8Unsafe());
+  const std::string json =
+      base::WriteJson(base::Value(std::move(list))).value_or("[]");
+  base::DictValue params;
+  params.Set("expression",
+             "globalThis.__zebkit_dropped && __zebkit_dropped(" + json + ")");
+  view->Send("Runtime.evaluate", std::move(params),
+             base::BindOnce(
+                 [](base::OnceClosure done, const base::DictValue*,
+                    const std::string&) { std::move(done).Run(); },
+                 std::move(done)));
+}
+
+void TellResponsiveness(content::WebContents* contents, bool responsive) {
+  zebkit_view* view = ViewOf(contents);
+  if (!view)
+    return;
+  // Content tells a hang again for each input that waits on it, and that the
+  // renderer answers even when it did not tell the hang (held by a debugger,
+  // or the page hidden): only the changes.
+  if (view->unresponsive_ == !responsive)
+    return;
+  view->unresponsive_ = !responsive;
+  base::DictValue event;
+  event.Set("responsive", responsive);
+  view->TellProcess(true, std::move(event));
+}
+
+}  // namespace zebkit
+
 extern "C" void zebkit_view_on_console(zebkit_view* view, zebkit_console_func function, void* data) {
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !view || !view->web_contents()) return;
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !zebkit::LiveView(view) || !view->web_contents()) return;
   ++view->console_generation_;
   view->console_pending_ = 0; view->console_dropped_ = 0;
   view->on_console_ = function; view->on_console_data_ = data;

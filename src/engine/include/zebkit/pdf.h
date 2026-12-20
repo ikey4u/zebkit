@@ -72,7 +72,8 @@ ZEBKIT_API char *zebkit_pdf_info(zebkit_pdf *pdf);
 
 /*
  * Sets the document information: @json is an object with the keys of
- * "metadata" above; a string sets the entry, null removes it.
+ * "metadata" above; a string sets the entry, null removes it. Keys inside
+ * "custom" cannot override standard PDF /Info keys (including "Trapped").
  */
 ZEBKIT_API bool zebkit_pdf_set_metadata(zebkit_pdf *pdf, const char *json, char **error);
 
@@ -574,7 +575,10 @@ ZEBKIT_API bool zebkit_pdf_hook_remove(int hook);
 /*
  * Events. @event is one of these, or "*":
  *   "open"              {"size": bytes | "path": file, "password": ...} (before,
- *                       with @pdf NULL: only hooks for all documents see it)
+ *                       with @pdf NULL: only hooks for all documents see it;
+ *                       page zebkit.pdf.openFile() calls require a global
+ *                       before-hook, include "fromPage": true and "origin", and
+ *                       honor "path" rewrites in *change)
  *   "save"              {"flags": n}, after also {"size": bytes}
  *   "render"            {"page": 0, "options": {scale, rotation, flags,
  *                       background, x, y, width, height}}, after {"page",

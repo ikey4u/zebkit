@@ -18,6 +18,7 @@
 
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
+#include "base/json/json_writer.h"
 #include "base/memory/weak_ptr.h"
 #include "base/functional/callback_helpers.h"
 #include "base/location.h"
@@ -30,6 +31,7 @@
 #include "components/custom_handlers/protocol_handler.h"
 #include "components/custom_handlers/protocol_handler_registry.h"
 #include "zebkit/engine/protocol_handlers.h"
+#include "zebkit/engine/settings.h"
 #include "content/public/browser/browser_context.h"
 #include "content/public/browser/color_chooser.h"
 #include "content/public/browser/devtools_agent_host.h"
@@ -56,7 +58,9 @@
 #include "content/public/browser/renderer_preferences_util.h"
 #include "content/public/browser/keyboard_event_processing_result.h"
 #include "content/public/browser/web_contents.h"
+#include "content/public/browser/web_contents_user_data.h"
 #include "content/public/common/content_switches.h"
+#include "content/public/common/isolated_world_ids.h"
 #include "zebkit/engine/file_select.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/js_dialog_manager.h"
@@ -89,6 +93,24 @@ base::OnceClosure& GetMainMessageLoopQuitClosure() {
 
 constexpr int kDefaultWidth = 800;
 constexpr int kDefaultHeight = 600;
+
+// The page's window, for Window::FromWebContents() without a walk of every
+// window.
+class WindowOfContents : public WebContentsUserData<WindowOfContents> {
+ public:
+  Window* window() const { return window_; }
+
+ private:
+  friend class WebContentsUserData<WindowOfContents>;
+  WindowOfContents(WebContents* contents, Window* window)
+      : WebContentsUserData<WindowOfContents>(*contents), window_(window) {}
+  WEB_CONTENTS_USER_DATA_KEY_DECL();
+
+  const raw_ptr<Window> window_;
+};
+
+WEB_CONTENTS_USER_DATA_KEY_IMPL(WindowOfContents);
+
 }  // namespace
 
 std::vector<Window*> Window::windows_;
@@ -102,10 +124,9 @@ Window::Window(std::unique_ptr<WebContents> web_contents, Kind kind)
   UpdateFontRendererPreferencesFromSystemSettings(
       web_contents_->GetMutableRendererPrefs());
   windows_.push_back(this);
+  WindowOfContents::CreateForWebContents(web_contents_.get(), this);
 }
 
-// Device capture follows the same controller as navigator.permissions and
-// embedder prompts. Display/tab capture needs a chooser and is not granted here.
 namespace {
 Window::EmbedderHooks* g_embedder_hooks = nullptr;
 }  // namespace
@@ -217,8 +238,42 @@ void Window::RequestMediaAccessPermission(WebContents* contents,
 Window::~Window() {
   platform_->CleanUp(this);
   std::erase(windows_, this);
-  web_contents_->SetDelegate(nullptr);
+  if (WebContents* contents = web_contents()) {
+    contents->RemoveUserData(WindowOfContents::UserDataKey());
+    contents->SetDelegate(nullptr);
+  }
   web_contents_.reset();
+  inner_web_contents_ = nullptr;
+}
+
+std::unique_ptr<WebContents> Window::TakeWebContentsForInnerAttach(
+    std::string frame_name) {
+  if (!web_contents_)
+    return nullptr;
+  platform_->DetachContentsForInnerAttach(this);
+  inner_web_contents_ = web_contents_.get();
+  attached_as_inner_ = true;
+  inner_frame_name_ = std::move(frame_name);
+  return std::move(web_contents_);
+}
+
+void Window::SetOverlayRegions(std::vector<gfx::Rect> regions) {
+  options_.overlay_regions = std::move(regions);
+}
+
+void Window::WebContentsDestroyed() {
+  if (!attached_as_inner_)
+    return;
+  if (WebContents* contents = web_contents()) {
+    contents->RemoveUserData(WindowOfContents::UserDataKey());
+    contents->SetDelegate(nullptr);
+  }
+  inner_web_contents_ = nullptr;
+  Observe(nullptr);
+  // Destroy the empty shell Window after WebContentsDestroyed finishes
+  // notifying remaining observers (including zebkit_view).
+  base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+      FROM_HERE, base::BindOnce(&Window::Close, weak_factory_.GetWeakPtr()));
 }
 
 Window* Window::CreateForContents(std::unique_ptr<WebContents> web_contents,
@@ -243,12 +298,11 @@ Window* Window::CreateForContents(std::unique_ptr<WebContents> web_contents,
   // Note: Do not make RenderFrameHost or RenderViewHost specific state changes
   // here, because they will be forgotten after a cross-process navigation. Use
   // RenderFrameCreated or RenderViewCreated instead.
-  base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
-  if (command_line->HasSwitch(switches::kForceWebRtcIPHandlingPolicy)) {
-    contents->GetMutableRendererPrefs()->webrtc_ip_handling_policy =
-        blink::ToWebRTCIPHandlingPolicy(command_line->GetSwitchValueASCII(
-            switches::kForceWebRtcIPHandlingPolicy));
-  }
+  // WebRTC's IP handling policy: the engine's runtime setting, else the
+  // startup switch (settings.h). A view's own value, a popup's from its
+  // opener, goes on once the view is made; ApplyLanguages() sends them.
+  contents->GetMutableRendererPrefs()->webrtc_ip_handling_policy =
+      blink::ToWebRTCIPHandlingPolicy(EffectiveWebRtcIpPolicy(nullptr));
   window->platform_->SetContents(window);
   ApplyLanguages(contents);
   // If the RenderFrame was created during WebContents construction (as happens
@@ -263,7 +317,6 @@ void Window::SetMainMessageLoopQuitClosure(base::OnceClosure quit_closure) {
   GetMainMessageLoopQuitClosure() = std::move(quit_closure);
 }
 
-// static
 namespace {
 Window::NewWindowHandler& NewWindowHandlerForEmbedder() {
   static base::NoDestructor<Window::NewWindowHandler> handler;
@@ -321,12 +374,9 @@ bool Window::IsWebContentsCreationOverridden(
 
 // static
 Window* Window::FromWebContents(WebContents* web_contents) {
-  for (Window* window : windows_) {
-    if (window->web_contents() && window->web_contents() == web_contents) {
-      return window;
-    }
-  }
-  return nullptr;
+  WindowOfContents* found =
+      web_contents ? WindowOfContents::FromWebContents(web_contents) : nullptr;
+  return found ? found->window() : nullptr;
 }
 
 // static
@@ -337,8 +387,26 @@ void Window::Shutdown() {
 
   DevToolsAgentHost::DetachAllClients();
 
-  while (!Window::windows().empty())
-    Window::windows().back()->Close();
+  while (!Window::windows().empty()) {
+    const size_t count = Window::windows().size();
+    // Close top-level (non-inner) windows first so outer WebContents cleanly
+    // destroy owned inner WebContents before we tear down their shell Windows.
+    Window* target = Window::windows().back();
+    for (auto it = Window::windows().rbegin(); it != Window::windows().rend(); ++it) {
+      if (!(*it)->is_attached_as_inner()) {
+        target = *it;
+        break;
+      }
+    }
+    target->Close();
+    if (Window::windows().size() >= count) {
+      base::RunLoop().RunUntilIdle();
+      if (Window::windows().size() >= count) {
+        LOG(ERROR) << "A window did not close at the engine's end";
+        break;
+      }
+    }
+  }
 
   ShutdownPlatforms();
 
@@ -354,6 +422,11 @@ void Window::Shutdown() {
   base::RunLoop().RunUntilIdle();
 }
 
+// static
+bool Window::IsShutDown() {
+  return g_shut_down;
+}
+
 gfx::Size Window::AdjustWindowSize(const gfx::Size& initial_size) {
   if (!initial_size.IsEmpty())
     return initial_size;
@@ -367,6 +440,8 @@ Window* Window::Create(BrowserContext* browser_context,
                        const gfx::Size& initial_size,
                        Kind kind,
                        const WindowOptions* options) {
+  if (g_shut_down)
+    return nullptr;
   WebContents::CreateParams create_params(browser_context, site_instance);
   Window* window = CreateForContents(WebContents::Create(create_params),
                                      AdjustWindowSize(initial_size), kind, options);
@@ -382,10 +457,13 @@ void Window::RenderFrameCreated(RenderFrameHost* frame_host) {
 }
 
 void Window::LoadURL(const GURL& url) {
+  WebContents* contents = web_contents();
+  if (!contents)
+    return;
   NavigationController::LoadURLParams params(url);
   params.transition_type = ui::PageTransitionFromInt(
       ui::PAGE_TRANSITION_TYPED | ui::PAGE_TRANSITION_FROM_ADDRESS_BAR);
-  web_contents_->GetController().LoadURLWithParams(params);
+  contents->GetController().LoadURLWithParams(params);
 }
 
 WebContents* Window::AddNewContents(
@@ -407,6 +485,8 @@ WebContents* Window::AddNewContents(
     controller->Show();
   }
 
+  if (g_shut_down)
+    return nullptr;
   base::WeakPtr<WebContents> result = new_contents->GetWeakPtr();
   // What an off-screen view opens is off-screen too.
   // The opener's options for its popups (zebkit_view_set_popup_window_options),
@@ -440,6 +520,8 @@ Window* Window::OpenFrom(WebContents* source,
   Window* window = Create(source->GetBrowserContext(), GURL(), site_instance,
                           gfx::Size(), opener ? opener->kind() : Kind::kNative,
                           opener && opener->popup_options_ ? &*opener->popup_options_ : nullptr);
+  if (!window)
+    return nullptr;
   base::WeakPtr<WebContents> contents = window->web_contents()->GetWeakPtr();
   if (const PopupHandler& handler = PopupHandlerForEmbedder(); handler) {
     handler.Run(source, window, url, disposition, blink::mojom::WindowFeatures(),
@@ -516,8 +598,9 @@ void Window::ToggleFullscreenModeForTab(WebContents* web_contents,
         ->GetWidget()
         ->SynchronizeVisualProperties();
   }
-  // pageFullscreen "window": the window with the page, as Chrome's.
-  if (options_.page_fullscreen == WindowOptions::PageFullscreen::kWindow)
+  // pageFullscreen "window": the window with the page, as Chrome's; a window
+  // not fullscreenable keeps it to the content area.
+  if (options_.page_fullscreen == WindowOptions::PageFullscreen::kWindow && options_.fullscreenable)
     platform_->SetFullscreen(this, enter_fullscreen);
 }
 
@@ -527,9 +610,6 @@ bool Window::IsFullscreenForTabOrPending(const WebContents* web_contents) {
 
 blink::mojom::DisplayMode Window::GetDisplayMode(
     const WebContents* web_contents) {
-  // TODO: should return blink::mojom::DisplayModeFullscreen wherever user puts
-  // a browser window into fullscreen (not only in case of renderer-initiated
-  // fullscreen mode): crbug.com/476874.
   if (IsFullscreenForTabOrPending(web_contents))
     return blink::mojom::DisplayMode::kFullscreen;
   // A window in fullscreen, by the application or the person, as Chrome's.
@@ -565,16 +645,10 @@ void Window::RegisterProtocolHandler(RenderFrameHost* requesting_frame,
   if (registry->SilentlyHandleRegisterHandlerRequest(handler))
     return;
 
-  if (!user_gesture && !windows_.empty()) {
-    // TODO(jfernandez): This is not strictly needed, but we need a way to
-    // inform the observers in browser tests that the request has been
-    // cancelled, to avoid timeouts. Chrome just holds the handler as pending in
-    // the PageContentSettingsDelegate, but we don't have such thing in the
-    // Content Window.
-    registry->OnDenyRegisterProtocolHandler(handler);
-    return;
-  }
-
+  // Without a gesture too: the application is asked, with user_gesture in the
+  // request's details, rather than the handler being recorded as refused
+  // (OnDenyRegisterProtocolHandler() registers it, and a later call with a
+  // gesture is then handled silently, never asked).
   // FencedFrames can not register to handle any protocols.
   if (requesting_frame->IsNestedWithinFencedFrame()) {
     registry->OnIgnoreRegisterProtocolHandler(handler);
@@ -684,6 +758,40 @@ void Window::RequestKeyboardLock(WebContents* web_contents, bool esc_key_locked)
 }
 
 void Window::Close() {
+  // While attached as an owned inner WebContents, ownership belongs to the
+  // outer WebContents's FrameTreeNode. GetOuterWebContentsFrame() already returns
+  // the host document's RenderFrameHost that contains the <iframe> slot.
+  if (attached_as_inner_ && inner_web_contents_) {
+    if (RenderFrameHost* host_rfh =
+            inner_web_contents_->GetOuterWebContentsFrame();
+        host_rfh && !inner_frame_name_.empty() &&
+        host_rfh->IsRenderFrameLive()) {
+      std::string escaped =
+          base::WriteJson(base::Value(inner_frame_name_)).value_or("\"\"");
+      base::ReplaceSubstringsAfterOffset(&escaped, 0, "\xe2\x80\xa8",
+                                         "\\u2028");
+      base::ReplaceSubstringsAfterOffset(&escaped, 0, "\xe2\x80\xa9",
+                                         "\\u2029");
+      std::u16string js = base::UTF8ToUTF16(
+          "(() => { const n = " + escaped +
+          "; const visit = (root) => { if (!root) return false; "
+          "for (const el of root.querySelectorAll('iframe')) { "
+          "if (el.name === n) { el.remove(); return true; } } "
+          "for (const host of root.querySelectorAll('*')) { "
+          "if (host.shadowRoot && visit(host.shadowRoot)) return true; } "
+          "return false; }; visit(document); })();");
+      host_rfh->ExecuteJavaScriptInIsolatedWorld(
+          js, base::NullCallback(),
+          content::ISOLATED_WORLD_ID_CONTENT_END + 1);
+      return;
+    }
+    // Parent renderer is gone or frame reference is unavailable: detach from
+    // the inner WebContents before destroying this shell Window so it cannot leak.
+    inner_web_contents_->RemoveUserData(WindowOfContents::UserDataKey());
+    inner_web_contents_->SetDelegate(nullptr);
+    inner_web_contents_ = nullptr;
+    Observe(nullptr);
+  }
   // A window owns itself, and goes with its platform's window when it has one.
   if (!platform_->Destroy(this))
     delete this;
@@ -699,12 +807,16 @@ void Window::BeforeUnloadFired(WebContents* web_contents,
   *proceed_to_fire_unload = proceed;
 }
 
-bool Window::CanOverscrollContent() {
-#if defined(USE_AURA)
-  return true;
-#else
+bool Window::TakeFocus(WebContents* source, bool reverse) {
+  // The page keeps it, wrapping to its first element, as in a window that
+  // has only the page: there is no browser UI to move to, and an attached
+  // view's application takes focus back with its own events.
   return false;
-#endif
+}
+
+bool Window::CanOverscrollContent() {
+  // No history swipe or overscroll glow of a browser's in an application.
+  return false;
 }
 
 JavaScriptDialogManager* Window::GetJavaScriptDialogManager(
@@ -717,7 +829,7 @@ JavaScriptDialogManager* Window::GetJavaScriptDialogManager(
 bool Window::HandleKeyboardEvent(WebContents* source,
                                 const input::NativeWebKeyboardEvent& event) {
   if (const KeyboardEventHandler& handler = KeyboardEventHandlerForEmbedder();
-      handler && handler.Run(this, event)) {
+      handler && handler.Run(this, source, event)) {
     return true;
   }
   return false;
@@ -727,7 +839,12 @@ void Window::RendererUnresponsive(
     WebContents* source,
     RenderWidgetHost* render_widget_host,
     base::RepeatingClosure hang_monitor_restarter) {
-  LOG(WARNING) << "renderer unresponsive";
+  TellResponsiveness(source, false);
+}
+
+void Window::RendererResponsive(WebContents* source,
+                                RenderWidgetHost* render_widget_host) {
+  TellResponsiveness(source, true);
 }
 
 void Window::ActivateContents(WebContents* contents) {
@@ -804,19 +921,28 @@ void Window::UpdateTitle() {
   if (!web_contents())
     return;
   // The application's, when it gave one.
-  zebkit_view* view = ViewOf(web_contents());
-  platform_->SetTitle(this, view && view->window_title_
-                                ? base::UTF8ToUTF16(*view->window_title_)
-                                : web_contents()->GetTitle());
+  platform_->SetTitle(this, options_.title ? *options_.title : web_contents()->GetTitle());
+}
+
+void Window::SetTitle(std::optional<std::u16string> title) {
+  if (title)
+    options_.given.Set("title", base::UTF16ToUTF8(*title));
+  else
+    options_.given.Remove("title");
+  options_.title = std::move(title);
+  UpdateTitle();
 }
 
 void WindowPlatform::Activate(Window* window) {
-  window->web_contents()->Focus();
+  if (window->web_contents())
+    window->web_contents()->Focus();
 }
 
 WindowGeometry WindowPlatform::Geometry(Window* window) {
   WindowGeometry geometry;
-  if (auto* view = window->web_contents()->GetRenderWidgetHostView())
+  if (auto* view = window->web_contents()
+                       ? window->web_contents()->GetRenderWidgetHostView()
+                       : nullptr)
     geometry.content = view->GetViewBounds().size();
   geometry.bounds = gfx::Rect(geometry.content);
   return geometry;
@@ -825,6 +951,13 @@ WindowGeometry WindowPlatform::Geometry(Window* window) {
 bool WindowPlatform::PerformAction(Window* window, WindowAction action, std::string* error) {
   *error = std::string("unsupported: ") + WindowActionName(action) + " needs a window of the system's";
   return false;
+}
+
+void Window::SetSizeLimits(const gfx::Size& minimum, bool resizable) {
+  options_.minimum = minimum;
+  options_.resizable = resizable;
+  platform_->SetSizeLimits(this, options_.minimum, options_.resizable);
+  PlatformChanged();
 }
 
 void Window::SetOptions(WindowOptions options) {
@@ -838,15 +971,20 @@ void Window::SetOptions(WindowOptions options) {
   if (title)
     UpdateTitle();
   platform_->OptionsChanged(this);
+  options_.position_specified = false;
   // Where regions come from: the page's, while allowed, or the application's.
   if (source != options_.drag_source || origins != options_.drag_origins) {
-    web_contents()->SetSupportsDraggableRegions(CssRegionsAllowed());
-    if (options_.drag_source != WindowOptions::DragSource::kHost) {
+    if (web_contents())
+      web_contents()->SetSupportsDraggableRegions(CssRegionsAllowed());
+    if (source != options_.drag_source ||
+        options_.drag_source != WindowOptions::DragSource::kHost) {
       drag_regions_.clear();
       platform_->DragRegionsChanged(this);
     }
   }
-  web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->SynchronizeVisualProperties();
+  if (web_contents()) {
+    web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost()->SynchronizeVisualProperties();
+  }
   PlatformChanged();
 }
 
@@ -859,6 +997,16 @@ WindowGeometry Window::Geometry() {
 }
 
 bool Window::PerformAction(WindowAction action, std::string* error) {
+  // What the options take from the person, the program's actions do not do
+  // either, as a window not resizable is not maximized.
+  const char* refused = action == WindowAction::kMinimize && !options_.minimizable     ? "minimizable"
+                        : action == WindowAction::kMaximize && !options_.maximizable   ? "maximizable"
+                        : action == WindowAction::kFullscreen && !options_.fullscreenable ? "fullscreenable"
+                                                                                       : nullptr;
+  if (refused) {
+    *error = std::string("unsupported: the window is not ") + refused;
+    return false;
+  }
   return platform_->PerformAction(this, action, error);
 }
 
@@ -929,6 +1077,8 @@ void Window::PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) {
 }
 
 void Window::UpdateTitlebarArea(const WindowGeometry& geometry) {
+  if (!web_contents())
+    return;
   const gfx::Rect area = options_.frame == WindowOptions::Frame::kOverlay ? geometry.titlebar : gfx::Rect();
   if (area == titlebar_area_)
     return;

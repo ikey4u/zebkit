@@ -1,10 +1,16 @@
 """Local HTTP and TLS origins for the hooks of tests/engine/hook_policies*: a page's
-links, downloads, client certificates, isolated worlds, file choosers and media."""
+links, downloads, client certificates, isolated worlds, file choosers and media.
+One fixture a mode, each on ports of its own, so that modes sharing an engine
+share no origin (no cookies, service workers or remembered client certificates,
+which Chromium keeps per host and port)."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import atexit
 import base64
 import hashlib
 import json
+import os
+import shutil
 import ssl
 import subprocess
 import tempfile
@@ -158,15 +164,44 @@ class Server(ThreadingHTTPServer):
     def handle_error(self, request, client_address): pass
 
 
+_keys = None
+_big = None
+
+
+def _certificates():
+    """The server's, the client's and a stranger's key and certificate: made
+    once per process, for every fixture (three RSA keys a mode were most of a
+    fixture's cost)."""
+    global _keys
+    if _keys is None:
+        _keys = tempfile.TemporaryDirectory(prefix='zebkit-hook-keys-')
+        atexit.register(_keys.cleanup)
+        made = Path(_keys.name)
+        for stem, name in (('server', 'localhost'), ('client', 'zebkit-client'), ('stranger', 'stranger')):
+            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                            '-keyout', str(made / f'{stem}.key'), '-out', str(made / f'{stem}.pem'),
+                            '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return Path(_keys.name)
+
+
+def _big_file():
+    """The 3 MiB file net-file answers with: written once per process too."""
+    global _big
+    if _big is None:
+        _big = _certificates() / 'big.bin'
+        _big.write_bytes(b'f' * (3 << 20))
+    return _big
+
+
 class HookFixture:
     def __init__(self):
         self.work = tempfile.TemporaryDirectory(prefix='zebkit-hook-fixture-')
         self.dir = Path(self.work.name)
-        for stem, name in (('server', 'localhost'), ('client', 'zebkit-client'), ('stranger', 'stranger')):
-            subprocess.run(['openssl', 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
-                            '-keyout', str(self.dir / f'{stem}.key'), '-out', str(self.dir / f'{stem}.pem'),
-                            '-subj', '/CN=' + name, '-addext', 'subjectAltName=DNS:localhost,IP:127.0.0.1'],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        keys = _certificates()
+        for stem in ('server', 'client', 'stranger'):
+            for suffix in ('.key', '.pem'):
+                shutil.copyfile(keys / (stem + suffix), self.dir / (stem + suffix))
         self.received, self.peers, self.echoed = [], [], []
         self.http = self._serve(None)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -183,7 +218,10 @@ class HookFixture:
         (self.files / 'folder' / 'sub').mkdir(parents=True)
         (self.files / 'one.txt').write_text('first file')
         (self.files / 'two.txt').write_text('second file')
-        (self.files / 'big.bin').write_bytes(b'f' * (3 << 20))
+        try:
+            os.link(_big_file(), self.files / 'big.bin')
+        except OSError:
+            shutil.copyfile(_big_file(), self.files / 'big.bin')
         (self.files / 'folder' / 'a.txt').write_text('a')
         (self.files / 'folder' / 'sub' / 'b.txt').write_text('b')
 

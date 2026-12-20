@@ -15,8 +15,10 @@
 #elif BUILDFLAG(IS_WIN)
 #include "net/ssl/client_cert_store_win.h"
 #endif
+#include "zebkit/engine/ime_ibus_linux.h"
 #include "zebkit/engine/device_choosers.h"
 #include "zebkit/engine/engine.h"
+#include "zebkit/engine/services_internal.h"
 #include "zebkit/engine/appearance.h"
 #include "zebkit/engine/sign_in_dialog.h"
 #include "zebkit/engine/share.h"
@@ -65,10 +67,12 @@
 #include "base/json/json_writer.h"
 #include "base/memory/ref_counted_memory.h"
 #include "base/no_destructor.h"
+#include "base/i18n/icu_util.h"
 #include "base/path_service.h"
 #include "base/process/current_process.h"
 #include "base/run_loop.h"
 #include "base/threading/platform_thread.h"
+#include "base/synchronization/lock.h"
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/strings/string_util.h"
@@ -90,6 +94,12 @@
 #include "sandbox/linux/services/credentials.h"
 #include "ui/linux/linux_ui.h"
 #include "ui/linux/linux_ui_factory.h"
+#if defined(ZEBKIT_X11)
+#include "base/strings/stringprintf.h"
+#include "ui/gfx/x/connection.h"
+#include "ui/linux/linux_ui_delegate.h"
+#include "ui/ozone/public/ozone_platform.h"
+#endif
 #include "sandbox/policy/switches.h"
 #endif
 #if BUILDFLAG(IS_WIN)
@@ -103,6 +113,7 @@
 #include "net/proxy_resolution/proxy_config_with_annotation.h"
 #include "net/traffic_annotation/network_traffic_annotation.h"
 #include "third_party/blink/public/common/renderer_preferences/renderer_preferences.h"
+#include "third_party/skia/include/core/SkColor.h"
 #include "third_party/icu/source/common/unicode/locid.h"
 #include "components/embedder_support/user_agent_utils.h"
 #include "components/version_info/version_info_with_user_agent.h"
@@ -145,6 +156,7 @@
 #include "zebkit/engine/automation.h"
 #include "zebkit/engine/automation_network.h"
 #include "zebkit/engine/cookies.h"
+#include "zebkit/engine/library_page.h"
 #include "zebkit/engine/media_capture.h"
 #include "zebkit/engine/scheme.h"
 #include "zebkit/engine/view.h"
@@ -152,7 +164,7 @@
 #include "content/public/browser/authenticator_request_client_delegate.h"
 #include "zebkit/engine/webauthn.h"
 
-#if defined(ZEBKIT_COOKIES_USE_DBUS)
+#if defined(ZEBKIT_USE_DBUS)
 #include "dbus/bus.h"
 #endif
 
@@ -303,7 +315,7 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
   // back for a while after. Without FedCM, sites sign in through a popup,
   // as in Firefox, which has no FedCM; zebkit opens it from the person's
   // click with its opener (docs/API.md). --zebkit-fedcm keeps it, for an
-  // application that answers its dialogs (docs/ROADMAP_HOOKS.md).
+  // application that answers its dialogs (docs/HOOKS.md).
   // Both are added to any --disable-features given.
   std::vector<std::string> disabled;
   if (!HasSwitch(argc, argv, "zebkit-spare-renderer"))
@@ -767,7 +779,17 @@ bool BrowserClient::IsHandledURL(const GURL& url) {
       url::kDataScheme,
       url::kFileScheme,
   });
-  return IsApplicationScheme(url.scheme()) || kSchemes.contains(url.scheme());
+  // ... and a JavaScript library's page's (library_page.cc).
+  return IsApplicationScheme(url.scheme()) || kSchemes.contains(url.scheme()) || url.scheme() == kLibraryScheme;
+}
+
+// A JavaScript library's page reaches what its fence lets through, the granted
+// origins on this machine too, with no Local Network Access permission to ask
+// (library_page.cc): as a page of the loopback.
+network::mojom::IPAddressSpace BrowserClient::DetermineAddressSpaceFromURL(const GURL& url) {
+  if (url.SchemeIs(kLibraryScheme))
+    return network::mojom::IPAddressSpace::kLoopback;
+  return content::ContentBrowserClient::DetermineAddressSpaceFromURL(url);
 }
 
 std::unique_ptr<content::WebContentsViewDelegate>
@@ -778,11 +800,6 @@ BrowserClient::GetWebContentsViewDelegate(content::WebContents* web_contents) {
 void BrowserClient::AppendExtraCommandLineSwitches(
     base::CommandLine* command_line,
     int child_process_id) {
-  if (command_line->GetSwitchValueASCII(switches::kProcessType) ==
-          switches::kRendererProcess &&
-      base::FeatureList::IsEnabled(features::kIsolatedWebApps)) {
-    command_line->AppendSwitch(switches::kEnableIsolatedWebAppsInRenderer);
-  }
   const auto& process = *base::CommandLine::ForCurrentProcess();
   for (const char* flag : {"enable-logging", "disable-logging", "log-file", "log-level"}) {
 #if BUILDFLAG(IS_WIN)
@@ -798,6 +815,8 @@ void BrowserClient::AppendExtraCommandLineSwitches(
   }
   AppendSchemeSwitch(command_line);
   AppendMediaSwitch(command_line);
+  // A library's renderer: its heap limit (library_page.cc).
+  AppendLibraryPageSwitches(command_line, child_process_id);
 }
 
 std::string AcceptLanguages() {
@@ -823,7 +842,12 @@ std::string AcceptLanguages() {
 }
 
 void ApplyLanguages(content::WebContents* contents) {
-  contents->GetMutableRendererPrefs()->accept_languages = AcceptLanguages();
+  blink::RendererPreferences* prefs = contents->GetMutableRendererPrefs();
+  prefs->accept_languages = AcceptLanguages();
+  // The focus ring's colour, as Chrome sets it (renderer_preferences_util.cc):
+  // Blink's own default, 0xE59700, is a placeholder that draws an orange ring
+  // round every focused field.
+  prefs->focus_ring_color = BUILDFLAG(IS_MAC) ? SkColorSetRGB(0x00, 0x5F, 0xCC) : SkColorSetRGB(0x10, 0x10, 0x10);
   contents->SyncRendererPrefs();
 }
 
@@ -854,6 +878,7 @@ std::string BrowserClient::GetUserAgent() {
 // rule this is). --disable-popup-blocking lets every one open, as in Chrome.
 void BrowserClient::CreateThrottlesForNavigation(content::NavigationThrottleRegistry& registry) {
   AddNavigationPolicyThrottle(registry);
+  AddLibraryPageThrottle(registry);
 }
 void BrowserClient::CreateThrottlesForCommitWithoutUrlLoader(content::NavigationThrottleRegistry& registry) {
   AddNavigationPolicyThrottle(registry);
@@ -918,6 +943,9 @@ bool BrowserClient::CanCreateWindow(
     bool user_gesture,
     bool opener_suppressed,
     bool* no_javascript_access) {
+  // A library's page opens nothing (library_page.cc).
+  if (IsLibraryPageFrame(opener))
+    return false;
   bool opens_window = false;
   switch (disposition) {
     case WindowOpenDisposition::NEW_POPUP:
@@ -1112,6 +1140,9 @@ BrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
     content::FrameTreeNodeId frame_tree_node_id) {
   if (IsApplicationScheme(scheme))
     return CreateSchemeLoaderFactory(scheme);
+  // JavaScript libraries' pages (library_page.cc): their own files.
+  if (scheme == kLibraryScheme)
+    return CreateLibraryPageNavigationFactory(frame_tree_node_id);
   return content::ContentBrowserClient::CreateNonNetworkNavigationURLLoaderFactory(
       scheme, frame_tree_node_id);
 }
@@ -1244,6 +1275,9 @@ void BrowserClient::WillCreateURLLoaderFactory(
     network::mojom::URLLoaderFactoryOverridePtr* factory_override,
     scoped_refptr<base::SequencedTaskRunner> navigation_response_task_runner,
     bool is_for_network_service) {
+  // A library's page reaches only the origins granted it (library_page.cc),
+  // whatever asks: first, so that nothing else sees what it refuses.
+  FenceLibraryPageNetwork(browser_context, factory_builder);
   // Dedicated workers have their ancestor frame; shared and service workers
   // have no view. Ahead of automation's, as ahead of CDP's.
   if (type == URLLoaderFactoryType::kNavigation ||
@@ -1273,7 +1307,8 @@ void BrowserClient::WillCreateURLLoaderFactory(
 }
 
 bool BrowserClient::WillInterceptWebSocket(content::RenderFrameHost* frame) {
-  return WillInterceptNetworkHookWebSocket(frame);
+  // A library's page has no WebSockets (library_page.cc): refused below.
+  return IsLibraryPageFrame(frame) || WillInterceptNetworkHookWebSocket(frame);
 }
 
 void BrowserClient::CreateWebSocket(
@@ -1284,6 +1319,8 @@ void BrowserClient::CreateWebSocket(
     const std::optional<std::string>& user_agent,
     mojo::PendingRemote<network::mojom::WebSocketHandshakeClient> handshake_client,
     WebSocketOptions options) {
+  if (IsLibraryPageFrame(frame))
+    return;  // a library's page: the handshake fails
   CreateNetworkHookWebSocket(frame, std::move(factory), url, user_agent, std::move(handshake_client),
                              std::move(options.header_client));
 }
@@ -1294,6 +1331,8 @@ void BrowserClient::RegisterNonNetworkSubresourceURLLoaderFactories(
     const std::optional<url::Origin>& request_initiator_origin,
     NonNetworkURLLoaderFactoryMap* factories) {
   AddSchemeLoaderFactories(factories);
+  // A library's page's own files (library_page.cc); its workers have none.
+  AddLibraryPageSubresourceFactory(render_process_id, render_frame_id, factories);
 }
 
 void BrowserClient::RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
@@ -1307,14 +1346,19 @@ void BrowserClient::RegisterNonNetworkWorkerMainResourceURLLoaderFactories(
 namespace {
 
 // A key the page did not take: the application menu's, where windows have
-// no menu bar (app.h).
+// no menu bar (app.h), or macOS editing/menu shortcuts.
 bool HandleKey(Window* window,
+               content::WebContents* source,
                const input::NativeWebKeyboardEvent& event) {
+#if BUILDFLAG(IS_MAC)
+  return DispatchUnhandledMacKey(source, event);
+#else
   const std::string id = MenuItemForKey(event);
   if (id.empty())
     return false;
   RunMenuItem(id);
   return true;
+#endif
 }
 
 }  // namespace
@@ -1326,13 +1370,71 @@ void FocusWindow(Window* window) {
 void SetWindowSizeLimits(Window* window,
                          const gfx::Size& minimum,
                          bool resizable) {
-  PlatformFor(window->kind())->SetSizeLimits(window, minimum, resizable);
+  window->SetSizeLimits(minimum, resizable);
+}
+
+namespace {
+
+// The engine thread's runner for zebkit_post_task(), which any thread calls:
+// there from the main loop's creation until the engine stops.
+base::Lock& EngineRunnerLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+scoped_refptr<base::SingleThreadTaskRunner>& EngineRunner() {
+  static base::NoDestructor<scoped_refptr<base::SingleThreadTaskRunner>> runner;
+  return *runner;
+}
+
+#if BUILDFLAG(IS_LINUX) && defined(ZEBKIT_X11)
+class X11LinuxUiDelegate : public ui::LinuxUiDelegate {
+ public:
+  ui::LinuxUiBackend GetBackend() const override {
+    return ui::LinuxUiBackend::kX11;
+  }
+
+  void SetTransientWindowForParent(gfx::AcceleratedWidget parent,
+                                   gfx::AcceleratedWidget transient) override {
+    if (!parent || !transient)
+      return;
+    x11::Connection::Get()->SetProperty(
+        static_cast<x11::Window>(transient), x11::Atom::WM_TRANSIENT_FOR,
+        x11::Atom::WINDOW, static_cast<x11::Window>(parent));
+  }
+
+  void ExportWindowHandle(
+      gfx::AcceleratedWidget window_id,
+      base::OnceCallback<void(std::string)> callback) override {
+    std::move(callback).Run(
+        window_id
+            ? base::StringPrintf("x11:%#x", static_cast<unsigned>(window_id))
+            : std::string());
+  }
+};
+#endif
+
+}  // namespace
+
+bool PostEngineTask(base::OnceClosure task, base::TimeDelta delay) {
+  // Posted outside the lock: a post from another thread wakes the host loop,
+  // which calls the application's zebkit_set_wakeup() function, and that
+  // function may post (or wait on a thread that posts) itself.
+  scoped_refptr<base::SingleThreadTaskRunner> runner;
+  {
+    base::AutoLock lock(EngineRunnerLock());
+    runner = EngineRunner();
+  }
+  return runner && runner->PostDelayedTask(FROM_HERE, std::move(task), delay);
 }
 
 BrowserMainParts::BrowserMainParts() = default;
 BrowserMainParts::~BrowserMainParts() = default;
 
 void BrowserMainParts::PostCreateMainMessageLoop() {
+  {
+    base::AutoLock lock(EngineRunnerLock());
+    EngineRunner() = content::GetUIThreadTaskRunner({});
+  }
 #if BUILDFLAG(IS_LINUX)
   bluez::DBusBluezManagerWrapperLinux::Initialize();
 #endif
@@ -1341,6 +1443,18 @@ void BrowserMainParts::PostCreateMainMessageLoop() {
 void BrowserMainParts::ToolkitInitialized() {
 #if BUILDFLAG(IS_LINUX)
   ui::LinuxUi::SetInstance(ui::GetDefaultLinuxUi());
+#if defined(ZEBKIT_X11)
+  // OzonePlatformX11 only installs LinuxUiDelegateX11 when use_gtk=true; provide
+  // a lightweight X11 delegate so XDG portals receive x11:<XID> parent handles.
+  if (!zebkit_is_headless() && !ui::LinuxUiDelegate::GetInstance() &&
+      ui::OzonePlatform::IsInitialized() &&
+      ui::OzonePlatform::GetPlatformNameForTest() == "x11") {
+    x11_linux_ui_delegate_ = std::make_unique<X11LinuxUiDelegate>();
+  }
+#endif
+#if defined(ZEBKIT_USE_DBUS)
+  InstallIBusInputMethod();
+#endif
 #endif
 }
 
@@ -1387,6 +1501,7 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   InstallPageHooks();
   InstallShareHooks();
   InstallDownloadHooks();
+  InstallHangMonitorPolicy();
   StartRuntimeSettings();
   InstallClientCertificateHooks();
   InstallNetworkHooks();
@@ -1401,8 +1516,9 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   SetUpViews();
 #endif
   InitializePlatforms();
-  if (FollowsSystemAppearance())
-    StartSystemAppearance();
+  // Read whether or not the pages follow it: zebkit_get_environment() says
+  // what the system's scheme is either way.
+  StartSystemAppearance();
   net::NetModule::SetResourceProvider(&NetResourceProvider);
   StartCdpFromCommandLine();
   return 0;
@@ -1428,12 +1544,20 @@ void BrowserMainParts::PostMainMessageLoopRun() {
   CloseAllViews();
   Window::Shutdown();
   DCHECK(Window::windows().empty());
+  // Closed contexts' profiles still waiting for their processes.
+  DestroyClosedProfiles();
   browser_context_.reset();
   off_the_record_browser_context_.reset();
+  // The private profile directory is deleted later, once Chromium has shut
+  // down (zebkit_main(), zebkit_shutdown()): its child processes may hold files.
 #if BUILDFLAG(IS_LINUX)
+  x11_linux_ui_delegate_.reset();
   ui::LinuxUi::SetInstance(nullptr);
 #endif
   performance_manager_lifetime_.reset();
+  // A task posted from now on would never run: refused instead.
+  base::AutoLock lock(EngineRunnerLock());
+  EngineRunner() = nullptr;
 }
 
 content::BrowserContext* GetBrowserContext() {
@@ -1487,37 +1611,35 @@ struct EmbeddedEngine {
 bool g_engine_started = false;
 EmbeddedEngine* g_embedded = nullptr;
 thread_local bool g_embedded_thread = false;
+// NoteUncaughtScriptError().
+bool g_script_error = false;
 
 }  // namespace
 
+namespace zebkit {
+
+void NoteUncaughtScriptError() {
+  g_script_error = true;
+}
+
+bool LoadICUData() {
+  // ICU's data is beside the engine, which is not beside the application.
+  const base::FilePath library = LibraryDirectory();
+  if (!library.empty()) {
+    base::PathService::OverrideAndCreateIfNeeded(
+        base::DIR_MODULE, library, /*is_absolute=*/true, /*create=*/false);
+#if BUILDFLAG(IS_MAC)
+    // On macOS ICU's data is in the framework's resources, which base
+    // finds through the bundle zebkit_main() would have set.
+    SetUpBundle(library);
+#endif
+  }
+  return base::i18n::InitializeICU();
+}
+
+}  // namespace zebkit
+
 extern "C" {
-
-bool zebkit_view_set_popup_policy(zebkit_view* view, zebkit_popup_policy policy) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!view || !view->web_contents() ||
-      (policy != ZEBKIT_POPUP_POLICY_BLOCK_WITHOUT_GESTURE &&
-       policy != ZEBKIT_POPUP_POLICY_ALLOW && policy != ZEBKIT_POPUP_POLICY_BLOCK))
-    return false;
-  view->popup_policy_ = policy;
-  return true;
-}
-
-zebkit_popup_policy zebkit_view_get_popup_policy(zebkit_view* view) {
-  if (view && view->popup_policy_)
-    return *view->popup_policy_;
-  if (auto engine = zebkit::EnginePopupPolicy())
-    return *engine;
-  return base::CommandLine::ForCurrentProcess()->HasSwitch(embedder_support::kDisablePopupBlocking)
-      ? ZEBKIT_POPUP_POLICY_ALLOW : ZEBKIT_POPUP_POLICY_BLOCK_WITHOUT_GESTURE;
-}
-
-void zebkit_view_on_popup_blocked(zebkit_view* view, zebkit_popup_blocked_func func, void* data) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
-  if (!view)
-    return;
-  view->on_popup_blocked_ = func;
-  view->on_popup_blocked_data_ = data;
-}
 
 const char* zebkit_version(void) {
   return ZEBKIT_VERSION;
@@ -1536,6 +1658,11 @@ void zebkit_free(void* pointer) {
 int zebkit_main(int argc, char** argv, zebkit_task_func ready, void* data) {
   if (g_engine_started || argc < 0 || (argc && !argv))
     return 1;
+  // Checked before anything is set: a start refused here can be tried again.
+  for (int i = 0; i < argc; ++i) {
+    if (!argv[i])
+      return 1;
+  }
 #if BUILDFLAG(IS_WIN)
   std::vector<std::string> utf8_store;
   std::vector<char*> utf8_argv;
@@ -1544,27 +1671,35 @@ int zebkit_main(int argc, char** argv, zebkit_task_func ready, void* data) {
     argv = utf8_argv.data();
   }
 #endif
-  g_engine_started = true;
 #if BUILDFLAG(IS_MAC)
   zebkit::SetUpBundle(zebkit::LibraryDirectory());
 #endif
-  for (int i = 0; i < argc; ++i) {
-    if (!argv[i])
-      return 1;
-  }
 #if BUILDFLAG(IS_LINUX)
   zebkit::PrefetchEngineFiles(argc, argv);
 #endif
   std::vector<std::string> args = zebkit::EngineArguments(argc, argv);
-  if (!zebkit::PrepareCookieStorage(args))
+  std::string problem;
+  if (!zebkit::PrepareUserDataDirectory(&args, &problem)) {
+    fprintf(stderr, "zebkit: %s\n", problem.c_str());
     return 1;
+  }
+  if (!zebkit::PrepareCookieStorage(args)) {
+    zebkit::DeleteTemporaryUserData();
+    return 1;
+  }
+  // Chromium cannot be initialized twice in one process.
+  g_engine_started = true;
+  zebkit::LockCookieStorage();
   std::vector<char*> engine_argv;
   for (std::string& arg : args)
     engine_argv.push_back(arg.data());
   engine_argv.push_back(nullptr);
   static base::NoDestructor<zebkit::MainDelegate> delegate(ready, data);
-  return zebkit::RunContent(static_cast<int>(args.size()), engine_argv.data(),
-                            delegate.get());
+  const int result = zebkit::RunContent(static_cast<int>(args.size()), engine_argv.data(),
+                                        delegate.get());
+  zebkit::DeleteTemporaryUserData();
+  // The engine ran; a script's uncaught error fails the program, as Node's.
+  return result ? result : g_script_error ? 1 : 0;
 }
 
 int zebkit_init(int argc, char** argv) {
@@ -1631,10 +1766,16 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   auto engine = std::make_unique<EmbeddedEngine>();
   engine->args = zebkit::EngineArguments(static_cast<int>(input.size()), input_argv.data());
   engine->args.insert(engine->args.end(), positional.begin(), positional.end());
-  if (!zebkit::PrepareCookieStorage(engine->args))
+  if (!zebkit::PrepareUserDataDirectory(&engine->args, &problem))
+    return fail(problem);
+  if (!zebkit::PrepareCookieStorage(engine->args)) {
+    zebkit::DeleteTemporaryUserData();
     return fail("Cookie storage could not be initialized");
-  if (!zebkit::InstallHostLoop())
+  }
+  if (!zebkit::InstallHostLoop()) {
+    zebkit::DeleteTemporaryUserData();
     return fail("The UI message pump factory was already configured");
+  }
   for (const auto& arg : engine->args)
     engine->argv.push_back(arg.c_str());
   engine->argv.push_back(nullptr);
@@ -1648,9 +1789,10 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   params.argv = engine->argv.data();
 #endif
   g_engine_started = true;
+  zebkit::LockCookieStorage();
   zebkit::g_external_loop = true;
   zebkit::g_application_integration = application_integration;
-#if defined(ZEBKIT_COOKIES_USE_DBUS)
+#if defined(ZEBKIT_USE_DBUS)
   dbus::Bus::SetRequireExplicitSessionBusAddress(true);
 #endif
   const int result = content::RunContentProcess(std::move(params), &engine->runner);
@@ -1658,6 +1800,7 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
     zebkit::StopHostLoop();
     engine->delegate.ShutdownBrowser();
     engine->runner.Finish();
+    zebkit::DeleteTemporaryUserData();
     if (error)
       *error = strdup(("Engine initialization failed with exit code " + std::to_string(result)).c_str());
     return result;
@@ -1696,6 +1839,7 @@ bool zebkit_shutdown(void) {
   zebkit::StopHostLoop();
   engine->delegate.ShutdownBrowser();
   engine->runner.Finish();
+  zebkit::DeleteTemporaryUserData();
   return true;
 }
 
@@ -1712,7 +1856,8 @@ int zebkit_helper_main(int argc, char** argv) {
 }
 
 void zebkit_quit(void) {
-  DCHECK_CURRENTLY_ON(content::BrowserThread::UI);
+  if (!zebkit::CurrentlyOnEngineThread())
+    return;
   // As a task: the caller may be a callback of a view being destroyed,
   // such as on_close, which the shutdown must not pull out from under it.
   content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce([] {
@@ -1724,18 +1869,15 @@ void zebkit_quit(void) {
                                                }));
 }
 
-void zebkit_post_task(zebkit_task_func func, void* data) {
-  CHECK(g_engine_started) << "zebkit_post_task() before the engine started";
-  content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE,
-                                               base::BindOnce(func, data));
+bool zebkit_post_task(zebkit_task_func func, void* data) {
+  return func && zebkit::PostEngineTask(base::BindOnce(func, data), base::TimeDelta());
 }
 
-void zebkit_post_delayed_task(zebkit_task_func func,
+bool zebkit_post_delayed_task(zebkit_task_func func,
                               void* data,
                               uint32_t delay_ms) {
-  CHECK(g_engine_started) << "zebkit_post_delayed_task() before the engine started";
-  content::GetUIThreadTaskRunner({})->PostDelayedTask(
-      FROM_HERE, base::BindOnce(func, data), base::Milliseconds(delay_ms));
+  return func && zebkit::PostEngineTask(base::BindOnce(func, data),
+                                        base::Milliseconds(delay_ms));
 }
 
 bool zebkit_is_headless(void) {

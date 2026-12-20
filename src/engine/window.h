@@ -66,6 +66,8 @@ class Window : public content::WebContentsDelegate,
   // Closes all windows, pumps teardown tasks and signals the main message loop
   // to quit.
   static void Shutdown();  // Idempotent, can be called twice.
+  // From Shutdown() on: no window is made, the platforms being gone.
+  static bool IsShutDown();
 
   static Window* Create(content::BrowserContext* browser_context,
                         const GURL& url,
@@ -83,6 +85,10 @@ class Window : public content::WebContentsDelegate,
   // Runtime options, already validated: to the platform, the page's display
   // mode and its title bar area.
   void SetOptions(WindowOptions options);
+  // zebkit_view_set_size_limits(): updates options_ and platform limits together.
+  void SetSizeLimits(const gfx::Size& minimum, bool resizable);
+  // zebkit_view_set_title(): the "title" option; none for the page's.
+  void SetTitle(std::optional<std::u16string> title);
   // For the windows pages of this one open; none: the system's frame.
   void SetPopupOptions(std::optional<WindowOptions> options) { popup_options_ = std::move(options); }
   WindowGeometry Geometry();
@@ -132,7 +138,8 @@ class Window : public content::WebContentsDelegate,
   // a key the page did not take goes to the embedder first, which
   // returns true when it takes it (the application menu's keys).
   using KeyboardEventHandler = base::RepeatingCallback<bool(
-      Window* shell,
+      Window* window,
+      content::WebContents* source,
       const input::NativeWebKeyboardEvent& event)>;
   static void SetKeyboardEventHandler(KeyboardEventHandler handler);
 
@@ -144,14 +151,14 @@ class Window : public content::WebContentsDelegate,
       const blink::mojom::FileChooserParams& params)>;
   static void SetFileChooserHandler(FileChooserHandler handler);
 
-  // decisions of the embedder's, before the shell's own.
+  // decisions of the embedder's, before the window's own.
   class EmbedderHooks {
    public:
     virtual ~EmbedderHooks() = default;
     // True: the page does not get this key.
     virtual bool KeyBeforePage(content::WebContents* contents,
                                const input::NativeWebKeyboardEvent& event) = 0;
-    // True: no menu of the shell's.
+    // True: no menu of the window's.
     virtual bool ContextMenu(content::RenderFrameHost& frame,
                              const content::ContextMenuParams& params) = 0;
     virtual bool CanEnterFullscreen(content::RenderFrameHost* frame) = 0;
@@ -163,8 +170,20 @@ class Window : public content::WebContentsDelegate,
   };
   static void SetEmbedderHooks(EmbedderHooks* hooks);
 
-    content::WebContents* web_contents() const { return web_contents_.get(); }
+  content::WebContents* web_contents() const {
+    return web_contents_ ? web_contents_.get() : inner_web_contents_.get();
+  }
   gfx::NativeWindow native_window();
+
+  // Transfers ownership of this window's WebContents to an outer WebContents
+  // (ZEBKIT_EMBED_FRAME / AttachInnerWebContents) while keeping this Window
+  // alive as delegate & observer until the inner WebContents is destroyed.
+  std::unique_ptr<content::WebContents> TakeWebContentsForInnerAttach(
+      std::string frame_name);
+  bool is_attached_as_inner() const { return attached_as_inner_; }
+  const std::string& inner_frame_name() const { return inner_frame_name_; }
+  // Fast binary update of overlayRegions for zebkit_embed_set_hit_exclusions().
+  void SetOverlayRegions(std::vector<gfx::Rect> regions);
 
   // WebContentsDelegate
   void RequestMediaAccessPermission(content::WebContents* web_contents,
@@ -226,6 +245,8 @@ class Window : public content::WebContentsDelegate,
                          bool proceed,
                          bool* proceed_to_fire_unload) override;
   bool CanOverscrollContent() override;
+  // window.focus (surfaces.json): Tab past the page's last element.
+  bool TakeFocus(content::WebContents* source, bool reverse) override;
   content::JavaScriptDialogManager* GetJavaScriptDialogManager(
       content::WebContents* source) override;
   bool HandleKeyboardEvent(content::WebContents* source,
@@ -234,6 +255,8 @@ class Window : public content::WebContentsDelegate,
       content::WebContents* source,
       content::RenderWidgetHost* render_widget_host,
       base::RepeatingClosure hang_monitor_restarter) override;
+  void RendererResponsive(content::WebContents* source,
+                          content::RenderWidgetHost* render_widget_host) override;
   void ActivateContents(content::WebContents* contents) override;
   void RunFileChooser(content::RenderFrameHost* render_frame_host,
                       scoped_refptr<content::FileSelectListener> listener,
@@ -291,6 +314,7 @@ class Window : public content::WebContentsDelegate,
   void RenderFrameCreated(content::RenderFrameHost* frame_host) override;
   void PrimaryPageChanged(content::Page& page) override;
   void PrimaryMainFrameRenderProcessGone(base::TerminationStatus status) override;
+  void WebContentsDestroyed() override;
 
   // Whether the page's own regions count now: CSS regions, and its main
   // frame's document of a granted origin.
@@ -301,6 +325,10 @@ class Window : public content::WebContentsDelegate,
 
   std::unique_ptr<content::JavaScriptDialogManager> dialog_manager_;
   std::unique_ptr<content::WebContents> web_contents_;
+  // Non-owning pointer while attached as an owned inner WebContents.
+  raw_ptr<content::WebContents> inner_web_contents_ = nullptr;
+  bool attached_as_inner_ = false;
+  std::string inner_frame_name_;
   const Kind kind_;
   const raw_ptr<WindowPlatform> platform_;
   bool is_fullscreen_ = false;

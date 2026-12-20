@@ -91,6 +91,8 @@ std::vector<ContextMenuEntry> DefaultContextMenu(content::WebContents* contents,
     entries.push_back(Entry("cut", "Cut", Has(params, Flags::kCanCut)));
     entries.push_back(Entry("copy", "Copy", Has(params, Flags::kCanCopy)));
     entries.push_back(Entry("paste", "Paste", Has(params, Flags::kCanPaste)));
+    entries.push_back(Entry("pasteAndMatchStyle", "Paste and Match Style",
+                            Has(params, Flags::kCanPaste)));
     entries.push_back(Entry("selectAll", "Select All", Has(params, Flags::kCanSelectAll)));
   } else if (!params.selection_text.empty()) {
     add_separator();
@@ -166,9 +168,16 @@ bool RunContextCommand(zebkit_view* view, const CapturedContextMenu& menu, std::
   } else if (command == "cut") {
     contents->Cut();
   } else if (command == "copy") {
-    contents->Copy();
+    if (!params.is_editable && !params.selection_text.empty() &&
+        (!frame || contents->GetFocusedFrame() != frame)) {
+      Copy(params.selection_text);
+    } else {
+      contents->Copy();
+    }
   } else if (command == "paste") {
     contents->Paste();
+  } else if (command == "pasteAndMatchStyle") {
+    contents->PasteAndMatchStyle();
   } else if (command == "selectAll") {
     contents->SelectAll();
   } else if (command == "copyLink") {
@@ -219,8 +228,11 @@ bool PresentContextMenu(zebkit_view* view, const CapturedContextMenu& menu,
             // A default command runs against what was captured; anything else
             // is the application's.
             if (const CapturedContextMenu* menu = FindContextMenu(view.get(), id);
-                menu && RunContextCommand(view.get(), *menu, item))
+                menu && RunContextCommand(view.get(), *menu, item)) {
+              if (chosen)
+                std::move(chosen).Run(std::string());
               return;
+            }
             if (chosen)
               std::move(chosen).Run(std::move(item));
           },
@@ -239,7 +251,7 @@ bool zebkit_view_context_menu_run(zebkit_view* view, uint64_t menu_id, const cha
   };
   if (error)
     *error = nullptr;
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !view || !view->web_contents())
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !zebkit::LiveView(view) || !view->web_contents())
     return fail("a live view on the engine's thread");
   const zebkit::CapturedContextMenu* menu = zebkit::FindContextMenu(view, menu_id);
   if (!menu)
@@ -258,7 +270,7 @@ bool zebkit_view_context_menu_show(zebkit_view* view, uint64_t menu_id, const ch
   };
   if (error)
     *error = nullptr;
-  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !view || !view->web_contents())
+  if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !zebkit::LiveView(view) || !view->web_contents())
     return fail("a live view on the engine's thread");
   const zebkit::CapturedContextMenu* menu = zebkit::FindContextMenu(view, menu_id);
   if (!menu)
@@ -304,16 +316,26 @@ bool zebkit_view_context_menu_show(zebkit_view* view, uint64_t menu_id, const ch
     }
   }
   base::OnceCallback<void(std::string)> chosen;
+  int cancel_id = 0;
   if (func) {
+    cancel_id = view->AddCancel(base::BindOnce(
+        [](zebkit_view* raw_view, zebkit_context_menu_item_func func, void* data) {
+          func(raw_view, "", data);
+        },
+        base::Unretained(view), func, data));
     chosen = base::BindOnce(
-        [](base::WeakPtr<zebkit_view> view, zebkit_context_menu_item_func func, void* data, std::string item) {
-          if (view)
+        [](base::WeakPtr<zebkit_view> view, int cancel_id, zebkit_context_menu_item_func func, void* data,
+           std::string item) {
+          if (view && view->TakeCancel(cancel_id))
             func(view.get(), item.c_str(), data);
         },
-        view->GetWeakPtr(), func, data);
+        view->GetWeakPtr(), cancel_id, func, data);
   }
-  if (!zebkit::PresentContextMenu(view, *menu, std::move(entries), std::move(chosen)))
+  if (!zebkit::PresentContextMenu(view, *menu, std::move(entries), std::move(chosen))) {
+    if (cancel_id)
+      view->TakeCancel(cancel_id);
     return fail("unsupported: no window to show a menu in");
+  }
   return true;
 }
 

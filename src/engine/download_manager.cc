@@ -13,12 +13,6 @@
 #include "build/build_config.h"
 #include "components/download/public/common/download_target_info.h"
 
-#if BUILDFLAG(IS_WIN)
-#include <windows.h>
-
-#include <commdlg.h>
-#endif
-
 #include "base/check_op.h"
 #include "base/command_line.h"
 #include "base/compiler_specific.h"
@@ -36,11 +30,6 @@
 #include "content/public/browser/download_manager.h"
 #include "content/public/browser/web_contents.h"
 #include "net/base/filename_util.h"
-
-#if BUILDFLAG(IS_WIN)
-#include "ui/aura/window.h"
-#include "ui/aura/window_tree_host.h"
-#endif
 
 namespace zebkit {
 
@@ -116,7 +105,7 @@ bool EngineDownloadManagerDelegate::DetermineDownloadTarget(
 
   FilenameDeterminedCallback filename_determined_callback = base::BindOnce(
       &EngineDownloadManagerDelegate::OnDownloadPathGenerated,
-      weak_ptr_factory_.GetWeakPtr(), download->GetId(), std::move(*callback));
+      weak_ptr_factory_.GetWeakPtr(), std::move(*callback));
 
   base::ThreadPool::PostTask(
       FROM_HERE,
@@ -170,7 +159,6 @@ void EngineDownloadManagerDelegate::GenerateFilename(
 }
 
 void EngineDownloadManagerDelegate::OnDownloadPathGenerated(
-    uint32_t download_id,
     download::DownloadTargetCallback callback,
     const base::FilePath& suggested_path) {
   DCHECK_CURRENTLY_ON(BrowserThread::UI);

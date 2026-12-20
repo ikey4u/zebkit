@@ -1,4 +1,37 @@
-/* Host policy for a view. Defaults apply until explicitly replaced. */
+/*
+ * zebkit's hooks: the application's say over what a view's pages do. Asked
+ * hooks hold a request until the application answers or its deadline passes
+ * (navigation, permissions, certificates, HTTP authentication, the network's
+ * requests and responses, downloads, client certificates, file choosers,
+ * media access, the eye dropper, share, device choosers); told hooks report
+ * after the fact (console, popups, external protocols, results). Each
+ * outcome is told as JSON. The design and the reference: docs/HOOKS.md.
+ *
+ * One outcome for every asked hook (its *_result function, the network's
+ * events of held requests, zebkit_view_on_download_result): the request's
+ * metadata with "state", what was decided, the reply's action in the past
+ * tense (continued, cancelled, redirected, denied, granted, provided, saved,
+ * selected, shared, allowed, blocked, fulfilled; "none" for a client
+ * certificate's NONE, "prompt" for a permission left to ask; "refused" for a
+ * network stage that fails closed), and "reason": answered, timeout,
+ * handler-changed (the function replaced or removed), cancelled (what asked
+ * went: its document or frame, whether a navigation replaced it or the frame
+ * was removed, or its request), opener-closed (a popup whose opener has
+ * closed), navigation (an HTTP authentication or certificate request whose
+ * page started another main-frame navigation), policy-changed (permissions)
+ * or no-key (a client certificate's key the store did not give). Requests of
+ * a closing view end without an outcome: zebkit_view_on_close() is the signal
+ * (respond() returns false from then on). Requests the engine ends as it
+ * stops are refused and never told (the "shutdown" reason is not delivered).
+ * A popup's go to its opener's result
+ * function until it has one of its own (not permissions': the popup's own only).
+ * A request refused before it is asked (no function, a popup whose opener has
+ * closed, more than 1024 waiting) has no outcome. Each request's JSON has id,
+ * state "pending", timeoutMs and deadlineUnixMs besides its metadata; deadlines
+ * are 30000 ms by default (device choosers 60000), 1..300000.
+ *
+ * Host policy for a view. Defaults apply until explicitly replaced.
+ */
 #ifndef ZEBKIT_HOOKS_H
 #define ZEBKIT_HOOKS_H
 
@@ -12,7 +45,7 @@ extern "C" {
  * {} is a no-op. Invalid input changes nothing. Applies to every frame,
  * existing documents and future navigations through Chromium WebPreferences.
  * Getter returns explicit overrides (not temporary CDP emulation), caller frees.
- * See docs/ROADMAP_HOOKS.md for the supported fields. Engine thread only.
+ * See docs/HOOKS.md for the supported fields. Engine thread only.
  */
 ZEBKIT_API bool zebkit_view_set_settings(zebkit_view *view, const char *settings_json, char **error);
 ZEBKIT_API char *zebkit_view_get_settings(zebkit_view *view);
@@ -36,8 +69,16 @@ ZEBKIT_API char *zebkit_view_get_settings(zebkit_view *view);
  *     the next navigation to another site takes; a frame committing before then drops
  *     it. False takes it away, within a load when the engine started with the switch.
  *     Content's own keeping of one is fixed at startup: only the switch gives that.
+ *   "webrtcIpHandlingPolicy": "default" | "default_public_and_private_interfaces" |
+ *     "default_public_interface_only" | "disable_non_proxied_udp", Chromium's names.
+ *     --force-webrtc-ip-handling-policy is the default, else "default". Goes to the
+ *     pages open now, without a reload, for the connections they make next, and to
+ *     those made later; navigations keep it. "disable_non_proxied_udp" gives a page no
+ *     local address and sends no mDNS (multicast) announcement of one; names made under
+ *     a looser policy before are still announced for a few seconds. The library's
+ *     own pages keep theirs (disable_non_proxied_udp) whatever is set.
  * A view's value goes before the engine's, which goes before the default; a popup
- * starts with its opener's newWindows and downloads.
+ * starts with its opener's newWindows, downloads and webrtcIpHandlingPolicy.
  * Getters: {"explicit": what was set, "effective": what holds}, JSON the caller frees;
  * the view's "downloads" is also "ask" when a function decides, "deny" for a popup
  * whose opener has closed, and the engine's has "spareRendererRunning". NULL outside
@@ -98,9 +139,12 @@ ZEBKIT_API char *zebkit_permission_request_info(zebkit_permission_request *reque
  */
 ZEBKIT_API bool zebkit_permission_respond(zebkit_permission_request *request, zebkit_permission_state state,
                                          bool remember);
-/* Outcomes of host-handled requests, asynchronously: metadata plus state,
- * reason (answered/timeout/cancelled/handler-changed/policy-changed), remembered.
- * Closing the view cancels pending reports. NULL removes the observer.
+/* Outcomes of host-handled requests, asynchronously: metadata plus state
+ * (granted/denied/prompt), reason (answered/timeout/cancelled/handler-changed/
+ * policy-changed), remembered. A document gone, a navigation or a closed view is
+ * cancelled (denied). Told to this view's own function, a popup's too, never its
+ * opener's; nothing is told as the engine stops. Closing the view cancels pending
+ * reports. NULL removes the observer.
  */
 typedef void (*zebkit_permission_result_func)(zebkit_view *view, const char *json, void *data);
 ZEBKIT_API void zebkit_view_on_permission_result(zebkit_view *view, zebkit_permission_result_func func, void *data);
@@ -134,8 +178,9 @@ ZEBKIT_API void zebkit_view_on_navigation(zebkit_view *view, zebkit_navigation_f
  *
  * More than 1024 requests pending on a view are cancelled, not continued. A
  * popup is decided for by the handlers of the view that opened it, called with
- * the popup as the view, until it has its own; result events are only sent to
- * a handler on the popup itself. Once the opener has closed, a popup without
+ * the popup as the view, until it has its own, and its outcomes go to the
+ * opener's result function until it has one of its own (with the opener's
+ * deadline while the opener decides). Once the opener has closed, a popup without
  * its own handlers is refused navigations, permissions, certificates and
  * credentials.
  */
@@ -153,9 +198,10 @@ ZEBKIT_API char *zebkit_navigation_request_info(zebkit_navigation_request *reque
  */
 ZEBKIT_API bool zebkit_navigation_respond(zebkit_navigation_request *request, zebkit_navigation_action action,
                                         const char *replacement_url, char **error);
-/* Outcomes: request metadata plus action (continue/cancel/redirect), reason
- * (answered/timeout/cancelled/handler-changed/shutdown), and replacementUrl
- * for redirects. Destruction cancels queued reports. NULL removes observer.
+/* Outcomes: request metadata with state (continued/cancelled/redirected), reason
+ * (answered/timeout/cancelled/handler-changed/opener-closed; a navigation
+ * superseded or ended is cancelled), and replacementUrl for redirects. Closing the
+ * view or replacing the function drops queued reports. NULL removes observer.
  */
 typedef void (*zebkit_navigation_result_func)(zebkit_view *view, const char *json, void *data);
 ZEBKIT_API void zebkit_view_on_navigation_result(zebkit_view *view, zebkit_navigation_result_func func, void *data);
@@ -208,7 +254,7 @@ ZEBKIT_API char *zebkit_view_get_window_open_info(zebkit_view *view);
  * JavaScript frames. Worker/DevTools-only console events are outside this hook.
  * Delivery is asynchronous on the engine thread. Closing or replacing/removing
  * the observer cancels queued reports. NULL removes it. Per view, at most 256
- * reports wait; dropped is a decimal string counting skipped reports since
+ * reports wait; dropped is a number counting skipped reports since
  * the previous delivery.
  * Text/source/stack are bounded to 65536/16384/65536 UTF-16 code units.
  */
@@ -224,15 +270,18 @@ ZEBKIT_API void zebkit_view_on_console(zebkit_view *view, zebkit_console_func fu
  * the URL, error, mainFrame, strictEnforcement/canIgnore, certificate subject,
  * issuer, validity, certStatus, knownRoot, a bounded PEM certificateChain and
  * chainTruncated. It does not claim to be a certificate trust verdict.
+ * Outcomes (zebkit_view_on_certificate_result): state continued or denied; reason
+ * navigation when a main-frame navigation starts, cancelled when the main-frame
+ * navigation to its URL finishes.
  */
 typedef struct zebkit_certificate_request zebkit_certificate_request;
-typedef void (*zebkit_certificate_func)(zebkit_view*, zebkit_certificate_request*, const char *json, void *data);
-typedef void (*zebkit_certificate_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_certificate(zebkit_view*, zebkit_certificate_func, void *data);
-ZEBKIT_API void zebkit_view_on_certificate_result(zebkit_view*, zebkit_certificate_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_certificate_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_certificate_request_info(zebkit_certificate_request*);
-ZEBKIT_API bool zebkit_certificate_respond(zebkit_certificate_request*, bool allow);
+typedef void (*zebkit_certificate_func)(zebkit_view *view, zebkit_certificate_request *request, const char *json, void *data);
+typedef void (*zebkit_certificate_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_certificate(zebkit_view *view, zebkit_certificate_func func, void *data);
+ZEBKIT_API void zebkit_view_on_certificate_result(zebkit_view *view, zebkit_certificate_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_certificate_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_certificate_request_info(zebkit_certificate_request *request);
+ZEBKIT_API bool zebkit_certificate_respond(zebkit_certificate_request *request, bool allow);
 
 /* HTTP authentication challenges, including proxies. Installed handlers take
  * precedence over automation credentials at the browser login delegate. With
@@ -242,21 +291,23 @@ ZEBKIT_API bool zebkit_certificate_respond(zebkit_certificate_request*, bool all
  * URL userinfo is redacted. mainFrame describes a primary-main-frame navigation,
  * not an inferred initiator for fetch. Request handles are engine-owned tokens:
  * do not free or dereference them. All methods require the engine thread.
+ * Outcomes: state provided or cancelled; reason navigation when a main-frame
+ * navigation starts, cancelled when the network request goes.
  */
 typedef struct zebkit_http_auth_request zebkit_http_auth_request;
-typedef void (*zebkit_http_auth_func)(zebkit_view*, zebkit_http_auth_request*, const char *json, void *data);
-typedef void (*zebkit_http_auth_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_http_auth(zebkit_view*, zebkit_http_auth_func, void *data);
-ZEBKIT_API void zebkit_view_on_http_auth_result(zebkit_view*, zebkit_http_auth_result_func, void *data);
+typedef void (*zebkit_http_auth_func)(zebkit_view *view, zebkit_http_auth_request *request, const char *json, void *data);
+typedef void (*zebkit_http_auth_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_http_auth(zebkit_view *view, zebkit_http_auth_func func, void *data);
+ZEBKIT_API void zebkit_view_on_http_auth_result(zebkit_view *view, zebkit_http_auth_result_func func, void *data);
 /* Default 30000 ms; accepted range 1..300000. */
-ZEBKIT_API bool zebkit_view_set_http_auth_timeout(zebkit_view*, uint32_t milliseconds);
+ZEBKIT_API bool zebkit_view_set_http_auth_timeout(zebkit_view *view, uint32_t milliseconds);
 /* Owned JSON while pending; free with zebkit_free(). NULL for stale tokens. */
-ZEBKIT_API char *zebkit_http_auth_request_info(zebkit_http_auth_request*);
+ZEBKIT_API char *zebkit_http_auth_request_info(zebkit_http_auth_request *request);
 /* Both NULL cancel; both non-NULL provide credentials (empty strings allowed).
  * Each field is valid UTF-8, at most 65536 bytes. Invalid replies leave the
  * challenge pending. A request can be answered once before its deadline.
  */
-ZEBKIT_API bool zebkit_http_auth_respond(zebkit_http_auth_request*, const char *username, const char *password);
+ZEBKIT_API bool zebkit_http_auth_respond(zebkit_http_auth_request *request, const char *username, const char *password);
 
 /* Links to other programs: a navigation to a scheme the engine does not load
  * (mailto:, zoommtg:). The engine opens nothing, with or without a function; the
@@ -266,8 +317,8 @@ ZEBKIT_API bool zebkit_http_auth_respond(zebkit_http_auth_request*, const char *
  * allow-top-navigation-to-custom-protocols are not told. At most 256 reports of
  * this and the other told hooks wait per view; more are dropped. NULL removes it.
  */
-typedef void (*zebkit_external_protocol_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_external_protocol(zebkit_view*, zebkit_external_protocol_func, void *data);
+typedef void (*zebkit_external_protocol_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_external_protocol(zebkit_view *view, zebkit_external_protocol_func func, void *data);
 
 /* Downloads. Without a function they are saved in Downloads in the profile's
  * directory, a file already there kept ("report (1).bin"). With one, each is
@@ -284,31 +335,54 @@ typedef enum zebkit_download_action {
     ZEBKIT_DOWNLOAD_SAVE = 0,
     ZEBKIT_DOWNLOAD_CANCEL = 1
 } zebkit_download_action;
-typedef void (*zebkit_download_func)(zebkit_view*, zebkit_download_request*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_download(zebkit_view*, zebkit_download_func, void *data);
+typedef void (*zebkit_download_func)(zebkit_view *view, zebkit_download_request *request, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_download(zebkit_view *view, zebkit_download_func func, void *data);
 /* Default 30000 ms; accepted range 1..300000. */
-ZEBKIT_API bool zebkit_view_set_download_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_download_request_info(zebkit_download_request*);
+ZEBKIT_API bool zebkit_view_set_download_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_download_request_info(zebkit_download_request *request);
 /* Path only with SAVE. Invalid input leaves the request pending. */
-ZEBKIT_API bool zebkit_download_respond(zebkit_download_request*, zebkit_download_action action,
+ZEBKIT_API bool zebkit_download_respond(zebkit_download_request *request, zebkit_download_action action,
                                         const char *path, char **error);
-/* Told for this view's downloads, asked or not: the decision (state save or
- * cancelled with its reason), then downloadId, url, state (in-progress, complete,
- * cancelled, interrupted), path, receivedBytes, totalBytes, reason, done. A download
- * outlives its view, without reports. NULL removes it.
+/* The outcome of each download a function was asked about (zebkit_view_on_download):
+ * its request's metadata with state saved or cancelled and reason, as every hook's
+ * outcome (docs/HOOKS.md). saved is the decision; how the file ends is
+ * on_download_progress's. A download that ends while asked is cancelled (reason
+ * cancelled). A popup's go to its opener's function until it has one of its own.
+ * NULL removes it.
  */
-typedef void (*zebkit_download_progress_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_download_progress(zebkit_view*, zebkit_download_progress_func, void *data);
+typedef void (*zebkit_download_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_download_result(zebkit_view *view, zebkit_download_result_func func, void *data);
+/* Told for this view's downloads, asked or not, as they go: downloadId, guid
+ * (CDP's for it), url, state (in-progress, complete, cancelled, interrupted),
+ * outcome, path, savedPath,
+ * receivedBytes, totalBytes, mimeType, reason, error, done. outcome is
+ * "in-progress", "complete", "cancelled" (by the application, a hook's answer,
+ * CDP's Browser.cancelDownload or a closed opener) or "failed"; savedPath is the
+ * file's final path once complete, else null. error is null unless it was
+ * cancelled or failed: {"category": "cancelled" | "network" | "server" | "file" |
+ * "blocked" | "shutdown" | "crash" | "failed", "code": Chromium's
+ * DownloadInterruptReason (20 NETWORK_FAILED, 3 FILE_NO_SPACE, 40 USER_CANCELED,
+ * ...), "name": "NETWORK_FAILED", "message": "Network error", "resumable": bool}.
+ * A failure Chrome resumes by itself (a network error, with a server that
+ * resumes) is followed by reports in progress. A download outlives its view,
+ * without reports. NULL removes it. CDP clients get the same reports as
+ * Zebkit.downloadProgress events after Zebkit.setDownloadEvents {"enabled":
+ * true}: a page's session for that page's downloads, the browser's for all.
+ */
+typedef void (*zebkit_download_progress_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_download_progress(zebkit_view *view, zebkit_download_progress_func func, void *data);
 /* Cancels a download of this view by its downloadId; false when it has ended. */
-ZEBKIT_API bool zebkit_view_cancel_download(zebkit_view*, const char *download_id);
+ZEBKIT_API bool zebkit_view_cancel_download(zebkit_view *view, const char *download_id);
 
-/* Client certificates a TLS server asks for. Without a function, none is sent.
- * Metadata: host, port, proxy, certificateAuthorities (base64 DER names),
- * timeoutMs, deadlineUnixMs. NONE continues without one; PROVIDE sends a PEM
- * chain, leaf first, with its PEM private key (RSA or EC); CANCEL fails the
+/* Client certificates a TLS server asks for. Without a function, none is sent, or,
+ * when the system's stores (below) offer identities and the view has a window, a
+ * picker asks, as Chrome's. Metadata: host, port, proxy, certificateAuthorities
+ * (base64 DER names), timeoutMs, deadlineUnixMs. NONE continues without one;
+ * PROVIDE sends a PEM chain, leaf first, with its PEM private key (RSA or EC); CANCEL fails the
  * request. Unanswered, a replaced handler and a closed view cancel. Chromium
  * remembers NONE and PROVIDE for that host and port in the whole context, so that
- * other views are not asked again, and CANCEL is not remembered.
+ * other views are not asked again, and CANCEL is not remembered. Outcomes: state
+ * none, provided or cancelled (unanswered, replaced, closed).
  *
  * The operating system's certificate stores are offered only when the engine
  * setting clientCertificateStores is true (zebkit_set_engine_settings): then
@@ -327,23 +401,24 @@ typedef enum zebkit_client_certificate_action {
     ZEBKIT_CLIENT_CERTIFICATE_PROVIDE = 1,
     ZEBKIT_CLIENT_CERTIFICATE_CANCEL = 2
 } zebkit_client_certificate_action;
-typedef void (*zebkit_client_certificate_func)(zebkit_view*, zebkit_client_certificate_request*, const char *json, void *data);
-typedef void (*zebkit_client_certificate_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_client_certificate(zebkit_view*, zebkit_client_certificate_func, void *data);
-ZEBKIT_API void zebkit_view_on_client_certificate_result(zebkit_view*, zebkit_client_certificate_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_client_certificate_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_client_certificate_request_info(zebkit_client_certificate_request*);
+typedef void (*zebkit_client_certificate_func)(zebkit_view *view, zebkit_client_certificate_request *request, const char *json, void *data);
+typedef void (*zebkit_client_certificate_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_client_certificate(zebkit_view *view, zebkit_client_certificate_func func, void *data);
+ZEBKIT_API void zebkit_view_on_client_certificate_result(zebkit_view *view, zebkit_client_certificate_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_client_certificate_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_client_certificate_request_info(zebkit_client_certificate_request *request);
 /* PEM only with PROVIDE. A key not matching the leaf, or anything invalid, leaves
  * the request pending and returns false with the reason in *error.
  */
-ZEBKIT_API bool zebkit_client_certificate_respond(zebkit_client_certificate_request*,
+ZEBKIT_API bool zebkit_client_certificate_respond(zebkit_client_certificate_request *request,
                                                   zebkit_client_certificate_action action,
                                                   const char *certificate_pem, const char *key_pem, char **error);
 /* Answers with metadata.identities[index], the system store's: true when taken;
  * the request then ends once the store has given its key (PROVIDE), or, when it
- * gives none, as CANCEL. False with the reason in *error otherwise.
+ * gives none, as CANCEL with reason no-key; its deadline still runs meanwhile.
+ * False with the reason in *error otherwise.
  */
-ZEBKIT_API bool zebkit_client_certificate_choose(zebkit_client_certificate_request*, size_t index,
+ZEBKIT_API bool zebkit_client_certificate_choose(zebkit_client_certificate_request *request, size_t index,
                                                  char **error);
 
 /* A script before the page's own in every new document, and at once in those there
@@ -354,7 +429,7 @@ ZEBKIT_API bool zebkit_client_certificate_choose(zebkit_client_certificate_reque
  * it in a block, so that its top-level let, const and class are not global.
  * False with a reason in *error on invalid input.
  */
-ZEBKIT_API bool zebkit_view_add_world_script(zebkit_view*, const char *world, const char *source,
+ZEBKIT_API bool zebkit_view_add_world_script(zebkit_view *view, const char *world, const char *source,
                                              bool main_frame_only, char **error);
 
 /* File choosers of a view: <input type=file> and File System Access's pickers
@@ -365,86 +440,97 @@ ZEBKIT_API bool zebkit_view_add_world_script(zebkit_view*, const char *world, co
  * or "file-system-access"), title, defaultFileName, acceptTypes, capture, frameId,
  * mainFrame, origin. Reply once with absolute paths: none cancels, one for open,
  * save, directory and upload-folder (a directory, whose files the page gets).
- * Unanswered, replaced, closed or a frame that has gone: cancelled. What a File
- * System Access page may then do: it reads what was picked and writes where it saves;
- * writing to a file it opened, or reading or writing beyond what was picked, is the
- * "file-system-write" or "file-system-read" permission (zebkit_view_on_permission).
+ * Unanswered, replaced, closed or a frame that has gone: cancelled. Outcomes: state
+ * selected or cancelled. What a File System Access page may then do: it reads what
+ * was picked and writes where it saves; writing to a file it opened, or reading or
+ * writing beyond what was picked, is the "file-system-write" or "file-system-read"
+ * permission (zebkit_view_on_permission).
  */
 typedef struct zebkit_file_chooser_request zebkit_file_chooser_request;
-typedef void (*zebkit_file_chooser_func)(zebkit_view*, zebkit_file_chooser_request*, const char *json, void *data);
-typedef void (*zebkit_file_chooser_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_file_chooser(zebkit_view*, zebkit_file_chooser_func, void *data);
-ZEBKIT_API void zebkit_view_on_file_chooser_result(zebkit_view*, zebkit_file_chooser_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_file_chooser_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_file_chooser_request_info(zebkit_file_chooser_request*);
-ZEBKIT_API bool zebkit_file_chooser_respond(zebkit_file_chooser_request*, const char *const *paths, size_t count,
+typedef void (*zebkit_file_chooser_func)(zebkit_view *view, zebkit_file_chooser_request *request, const char *json, void *data);
+typedef void (*zebkit_file_chooser_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_file_chooser(zebkit_view *view, zebkit_file_chooser_func func, void *data);
+ZEBKIT_API void zebkit_view_on_file_chooser_result(zebkit_view *view, zebkit_file_chooser_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_file_chooser_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_file_chooser_request_info(zebkit_file_chooser_request *request);
+ZEBKIT_API bool zebkit_file_chooser_respond(zebkit_file_chooser_request *request, const char *const *paths, size_t count,
                                             char **error);
 
 /* The page's EyeDropper.open(): a colour from the screen. Without a function, cancelled,
  * as there is no eye dropper of the engine's (Chrome's is its browser's). Metadata:
  * origin, frameId, mainFrame. Reply once with "#rrggbb", or NULL to cancel. Unanswered,
- * replaced, closed or a frame that has gone: cancelled.
+ * replaced, closed or a frame that has gone: cancelled. Outcomes: state selected or
+ * cancelled.
  */
 typedef struct zebkit_eye_dropper_request zebkit_eye_dropper_request;
-typedef void (*zebkit_eye_dropper_func)(zebkit_view*, zebkit_eye_dropper_request*, const char *json, void *data);
-typedef void (*zebkit_eye_dropper_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_eye_dropper(zebkit_view*, zebkit_eye_dropper_func, void *data);
-ZEBKIT_API void zebkit_view_on_eye_dropper_result(zebkit_view*, zebkit_eye_dropper_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_eye_dropper_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_eye_dropper_request_info(zebkit_eye_dropper_request*);
-ZEBKIT_API bool zebkit_eye_dropper_respond(zebkit_eye_dropper_request*, const char *color);
+typedef void (*zebkit_eye_dropper_func)(zebkit_view *view, zebkit_eye_dropper_request *request, const char *json, void *data);
+typedef void (*zebkit_eye_dropper_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_eye_dropper(zebkit_view *view, zebkit_eye_dropper_func func, void *data);
+ZEBKIT_API void zebkit_view_on_eye_dropper_result(zebkit_view *view, zebkit_eye_dropper_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_eye_dropper_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_eye_dropper_request_info(zebkit_eye_dropper_request *request);
+ZEBKIT_API bool zebkit_eye_dropper_respond(zebkit_eye_dropper_request *request, const char *color);
 
 /*
  * A page's device chooser (docs/SYSTEM_INTEGRATION.md, 10):
  * navigator.usb.requestDevice(), navigator.hid.requestDevice() and
  * navigator.serial.requestPort(). The request's JSON has "kind" ("usb", "hid",
- * "serial"), "origin", "frameId", the page's "filters", and "devices", those
- * of the system's that match, each with an "id", a "name" and what the kind
+ * "serial"), "origin", "frameId", "mainFrame", the page's "filters", and "devices",
+ * those of the system's that match, each with an "id", a "name" and what the kind
  * has (vendorId, productId, serialNumber, path, ...). The list follows devices
  * as they come and go: zebkit_device_chooser_request_info() returns it as it
  * is now. Answered with a device's id, which the origin may then use for the
- * engine's run (and forget() ends), or NULL for none. Without a function the
- * page gets none, as before; there is no chooser of the engine's own.
+ * engine's run (and forget() ends), or NULL for none; an id not listed now is
+ * refused. Without a function the page gets none, as before; there is no chooser of
+ * the engine's own. Outcomes: state selected or cancelled (also when the page's
+ * chooser closes).
  */
 typedef struct zebkit_device_chooser_request zebkit_device_chooser_request;
-typedef void (*zebkit_device_chooser_func)(zebkit_view*, zebkit_device_chooser_request*, const char *json, void *data);
-typedef void (*zebkit_device_chooser_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_device_chooser(zebkit_view*, zebkit_device_chooser_func, void *data);
-ZEBKIT_API void zebkit_view_on_device_chooser_result(zebkit_view*, zebkit_device_chooser_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_device_chooser_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_device_chooser_request_info(zebkit_device_chooser_request*);
-ZEBKIT_API bool zebkit_device_chooser_respond(zebkit_device_chooser_request*, const char *device_id);
+typedef void (*zebkit_device_chooser_func)(zebkit_view *view, zebkit_device_chooser_request *request, const char *json, void *data);
+typedef void (*zebkit_device_chooser_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_device_chooser(zebkit_view *view, zebkit_device_chooser_func func, void *data);
+ZEBKIT_API void zebkit_view_on_device_chooser_result(zebkit_view *view, zebkit_device_chooser_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_device_chooser_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_device_chooser_request_info(zebkit_device_chooser_request *request);
+ZEBKIT_API bool zebkit_device_chooser_respond(zebkit_device_chooser_request *request, const char *device_id);
 
 /* The page's navigator.share(): the application answers it shared or not. Without a
  * function, the system's share sheet where there is one (macOS); otherwise cancelled
  * (AbortError), as Linux has none. Metadata: title, text, url, files (their names),
- * origin. Unanswered, replaced or closed: cancelled.
+ * origin, frameId, mainFrame. Unanswered, replaced, closed or its document gone:
+ * cancelled. Outcomes: state shared or cancelled.
  */
 typedef struct zebkit_share_request zebkit_share_request;
-typedef void (*zebkit_share_func)(zebkit_view*, zebkit_share_request*, const char *json, void *data);
-typedef void (*zebkit_share_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_share(zebkit_view*, zebkit_share_func, void *data);
-ZEBKIT_API void zebkit_view_on_share_result(zebkit_view*, zebkit_share_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_share_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_share_request_info(zebkit_share_request*);
-ZEBKIT_API bool zebkit_share_respond(zebkit_share_request*, bool shared);
+typedef void (*zebkit_share_func)(zebkit_view *view, zebkit_share_request *request, const char *json, void *data);
+typedef void (*zebkit_share_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_share(zebkit_view *view, zebkit_share_func func, void *data);
+ZEBKIT_API void zebkit_view_on_share_result(zebkit_view *view, zebkit_share_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_share_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_share_request_info(zebkit_share_request *request);
+ZEBKIT_API bool zebkit_share_respond(zebkit_share_request *request, bool shared);
 
 /* Camera and microphone (getUserMedia). Without a function, Chromium's permission
  * controller decides (zebkit_view_on_permission). With one it replaces that decision
- * for this request; Permissions Policy still refuses first. Screen and tab capture
- * stay refused. Metadata: audio, video, origin, frameId, mainFrame, userGesture,
- * requestedAudioDevices, requestedVideoDevices, audioDevices and videoDevices ({id,
- * name}). A device id NULL takes what the page asked for, else the first; a device
- * that does not exist fails as without hardware. Unanswered: refused.
+ * for this request; Permissions Policy still refuses first. Metadata: audio, video,
+ * origin, frameId, mainFrame, userGesture, requestedAudioDevices,
+ * requestedVideoDevices, audioDevices and videoDevices ({id, name}). A device id
+ * NULL takes what the page asked for, else the first; a device that does not exist
+ * fails as without hardware. Unanswered: refused. Outcomes: state allowed or denied.
+ * getDisplayMedia() comes here too, refused without a function: type "display",
+ * audio, video, origin, frameId, mainFrame, userGesture and "sources" the engine can
+ * capture ({id, kind, name}: "view", the view itself, and "screen", the whole screen
+ * where the system's capturer reaches it: not Wayland). Answered with a source's id
+ * as the video device: the page gets that capture. Other capture (another window or
+ * tab, an extension's) stays refused.
  */
 typedef struct zebkit_media_access_request zebkit_media_access_request;
-typedef void (*zebkit_media_access_func)(zebkit_view*, zebkit_media_access_request*, const char *json, void *data);
-typedef void (*zebkit_media_access_result_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_media_access(zebkit_view*, zebkit_media_access_func, void *data);
-ZEBKIT_API void zebkit_view_on_media_access_result(zebkit_view*, zebkit_media_access_result_func, void *data);
-ZEBKIT_API bool zebkit_view_set_media_access_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_media_access_request_info(zebkit_media_access_request*);
-ZEBKIT_API bool zebkit_media_access_respond(zebkit_media_access_request*, bool allow, const char *audio_device_id,
+typedef void (*zebkit_media_access_func)(zebkit_view *view, zebkit_media_access_request *request, const char *json, void *data);
+typedef void (*zebkit_media_access_result_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_media_access(zebkit_view *view, zebkit_media_access_func func, void *data);
+ZEBKIT_API void zebkit_view_on_media_access_result(zebkit_view *view, zebkit_media_access_result_func func, void *data);
+ZEBKIT_API bool zebkit_view_set_media_access_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_media_access_request_info(zebkit_media_access_request *request);
+ZEBKIT_API bool zebkit_media_access_respond(zebkit_media_access_request *request, bool allow, const char *audio_device_id,
                                             const char *video_device_id);
 
 /* Keys the page does not get: a JSON array of "Ctrl+Shift+KeyI", modifiers Ctrl, Alt,
@@ -453,9 +539,9 @@ ZEBKIT_API bool zebkit_media_access_respond(zebkit_media_access_request*, bool a
  * asynchronously: combo, key, code, autoRepeat. A popup takes its opener's keys until
  * it has its own.
  */
-ZEBKIT_API bool zebkit_view_set_reserved_keys(zebkit_view*, const char *keys_json, char **error);
-typedef void (*zebkit_reserved_key_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_reserved_key(zebkit_view*, zebkit_reserved_key_func, void *data);
+ZEBKIT_API bool zebkit_view_set_reserved_keys(zebkit_view *view, const char *keys_json, char **error);
+typedef void (*zebkit_reserved_key_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_reserved_key(zebkit_view *view, zebkit_reserved_key_func func, void *data);
 
 /* With a function, the engine shows no context menu and tells what was asked: x, y,
  * linkUrl, linkText, srcUrl, mediaType, selectionText, editable, pageUrl, frameUrl,
@@ -472,11 +558,11 @@ ZEBKIT_API void zebkit_view_on_reserved_key(zebkit_view*, zebkit_reserved_key_fu
  * {id, title, enabled}; a default item chosen runs, the application's goes to @func
  * with its id ("" when the menu closes with none). False without a window.
  */
-typedef void (*zebkit_context_menu_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_context_menu(zebkit_view*, zebkit_context_menu_func, void *data);
-ZEBKIT_API bool zebkit_view_context_menu_run(zebkit_view*, uint64_t menu_id, const char *command, char **error);
-typedef void (*zebkit_context_menu_item_func)(zebkit_view*, const char *item_id, void *data);
-ZEBKIT_API bool zebkit_view_context_menu_show(zebkit_view*, uint64_t menu_id, const char *items_json,
+typedef void (*zebkit_context_menu_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_context_menu(zebkit_view *view, zebkit_context_menu_func func, void *data);
+ZEBKIT_API bool zebkit_view_context_menu_run(zebkit_view *view, uint64_t menu_id, const char *command, char **error);
+typedef void (*zebkit_context_menu_item_func)(zebkit_view *view, const char *item_id, void *data);
+ZEBKIT_API bool zebkit_view_context_menu_show(zebkit_view *view, uint64_t menu_id, const char *items_json,
                                               zebkit_context_menu_item_func func, void *data, char **error);
 
 /* Whether a page may go fullscreen; allowed by default. Denying leaves fullscreen if
@@ -489,9 +575,9 @@ typedef enum zebkit_fullscreen_policy {
     ZEBKIT_FULLSCREEN_ALLOW = 0,
     ZEBKIT_FULLSCREEN_DENY = 1
 } zebkit_fullscreen_policy;
-ZEBKIT_API bool zebkit_view_set_fullscreen_policy(zebkit_view*, zebkit_fullscreen_policy policy);
-typedef void (*zebkit_fullscreen_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_fullscreen(zebkit_view*, zebkit_fullscreen_func, void *data);
+ZEBKIT_API bool zebkit_view_set_fullscreen_policy(zebkit_view *view, zebkit_fullscreen_policy policy);
+typedef void (*zebkit_fullscreen_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_fullscreen(zebkit_view *view, zebkit_fullscreen_func func, void *data);
 
 /* Network requests and responses of a view's frames and of their dedicated workers:
  * a loader factory in front of the network's, and their WebSockets' handshakes.
@@ -511,7 +597,7 @@ ZEBKIT_API void zebkit_view_on_fullscreen(zebkit_view*, zebkit_fullscreen_func, 
  * resourceTypes matches it, with a ws: or wss: URL. A dedicated worker's is told as
  * its frame's, with worker false.
  */
-ZEBKIT_API bool zebkit_view_set_network_filter(zebkit_view*, const char *filter_json, char **error);
+ZEBKIT_API bool zebkit_view_set_network_filter(zebkit_view *view, const char *filter_json, char **error);
 /* This view's filter also decides for the shared and service workers of its profile,
  * running ones too, their scripts, fetches and WebSockets (a shared worker's first
  * script through its first client's frame included). False without a filter set: []
@@ -520,17 +606,19 @@ ZEBKIT_API bool zebkit_view_set_network_filter(zebkit_view*, const char *filter_
  * takes over or any view says off: closing a view does not end a policy, only off does,
  * which another view's still there refuses. Workers' metadata has frameId "", mainFrame
  * false, worker true, workerType "shared" or "service" ("dedicated" for those of a
- * frame). Their WebSockets say "shared-or-service": content gives them no frame and no
- * profile, so that they go to the one profile with a policy whichever they are from,
- * and with two such profiles they fail. Their requests answered from a service
- * worker's own cache never reach this, nor do background fetches.
+ * frame), their WebSockets too, each decided by its own profile's policy. Their
+ * requests answered from a service worker's own cache never reach this, nor do
+ * background fetches.
  */
-ZEBKIT_API bool zebkit_view_set_network_filter_for_workers(zebkit_view*, bool on);
+ZEBKIT_API bool zebkit_view_set_network_filter_for_workers(zebkit_view *view, bool on);
 /* What a hold rule holds is asked: stage, requestId (the same across redirects), url,
  * method, headers as the page gave them (at the request stage the network has yet to add Cookie,
  * Origin, Referer and more), resourceType, frameId, mainFrame, worker, workerType, navigation, initiator, hasBody,
  * bodySize, body (base64, up to 64 KiB), bodyComplete; for the response, status,
- * statusText, responseHeaders, mimeType; timeoutMs, deadlineUnixMs. Each redirect's
+ * statusText, responseHeaders, mimeType, and remoteAddress, the IP address it came
+ * from ("127.0.0.1", "::1"; absent when the network gives none, as for a response
+ * of a service worker or through some proxies), as at headersReceived below but without a rule
+ * inside the network; timeoutMs, deadlineUnixMs. Each redirect's
  * destination is a request again; a redirect response is told, not held.
  * Unanswered or with its function replaced, a request goes on. A view closed ends its
  * requests. At most 1024 of a view's requests are held: past that, a further request
@@ -545,16 +633,19 @@ ZEBKIT_API bool zebkit_view_set_network_filter_for_workers(zebkit_view*, bool on
  * sent: observe only (mode must say so), kind "sent": headers as sent, with Authorization,
  *   Proxy-Authorization and Host, which a transaction adds after sendHeaders; again for each
  *   attempt, as after a 401; none when the HTTP cache answers. As DevTools' ExtraInfo.
- * headersReceived: status, statusText, responseHeaders with Set-Cookie, before the cookie store.
+ * headersReceived: status, statusText, responseHeaders with Set-Cookie, before the cookie store,
+ *   and remoteAddress, the IP address the response came from ("127.0.0.1", "::1"; absent
+ *   when the network gives none, as through some proxies).
  *   Continue, with headers (a Set-Cookie left out is not stored), or block.
  * A rule at these fails closed: without a function, no policy left, too many held, no answer by
- * the deadline, or the function replaced, the request ends with ERR_BLOCKED_BY_CLIENT and
- * its outcome is told as state refused. A CORS preflight has its own requestId, preflight
- * true, resourceType "preflight", and no body. A rule must be set before a request starts to reach it.
+ * the deadline, or the function replaced, the request ends with ERR_BLOCKED_BY_CLIENT; the
+ * last two, which were asked, are told as state refused. A CORS preflight has its own
+ * requestId, preflight true, resourceType "preflight", and no body. A rule must be set
+ * before a request starts to reach it.
  */
 typedef struct zebkit_network_request zebkit_network_request;
-typedef void (*zebkit_network_func)(zebkit_view*, zebkit_network_request*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_network(zebkit_view*, zebkit_network_func, void *data);
+typedef void (*zebkit_network_func)(zebkit_view *view, zebkit_network_request *request, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_network(zebkit_view *view, zebkit_network_func func, void *data);
 /* Reply once, JSON:
  * {action: "continue", headers: [{name, value}]}: all of them when given. Headers
  *   the network refuses a page are refused here. A response's change does not undo
@@ -568,7 +659,7 @@ ZEBKIT_API void zebkit_view_on_network(zebkit_view*, zebkit_network_func, void *
  * The original response's body cannot be changed in place; it can be read as it
  * passes (zebkit_view_on_network_body).
  */
-ZEBKIT_API bool zebkit_network_respond(zebkit_network_request*, const char *reply_json, const void *body,
+ZEBKIT_API bool zebkit_network_respond(zebkit_network_request *request, const char *reply_json, const void *body,
                                        size_t body_size, char **error);
 /* Fulfills from a file: a reply of {status, headers}, and an absolute path, which is
  * the application's decision and never a page's. Read off the engine's thread, through
@@ -577,7 +668,7 @@ ZEBKIT_API bool zebkit_network_respond(zebkit_network_request*, const char *repl
  * request with ERR_FILE_NOT_FOUND afterwards: this has answered by then, and
  * zebkit_view_on_network_event tells failed without a rule asking.
  */
-ZEBKIT_API bool zebkit_network_respond_file(zebkit_network_request*, const char *reply_json, const char *path,
+ZEBKIT_API bool zebkit_network_respond_file(zebkit_network_request *request, const char *reply_json, const char *path,
                                             char **error);
 /* Fulfills with what the application writes, the response going at once: {status,
  * headers}; give a Content-Type, since no bytes are there to sniff. NULL with the
@@ -585,7 +676,7 @@ ZEBKIT_API bool zebkit_network_respond_file(zebkit_network_request*, const char 
  * stream that is not ended leaves the page waiting. Engine thread only.
  */
 typedef struct zebkit_network_stream zebkit_network_stream;
-ZEBKIT_API zebkit_network_stream *zebkit_network_respond_stream(zebkit_network_request*, const char *reply_json,
+ZEBKIT_API zebkit_network_stream *zebkit_network_respond_stream(zebkit_network_request *request, const char *reply_json,
                                                                 char **error);
 /* Takes all the bytes or none: false when they do not fit in what waits, at most 1 MiB
  * (a larger write never fits; write parts), or when the page has gone or stopped
@@ -601,15 +692,18 @@ ZEBKIT_API bool zebkit_network_stream_is_open(zebkit_network_stream*);
  * pointer then does nothing; to be called also when the page has gone. */
 ZEBKIT_API void zebkit_network_stream_end(zebkit_network_stream*, bool failed);
 /* Default 30000 ms; accepted range 1..300000. */
-ZEBKIT_API bool zebkit_view_set_network_timeout(zebkit_view*, uint32_t milliseconds);
-ZEBKIT_API char *zebkit_network_request_info(zebkit_network_request*);
-/* What an observe rule matches, holding nothing: kind request, response, redirect,
- * finished or failed (with error), and the fields above; dropped counts reports over
- * 4096 waiting. Outcomes of held requests too: state, reason. A WebSocket is told
- * request only. Bodies are not read.
+ZEBKIT_API bool zebkit_view_set_network_timeout(zebkit_view *view, uint32_t milliseconds);
+ZEBKIT_API char *zebkit_network_request_info(zebkit_network_request *request);
+/* What an observe rule matches, holding nothing: kind request, sendHeaders, sent,
+ * headersReceived, response, redirect, finished or failed (with error), and the fields
+ * above; dropped is a number, the reports skipped over 4096 waiting since the previous
+ * one. Outcomes of held requests too, without kind or dropped: the request's metadata
+ * (stage) with state (continued, blocked, redirected, fulfilled; refused, above;
+ * cancelled when what asked went) and reason. A WebSocket is told request
+ * only. Bodies are not read.
  */
-typedef void (*zebkit_network_event_func)(zebkit_view*, const char *json, void *data);
-ZEBKIT_API void zebkit_view_on_network_event(zebkit_view*, zebkit_network_event_func, void *data);
+typedef void (*zebkit_network_event_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_network_event(zebkit_view *view, zebkit_network_event_func func, void *data);
 /* The body of a response a rule with body: true matches, told as it passes to the page
  * and never kept: @bytes for this call only, at most 64 KiB at a time, with @request_id
  * the requestId of its events; such a rule tells them as an observe rule at the
@@ -622,9 +716,9 @@ ZEBKIT_API void zebkit_view_on_network_event(zebkit_view*, zebkit_network_event_
  * started, nor after this function is replaced or the view has closed. Without a
  * function, nothing passes through here. NULL removes it.
  */
-typedef void (*zebkit_network_body_func)(zebkit_view*, const char *request_id, const void *bytes, size_t size,
+typedef void (*zebkit_network_body_func)(zebkit_view *view, const char *request_id, const void *bytes, size_t size,
                                          bool end, bool truncated, void *data);
-ZEBKIT_API void zebkit_view_on_network_body(zebkit_view*, zebkit_network_body_func, void *data);
+ZEBKIT_API void zebkit_view_on_network_body(zebkit_view *view, zebkit_network_body_func func, void *data);
 
 #ifdef __cplusplus
 }

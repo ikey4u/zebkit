@@ -71,7 +71,11 @@ ZEBKIT_API void zebkit_automation_screenshot_pixels(zebkit_view *view, const cha
  * Dialog.accept or Dialog.dismiss, and file choosers for
  * FileChooser.setFiles, once Page.updateSubscription has asked for them
  * ({"event": "dialog" or "fileChooser", "enabled": true}). One function
- * per view; NULL stops.
+ * per view; NULL stops. The page's last events ("Page.close" among them)
+ * can come as the view closes, after its zebkit_view_on_close() function has
+ * run: keep @data valid until the task that closed the view has ended (free
+ * it in a posted task, as the bindings do), or stop the function before
+ * closing the view yourself.
  */
 typedef void (*zebkit_automation_event_func)(zebkit_view *view, const char *event, const char *json, void *data);
 ZEBKIT_API void zebkit_automation_on_event(zebkit_view *view, zebkit_automation_event_func func, void *data);
@@ -97,7 +101,7 @@ ZEBKIT_API char *zebkit_automation_page_id(zebkit_view *view);
  * drives the engine and writes files (Page.screenshot's "path"), so give it
  * only to what should. Only that path connects, and no request with an Origin
  * header (a web page's WebSocket has one). A client's contexts close when it
- * disconnects.
+ * disconnects. Called off the engine's thread, @func is told the error at once.
  */
 typedef void (*zebkit_automation_listen_func)(const char *url, const char *error, void *data);
 ZEBKIT_API void zebkit_automation_listen(int port, zebkit_automation_listen_func func, void *data);

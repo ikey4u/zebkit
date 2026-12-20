@@ -2,16 +2,26 @@
 
 zebkit for Windows x64: `zebkit.dll`, with the same functions as on Linux and
 macOS. It is cross-built on Linux with Chromium's `clang-cl` and `lld-link`,
-against MSVC's C++ library and the Windows SDK (`scripts/windows-toolchain.sh`).
+against MSVC's C++ library and the Windows SDK, from zsdk (`scripts/windows-toolchain.sh`).
 
 ## Build
 
 ```sh
-scripts/windows-toolchain.sh       # once: lays out MSVC and the SDK ($SDK_DIR/windows)
+scripts/windows-toolchain.sh       # once: zsdk's MSVC and SDK, and what DEPS pins ($SDK_DIR/windows)
 scripts/build.sh slim-windows
 scripts/build.sh slim-windows-sandbox zebkit/engine:zebkit_sandbox
 scripts/package.sh slim-windows
 ```
+
+MSVC and the Windows SDK come from zsdk, laid out already, at the commit
+and version `upstream.lock` pins (`ZSDK_COMMIT`, `ZSDK_WINDOWS_VERSION`):
+`scripts/zsdk.sh` checks out its `windows/<version>` into `.cache/zsdk`
+(`ZSDK_DIR` for a checkout of one's own). zsdk's `scripts/windows.py` pins
+every package by version and SHA-256, and `windows-toolchain.sh` checks that
+what is checked out is that toolchain, writes `build/win_toolchain.json`'s
+description of it into `$SDK_DIR/windows`, and adds links for the names
+Chromium's sources give headers and libraries in another case. A new
+toolset is a new version in zsdk and a change of `upstream.lock`.
 
 ## The package
 
@@ -58,7 +68,8 @@ with `zebkit-helper.exe` as the children.
 The release archive's tools do this: `zebkit-run.exe` and `zebkit-js.exe` are built
 with `ZEBKIT_WIN_SANDBOX` defined and `zebkit_sandbox.lib` linked (`scripts/release.sh`),
 and `zebkit-mcp.exe` with `+crt-static`, which links it through the Rust crate and
-calls `zebkit::win_startup()`. Each, with an 8 MiB main stack as `chrome.exe`'s, is its own
+calls `zebkit::win_startup()`. The Go binding calls it from a C initializer
+(`.CRT$XCU`), before the Go runtime starts (`bindings/golang/win_sandbox.go`). Each, with an 8 MiB main stack as `chrome.exe`'s, is its own
 renderer, GPU and utility processes, and runs sandboxed without a switch; `zebkit-helper.exe`
 is not used then. The suite's own builds of the C tools (`engine-test.sh`) leave the
 define out and run with `--no-sandbox`. `zebkit-mcp.exe` serves MCP over standard
@@ -86,7 +97,9 @@ empty there (`src/engine/win/sandbox_startup.cc`).
   screen are laid out by Chromium itself, and a window takes a scale only when resized.
 
 - **JavaScript dialogs.** A window's `alert()`, `confirm()` and beforeunload with no
-  handler are a message box, and `prompt()` gives null. This has not been run yet.
+  handler are a message box (`MessageBoxW`), and `prompt()` is Chromium's views dialog
+  (`js_dialog_views.cc`, `docs/SYSTEM_INTEGRATION.md`, section 5.4); `js-dialogs` passes
+  on Windows in 0.4.0.
 - **Frames.** `zebkit_frame.handle` is a file mapping's `HANDLE`, and `fd` is -1.
   `ZEBKIT_BUFFERS_GPU` asks for `ZEBKIT_FRAME_D3D11`, an NT handle to a shared texture.
   That path has never run: the test machine's display adapter has no D3D shared images,
@@ -126,6 +139,9 @@ then differ from the one Remote Desktop had, which the tests take from the page
 (`devicePixelRatio`), not from a fixed 100%.
 
 ## State
+
+0.4.0's engine tests pass on Windows 10 (x64) (`docs/releases/0.4.0.md`). The run
+below, of 2026-11-02, is the last one described here in detail.
 
 Run the suite on NTFS. A shared folder has no ACLs, and there file key storage rightly refuses
 to start and copies can arrive with a wrong bit.
@@ -169,9 +185,11 @@ under it. Not tried here. Chrome decides it in its own code, not by the default.
 
 ## Left
 
-- `zebkit.ui` beyond its script's test; printing through the system's dialog.
+- `zebkit.ui` beyond its script's test. Printing through the system's dialog is decided
+  against (`docs/SYSTEM_INTEGRATION.md`, section 19); printing to PDF stays.
 - The example of frames in another process.
 - D3D11 frames on a real GPU. The size-trained inliner with `lld-link`.
 
-`zebkit.dll` is 184.9 MiB, `zebkit_sandbox.lib` 29.4 MiB, the package 239.7 MiB; as `.tar.xz`
-without that library, which an application does not ship, 68.0 MiB (Linux's: 54.9 MiB, 160.9 MiB unpacked).
+The 0.5.0 archive is 255.0 MiB unpacked and 75.6 MiB as `.tar.xz`, against Linux's 186.4
+and 62.6 MiB (`docs/releases/0.5.0.md`; 0.4.0's was 252.6 and 75.7 MiB); `zebkit_sandbox.lib`, which an application links
+but does not ship, is in it.

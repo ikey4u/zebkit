@@ -44,6 +44,9 @@
                                          base::StringToInt(action.substr(7), &index))
                                        chosen = index;
                                      zebkit::SystemNotificationClicked(id, chosen);
+                                     // The system takes a notification away once it is
+                                     // clicked: the page learns that it has closed.
+                                     zebkit::SystemNotificationClosed(id, true);
                                    },
                                    id, action, dismissed));
   handler();
@@ -95,18 +98,33 @@ bool ShowSystemNotification(const std::string& id, const base::DictValue& notifi
                                           options:UNNotificationActionOptionNone]];
     }
     NSString* category = [@"zebkit-" stringByAppendingString:base::SysUTF8ToNSString(id)];
-    [center setNotificationCategories:[NSSet setWithObject:[UNNotificationCategory
-                                                               categoryWithIdentifier:category
-                                                                              actions:buttons
-                                                                    intentIdentifiers:@[]
-                                                                              options:UNNotificationCategoryOptionCustomDismissAction]]];
+    // The categories set replace those before: the earlier notifications'
+    // stay among them (the last 64), so that they keep their buttons.
+    static NSMutableArray<UNNotificationCategory*>* categories = [NSMutableArray array];
+    [categories addObject:[UNNotificationCategory categoryWithIdentifier:category
+                                                                 actions:buttons
+                                                       intentIdentifiers:@[]
+                                                                 options:UNNotificationCategoryOptionCustomDismissAction]];
+    if (categories.count > 64)
+      [categories removeObjectAtIndex:0];
+    [center setNotificationCategories:[NSSet setWithArray:categories]];
     content.categoryIdentifier = category;
   }
   UNNotificationRequest* request = [UNNotificationRequest requestWithIdentifier:base::SysUTF8ToNSString(id)
                                                                         content:content
                                                                         trigger:nil];
-  [center addNotificationRequest:request withCompletionHandler:^(NSError* error){
-         }];
+  // Refused (the person has not allowed the application's notifications, an
+  // application without a bundle identifier): closed, not left as shown. The
+  // handler runs on a queue of the system's.
+  // `id` is a reference: a block captures it as one, so the handler, which
+  // runs after this function has returned, takes a copy of its own.
+  scoped_refptr<base::SingleThreadTaskRunner> runner = base::SingleThreadTaskRunner::GetCurrentDefault();
+  const std::string closed_id = id;
+  [center addNotificationRequest:request
+           withCompletionHandler:^(NSError* error) {
+             if (error)
+               runner->PostTask(FROM_HERE, base::BindOnce(&SystemNotificationClosed, closed_id, false));
+           }];
   return true;
 }
 

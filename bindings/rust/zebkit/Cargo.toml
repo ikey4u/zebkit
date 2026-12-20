@@ -5,13 +5,18 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+categories.workspace = true
+documentation = "https://docs.rs/zebkit"
 build = "build.rs"
 # So that an application's build script is told where the engine is
 # (DEP_ZEBKIT_ENGINE_DIR), which is what zebkit-build works from.
 links = "zebkit_engine"
 
 [dependencies]
-zebkit-rs = { path = "../zebkit-rs", version = "=0.4.0" }
+zebkit-rs = { path = "../zebkit-rs", version = "=0.8.1" }
 
 # One process, one main loop: the test is a program, not a set of threads.
 [[test]]

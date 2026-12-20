@@ -7,20 +7,21 @@
 #   scripts/windows-toolchain.sh          fetch and lay out what is missing, and link it in
 #   scripts/windows-toolchain.sh --link   only link in what is there
 #   scripts/windows-toolchain.sh --no-link   fetch and lay out, leaving the tree alone
+#   scripts/windows-toolchain.sh --verify    only check that what is laid out is what is pinned
 #
-# Running it means accepting Microsoft's licence terms for Visual Studio and
-# the Windows SDK. Those files stay on this machine, in $SDK_DIR/windows
-# (scripts/lib.sh), which nothing cleans: never in the repository, nor in a package.
-#
-# From Microsoft, by SHA-256 (scripts/windows-toolchain.py): MSVC and the DIA
-# SDK from Visual Studio's manifest, the SDK and the debuggers from NuGet.
+# MSVC, the DIA SDK and the Windows SDK come from zsdk (scripts/zsdk.sh), at
+# the version upstream.lock pins; zsdk's scripts/windows.py pins each package
+# by version and SHA-256. Every mode first checks, from the disk alone, that
+# what is there is that pinned toolchain, and stops if it is not. Never in the
+# repository, nor in a package.
 # The rest comes from where Chromium's DEPS says, at the versions it pins, for
 # a checkout that builds Windows on Linux: clang's runtime library for Windows,
 # the resource compiler for Linux, Windows' PGO profile, and the libraries only
 # Windows builds use. .gclient keeps target_os = ["linux"]: a sync for Windows
 # would fetch Chrome's updaters and more, and hooks that reset nothing here are
-# all that is needed. All of it is linked into the tree;
-# scripts/fetch-upstream.sh links it again after a sync.
+# all that is needed. It goes under $SDK_DIR/windows (scripts/lib.sh), with
+# build/win_toolchain.json's description of the toolchain. All of it is linked
+# into the tree; scripts/fetch-upstream.sh links it again after a sync.
 
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -66,12 +67,19 @@ fetch_pinned() {
                 ;;
             cipd) printf '@Subdir %s\n%s %s\n' "$(echo "$a" | tr / _)" "$b" "$c" >> "$ensure" ;;
             gcs)
-                if [[ ! -d "$windows/runtime" ]]; then
+                # The object DEPS names now, recorded with it: a Chromium bump
+                # that changes it fetches it again. Unpacked beside, then
+                # renamed: an interrupted run leaves no half of it.
+                if [[ "$(cat "$windows/runtime.object" 2> /dev/null)" != "$a $b" ]]; then
                     log "fetching $a"
                     curl -sSfLo "$windows/runtime.tar.xz" "https://commondatastorage.googleapis.com/chromium-browser-clang/$a"
                     [[ "$(sha256 "$windows/runtime.tar.xz" | cut -d' ' -f1)" == "$b" ]] || die "$a: wrong SHA-256"
-                    mkdir -p "$windows/runtime"
-                    tar -xJf "$windows/runtime.tar.xz" -C "$windows/runtime"
+                    rm -rf "$windows/runtime.new"
+                    mkdir -p "$windows/runtime.new"
+                    tar -xJf "$windows/runtime.tar.xz" -C "$windows/runtime.new"
+                    rm -rf "$windows/runtime"
+                    mv "$windows/runtime.new" "$windows/runtime"
+                    echo "$a $b" > "$windows/runtime.object"
                     rm "$windows/runtime.tar.xz"
                 fi
                 ;;
@@ -84,16 +92,19 @@ fetch_pinned() {
     # rc_linux hook fetches it.
     local rc_sha1
     rc_sha1="$(cat "$SRC_DIR/build/toolchain/win/rc/linux64/rc.sha1")"
-    if [[ ! -x "$windows/rc" ]]; then
+    if [[ ! -x "$windows/rc" || "$(cat "$windows/rc.sha1" 2> /dev/null)" != "$rc_sha1" ]]; then
         log "fetching the resource compiler"
         curl -sSfLo "$windows/rc.partial" "https://commondatastorage.googleapis.com/chromium-browser-clang/rc/$rc_sha1"
         [[ "$(sha1sum "$windows/rc.partial" | cut -d' ' -f1)" == "$rc_sha1" ]] || die "rc: wrong SHA-1"
         chmod +x "$windows/rc.partial"
         mv "$windows/rc.partial" "$windows/rc"
+        echo "$rc_sha1" > "$windows/rc.sha1"
     fi
 
     # Windows' PGO profile. Not with tools/update_pgo_profiles.py, which also
-    # deletes the profiles of other systems that it thinks are unused.
+    # deletes the profiles of other systems that it thinks are unused. Its name
+    # changes with the profile; Chromium records no checksum of it, so only a
+    # download that completed is kept.
     local profile
     profile="$(cat "$SRC_DIR/chrome/build/win64.pgo.txt")"
     if [[ ! -f "$windows/pgo/$profile" ]]; then
@@ -136,14 +147,33 @@ link_in() {
     cp -a -u "$windows/runtime/." "$SRC_DIR/third_party/llvm-build/Release+Asserts/"
 }
 
-if [[ "${1:-}" == --link ]]; then
-    link_in
-    exit 0
-fi
+# verify_pins: zsdk's toolchain is the one its scripts/windows.py pins (no
+# network), and $windows describes it to the build.
+verify_pins() {
+    python3 -I "$ZSDK_DIR/scripts/windows.py" verify "$WINDOWS_SDK" \
+        || die "the Windows toolchain in $WINDOWS_SDK is not the pinned one (above)"
+    mkdir -p "$windows"
+    python3 -I "$ZSDK_DIR/scripts/windows.py" json "$WINDOWS_SDK" > "$windows/win_toolchain.json.new"
+    # Only a new description is written: the build reads its time too.
+    if cmp -s "$windows/win_toolchain.json.new" "$windows/win_toolchain.json"; then
+        rm "$windows/win_toolchain.json.new"
+    else
+        mv "$windows/win_toolchain.json.new" "$windows/win_toolchain.json"
+    fi
+}
 
-mkdir -p "$windows"
-python3 -I "$ZEBKIT_ROOT/scripts/windows-toolchain.py" "$windows" "$SRC_DIR"
+case "${1:-}" in
+    --verify) verify_pins; exit 0 ;;
+    --link) verify_pins; link_in; exit 0 ;;
+    ""|--no-link) ;;
+    *) die "usage: $(basename "$0") [--link|--no-link|--verify]" ;;
+esac
+"$ZEBKIT_ROOT/scripts/zsdk.sh" windows
+verify_pins
+# Links for the names Chromium's sources give headers and libraries in
+# another case than the SDK's (zsdk's windows.py case-links).
+python3 -I "$ZSDK_DIR/scripts/windows.py" case-links "$WINDOWS_SDK" "$SRC_DIR"
 fetch_pinned
 [[ "${1:-}" == --no-link ]] || link_in
-log "$(tr '\n' ';' < "$windows/VERSIONS")"
+log "$(tr '\n' ';' < "$WINDOWS_SDK/VERSIONS")"
 log "ready to build profiles/slim-windows.gn"

@@ -143,8 +143,13 @@ class DialogState : public content::WebContentsObserver,
     info.default_prompt = prompt.c_str();
     info.url = url.c_str();
     zebkit_view* view = ViewOf(web_contents());
+    // Native automation without a dialog listener dismisses what it alone
+    // holds, as Playwright does, and leaves the others' to them.
+    const bool held_elsewhere =
+        held && (Policy() == ZEBKIT_DIALOG_POLICY_HOLD || on_dialog ||
+                 HasExternalDevToolsClient(web_contents()));
     if (g_dialog_observer)
-      g_dialog_observer->DialogOpened(web_contents(), info);
+      g_dialog_observer->DialogOpened(web_contents(), info, held_elsewhere);
     if (view && on_dialog)
       on_dialog(view, &info, on_dialog_data);
   }
@@ -253,12 +258,13 @@ DialogState* StateOf(content::WebContents* contents) {
 }
 
 DialogState* StateOf(zebkit_view* view) {
-  return view ? StateOf(view->web_contents()) : nullptr;
+  return zebkit::LiveView(view) ? StateOf(view->web_contents()) : nullptr;
 }
 
-// A window's manager: the policy's, and the system's own when the
-// policy leaves the dialog to it (the system's alert on macOS, nothing on
-// Linux and without a window).
+// A window's manager: the policy's, and the window's own when the policy
+// leaves the dialog to it (js_dialog_manager.cc: a sheet on macOS, Chromium's
+// views dialog on Linux and Windows, which waits for the person; dismissed at
+// once without a window or a display).
 class DialogManager : public content::JavaScriptDialogManager {
  public:
   DialogManager() = default;
@@ -417,6 +423,7 @@ extern "C" {
 void zebkit_view_on_dialog(zebkit_view* view,
                            zebkit_dialog_func func,
                            void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (zebkit::DialogState* state = StateOf(view)) {
     state->on_dialog = func;
     state->on_dialog_data = data;
@@ -426,6 +433,7 @@ void zebkit_view_on_dialog(zebkit_view* view,
 void zebkit_view_on_dialog_closed(zebkit_view* view,
                                   zebkit_dialog_closed_func func,
                                   void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (zebkit::DialogState* state = StateOf(view)) {
     state->on_closed = func;
     state->on_closed_data = data;
@@ -434,6 +442,7 @@ void zebkit_view_on_dialog_closed(zebkit_view* view,
 
 void zebkit_view_set_dialog_policy(zebkit_view* view,
                                    zebkit_dialog_policy policy) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   if (zebkit::DialogState* state = StateOf(view)) {
     state->policy = (policy >= ZEBKIT_DIALOG_POLICY_DEFAULT &&
                      policy <= ZEBKIT_DIALOG_POLICY_DISMISS)
@@ -443,6 +452,7 @@ void zebkit_view_set_dialog_policy(zebkit_view* view,
 }
 
 zebkit_dialog_policy zebkit_view_get_dialog_policy(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, EngineDialogPolicy().value_or(ZEBKIT_DIALOG_POLICY_DEFAULT));
   zebkit::DialogState* state = StateOf(view);
   return state ? state->Policy() : EngineDialogPolicy().value_or(ZEBKIT_DIALOG_POLICY_DEFAULT);
 }
@@ -451,6 +461,7 @@ bool zebkit_view_dialog_respond(zebkit_view* view,
                                 uint64_t id,
                                 bool accept,
                                 const char* prompt_text) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
   zebkit::DialogState* state = StateOf(view);
   if (!state)
     return false;
@@ -459,11 +470,13 @@ bool zebkit_view_dialog_respond(zebkit_view* view,
 }
 
 char* zebkit_view_dialogs(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, nullptr);
   zebkit::DialogState* state = StateOf(view);
   return strdup(state ? state->Json().c_str() : "[]");
 }
 
 void zebkit_view_request_close(zebkit_view* view) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   content::WebContents* contents = view->web_contents();
   zebkit::DialogState* state = StateOf(contents);
   if (!state)

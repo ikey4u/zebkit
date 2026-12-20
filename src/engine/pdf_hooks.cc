@@ -61,16 +61,12 @@ int Register(HookType type,
   base::AutoLock lock(registry.lock);
   hook->id = registry.next_id++;
   registry.hooks.push_back(hook);
-  g_hook_count.fetch_add(1, std::memory_order_relaxed);
+  g_hook_count.fetch_add(1, std::memory_order_release);
   return hook->id;
 }
 
 std::string Write(const base::DictValue& value) {
   return base::WriteJson(value).value_or("{}");
-}
-
-char* Duplicate(const std::string& text) {
-  return strdup(text.c_str());
 }
 
 }  // namespace
@@ -96,7 +92,7 @@ Hooks HooksFor(HookType type, zebkit_pdf* pdf, const std::string& key) {
 }
 
 bool AnyHooks() {
-  return g_hook_count.load(std::memory_order_relaxed) > 0;
+  return g_hook_count.load(std::memory_order_acquire) > 0;
 }
 
 bool HasEventHooks(zebkit_pdf* pdf, const char* event, bool before) {
@@ -104,7 +100,27 @@ bool HasEventHooks(zebkit_pdf* pdf, const char* event, bool before) {
          !HooksFor(before ? HookType::kBefore : HookType::kAfter, pdf, event).empty();
 }
 
-bool RunBefore(zebkit_pdf* pdf, const char* event, base::DictValue& operation, char** error) {
+bool HasOpenHook() {
+  if (!AnyHooks())
+    return false;
+  Registry& registry = TheRegistry();
+  base::AutoLock lock(registry.lock);
+  for (const auto& hook : registry.hooks) {
+    if (hook->type == HookType::kBefore && !hook->pdf && hook->key == "open" &&
+        !hook->removed.load(std::memory_order_acquire)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool RunBefore(zebkit_pdf* pdf,
+               const char* event,
+               base::DictValue& operation,
+               char** error,
+               bool* ran_exact_global) {
+  if (ran_exact_global)
+    *ran_exact_global = false;
   const Hooks hooks = HooksFor(HookType::kBefore, pdf, event);
   if (hooks.empty())
     return true;
@@ -117,8 +133,9 @@ bool RunBefore(zebkit_pdf* pdf, const char* event, base::DictValue& operation, c
   if (pdf)
     ++pdf->hook_depth;
   bool go_on = true;
+  bool saw_exact_global = false;
   for (const auto& hook : hooks) {
-    if (hook->removed.load())
+    if (hook->removed.load(std::memory_order_acquire))
       continue;
     char* change = nullptr;
     char* reason = nullptr;
@@ -155,9 +172,13 @@ bool RunBefore(zebkit_pdf* pdf, const char* event, base::DictValue& operation, c
       operation = std::move(parsed->GetDict());
       operation.Set("event", event);
     }
+    if (!hook->pdf && hook->key == event)
+      saw_exact_global = true;
   }
   if (pdf)
     --pdf->hook_depth;
+  if (go_on && ran_exact_global)
+    *ran_exact_global = saw_exact_global;
   return go_on;
 }
 
@@ -185,10 +206,10 @@ void RemoveHooksOf(zebkit_pdf* pdf) {
     base::AutoLock lock(registry.lock);
     for (auto it = registry.hooks.begin(); it != registry.hooks.end();) {
       if ((*it)->pdf == pdf) {
-        (*it)->removed.store(true);
+        (*it)->removed.store(true, std::memory_order_release);
         gone.push_back(std::move(*it));
         it = registry.hooks.erase(it);
-        g_hook_count.fetch_sub(1, std::memory_order_relaxed);
+        g_hook_count.fetch_sub(1, std::memory_order_release);
       } else {
         ++it;
       }
@@ -308,13 +329,12 @@ std::string CheckKindData(const Hook& kind, const base::Value& data) {
 
 using zebkit::pdf::Hook;
 using zebkit::pdf::HookType;
-using zebkit::pdf::Duplicate;
 using zebkit::pdf::Register;
 
 extern "C" {
 
 char* zebkit_pdf_string(const char* text) {
-  return text ? Duplicate(text) : nullptr;
+  return text ? strdup(text) : nullptr;
 }
 
 uint8_t* zebkit_pdf_bytes(const void* data, size_t size) {
@@ -331,10 +351,10 @@ bool zebkit_pdf_hook_remove(int id) {
     base::AutoLock lock(registry.lock);
     for (auto it = registry.hooks.begin(); it != registry.hooks.end(); ++it) {
       if ((*it)->id == id) {
-        (*it)->removed.store(true);
+        (*it)->removed.store(true, std::memory_order_release);
         gone = std::move(*it);
         registry.hooks.erase(it);
-        zebkit::pdf::g_hook_count.fetch_sub(1, std::memory_order_relaxed);
+        zebkit::pdf::g_hook_count.fetch_sub(1, std::memory_order_release);
         return true;
       }
     }

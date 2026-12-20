@@ -1,7 +1,14 @@
 """Optional X11 integration: toolkit window input, observed through CDP.
 
-python3 tests/engine/native_host_input.py /path/to/gtk-host [engine switches...]
-Uses a private Xvfb server; never sends input to the user's display.
+    python3 tests/engine/native_host_input.py <gtk-host | qt-host | zebkit-winit-host> [engine switches...]
+
+Uses a private Xvfb server; never sends input to the user's display. The host
+prints its DevTools line and its web view's bounds (--print-bounds) on standard
+output and error both, which is why it is not started with harness.Engine.
+
+scripts/engine-test.sh runs it as native-host-input-<host> for each host it has
+built, and skips it for one that is not; examples/native-host/README.md has the
+commands for the GTK, Qt and winit hosts.
 """
 import ctypes as C
 import os
@@ -12,7 +19,10 @@ import sys
 import tempfile
 import time
 
-from cdp_page import Cdp
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from harness import Cdp, check, finish  # noqa: E402
+
+WHAT = 'native toolkit X11 input: focus, typing, backspace, button, select popup'
 
 
 def main():
@@ -24,7 +34,11 @@ def main():
     x.XDefaultRootWindow.restype = C.c_ulong
     x.XQueryTree.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_ulong), C.POINTER(C.c_ulong),
                             C.POINTER(C.POINTER(C.c_ulong)), C.POINTER(C.c_uint)]
-    x.XFetchName.argtypes = [C.c_void_p, C.c_ulong, C.POINTER(C.c_char_p)]
+    x.XInternAtom.argtypes = [C.c_void_p, C.c_char_p, C.c_int]
+    x.XInternAtom.restype = C.c_ulong
+    x.XGetWindowProperty.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_long, C.c_long, C.c_int, C.c_ulong,
+                                     C.POINTER(C.c_ulong), C.POINTER(C.c_int), C.POINTER(C.c_ulong),
+                                     C.POINTER(C.c_ulong), C.POINTER(C.POINTER(C.c_ubyte))]
     x.XFree.argtypes = [C.c_void_p]
     x.XTranslateCoordinates.argtypes = [C.c_void_p, C.c_ulong, C.c_ulong, C.c_int, C.c_int,
                                        C.POINTER(C.c_int), C.POINTER(C.c_int), C.POINTER(C.c_ulong)]
@@ -62,7 +76,7 @@ def main():
                         break
                     if process.poll() is not None:
                         raise RuntimeError(text)
-                    time.sleep(.05)
+                    time.sleep(.02)
                 if not endpoint or not bounds:
                     raise RuntimeError('Host did not initialize: ' + log_path.read_text())
                 cdp = Cdp(endpoint[0])
@@ -72,7 +86,7 @@ def main():
                     targets = cdp.call('Target.getTargets')['targetInfos']
                     target = next((t['targetId'] for t in targets if t['type'] == 'page'), None)
                     if target is None:
-                        time.sleep(.05)
+                        time.sleep(.01)
                 if target is None:
                     raise RuntimeError('No web-view target appeared')
                 session = cdp.call('Target.attachToTarget', {'targetId': target, 'flatten': True})['sessionId']
@@ -83,14 +97,20 @@ def main():
                         raise RuntimeError(result['exceptionDetails'])
                     return result['result'].get('value')
 
-                def wait(expression, expected):
-                    end = time.monotonic() + 5
+                def wait(expression, expected, seconds=5):
+                    end = time.monotonic() + seconds
                     value = None
                     while time.monotonic() < end:
-                        value = evaluate(expression)
+                        try:
+                            value = evaluate(expression)
+                        except RuntimeError as error:
+                            # The target can exist before its default context is ready.
+                            if str(error) != 'Cannot find default execution context':
+                                raise
+                            value = str(error)
                         if value == expected:
                             return
-                        time.sleep(.05)
+                        time.sleep(.01)
                     raise AssertionError(f'{expression}: expected {expected!r}, got {value!r}')
 
                 wait('!!document.querySelector("input")', True)
@@ -101,12 +121,25 @@ def main():
                 count = C.c_uint()
                 x.XQueryTree(display, root, C.byref(ancestor), C.byref(parent), C.byref(children), C.byref(count))
                 window = None
+                def title(child):
+                    # Whatever the title's encoding: XFetchName gives STRING only,
+                    # and a title past Latin-1 (the hosts' em dash) is
+                    # COMPOUND_TEXT from GTK and UTF8_STRING from Qt.
+                    for atom in (b'_NET_WM_NAME', b'WM_NAME'):
+                        kind, size, items, left = C.c_ulong(), C.c_int(), C.c_ulong(), C.c_ulong()
+                        data = C.POINTER(C.c_ubyte)()
+                        if x.XGetWindowProperty(display, child, x.XInternAtom(display, atom, 0), 0, 1024, 0, 0,
+                                                C.byref(kind), C.byref(size), C.byref(items), C.byref(left),
+                                                C.byref(data)) == 0 and data:
+                            value = C.string_at(data, items.value) if size.value == 8 else b''
+                            x.XFree(data)
+                            if value:
+                                return value
+                    return b''
+
                 for child in children[:count.value]:
-                    name = C.c_char_p()
-                    if x.XFetchName(display, child, C.byref(name)) and name.value:
-                        if name.value.startswith(b'zebkit'):
-                            window = child
-                        x.XFree(name)
+                    if title(child).startswith(b'zebkit'):
+                        window = child
                 x.XFree(children)
                 if window is None:
                     raise RuntimeError('No toolkit-owned X11 window')
@@ -131,8 +164,18 @@ def main():
 
                 x.XSetInputFocus(display, window, 2, 0)
                 x.XFlush(display)
-                click('input')
-                wait('document.activeElement.tagName', 'INPUT')
+                # The first click can come before the host's view takes input
+                # (winit lays it out after its first frame): click again until
+                # it is focused, a click still being what focuses it.
+                end = time.monotonic() + 15
+                while True:
+                    click('input')
+                    try:
+                        wait('document.activeElement.tagName', 'INPUT', seconds=1)
+                        break
+                    except AssertionError:
+                        if time.monotonic() > end:
+                            raise
                 for character in 'zebkit':
                     key(ord(character))
                 wait('document.querySelector("input").value', 'zebkit')
@@ -144,8 +187,10 @@ def main():
                 key(0xff54)  # Down
                 key(0xff0d)  # Return
                 wait('document.querySelector("select").selectedIndex', 1)
-                print('ok native toolkit X11 input: focus, typing, backspace, button, select popup', flush=True)
-                cdp.sock.close()
+                check(True, WHAT)
+                cdp.close()
+    except Exception as error:  # noqa: BLE001
+        check(False, WHAT, repr(error))
     finally:
         if process and process.poll() is None:
             process.terminate()
@@ -158,7 +203,8 @@ def main():
             x.XCloseDisplay(display)
         server.terminate()
         server.wait()
+    return finish()
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

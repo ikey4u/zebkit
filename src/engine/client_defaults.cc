@@ -33,6 +33,7 @@
 #include "content/public/browser/generated_code_cache_settings.h"
 #include "content/public/browser/navigation_controller.h"
 #include "content/public/browser/navigation_ui_data.h"
+#include "content/public/browser/service_worker_version_base_info.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/page_navigator.h"
 #include "content/public/browser/render_frame_host.h"
@@ -44,6 +45,7 @@
 #include "content/public/common/web_identity.h"
 #include "content/public/renderer/render_thread.h"
 #include "mojo/public/cpp/bindings/binder_map.h"
+#include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "net/base/features.h"
 #include "net/base/net_errors.h"
 #include "net/dns/public/dns_over_https_config.h"
@@ -52,6 +54,7 @@
 #include "third_party/blink/public/common/associated_interfaces/associated_interface_registry.h"
 #include "third_party/blink/public/common/user_agent/user_agent_metadata.h"
 #include "third_party/blink/public/common/loader/url_loader_throttle.h"
+#include "third_party/blink/public/mojom/badging/badging.mojom.h"
 #include "third_party/blink/public/platform/url_loader_throttle_provider.h"
 #include "third_party/blink/public/platform/web_url_error.h"
 #include "third_party/blink/public/web/modules/credentialmanagement/throttle_helper.h"
@@ -60,7 +63,12 @@
 #include "url/origin.h"
 #include "v8/include/v8-initialization.h"
 #include "v8/include/v8.h"
+#include "zebkit/engine/library_page.h"
+#include "zebkit/engine/automation.h"
+#include "zebkit/engine/automation.mojom.h"
+#include "zebkit/engine/call.h"
 #include "zebkit/engine/engine.h"
+#include "zebkit/engine/page_call.mojom.h"
 #include "zebkit/engine/share.h"
 #include "zebkit/engine/protocol_handlers.h"
 #include "zebkit/engine/speech_delegate.h"
@@ -92,26 +100,37 @@ using performance_manager::PerformanceManagerRegistry;
 
 BrowserClient* g_browser_client = nullptr;
 
-// --isolated-context-origins, as content's isolation level reads it.
-base::flat_set<url::Origin> IsolatedContextOrigins() {
-  base::flat_set<url::Origin> origins;
-  for (std::string_view text : base::SplitStringPiece(
-           base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
-               "isolated-context-origins"),
-           ",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
-    url::Origin origin = url::Origin::Create(GURL(text));
-    if (!origin.opaque())
-      origins.insert(origin);
-    else
-      LOG(ERROR) << "Error parsing IsolatedContext origin: " << text;
-  }
-  return origins;
-}
-
 void BindNetworkHintsHandler(
     content::RenderFrameHost* frame,
     mojo::PendingReceiver<network_hints::mojom::NetworkHintsHandler> receiver) {
+  // A library's page resolves and connects to nothing ahead (library_page.cc).
+  if (IsLibraryPageFrame(frame))
+    return;
   network_hints::SimpleNetworkHintsHandlerImpl::Create(frame, std::move(receiver));
+}
+
+// Blink exposes navigator.setAppBadge / clearAppBadge on Window and
+// ServiceWorker contexts and requests blink.mojom.BadgeService on desktop
+// platforms. Chromium binds it only in chrome/, not content/; without a binder
+// BrowserInterfaceBroker terminates the renderer with bad_message 123.
+class NoOpBadgeService : public blink::mojom::BadgeService {
+ public:
+  void SetBadge(blink::mojom::BadgeValuePtr) override {}
+  void ClearBadge() override {}
+};
+
+void BindBadgeServiceForFrame(
+    content::RenderFrameHost*,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<NoOpBadgeService>(),
+                              std::move(receiver));
+}
+
+void BindBadgeServiceForServiceWorker(
+    const content::ServiceWorkerVersionBaseInfo&,
+    mojo::PendingReceiver<blink::mojom::BadgeService> receiver) {
+  mojo::MakeSelfOwnedReceiver(std::make_unique<NoOpBadgeService>(),
+                              std::move(receiver));
 }
 
 #if BUILDFLAG(IS_WIN)
@@ -186,20 +205,6 @@ BrowserClient::CreateURLLoaderThrottles(
   return result;
 }
 
-bool BrowserClient::AreIsolatedWebAppsEnabled(content::BrowserContext* browser_context) {
-  return base::FeatureList::IsEnabled(features::kIsolatedWebApps);
-}
-
-bool BrowserClient::ShouldUrlUseApplicationIsolationLevel(
-    content::BrowserContext* browser_context,
-    const GURL& url) {
-  static const base::NoDestructor<base::flat_set<url::Origin>> origins(
-      IsolatedContextOrigins());
-  GURL::Replacements replacements;
-  replacements.ClearPort();
-  return origins->contains(url::Origin::Create(url.ReplaceComponents(replacements)));
-}
-
 device::GeolocationSystemPermissionManager*
 BrowserClient::GetGeolocationSystemPermissionManager() {
 #if BUILDFLAG(IS_MAC)
@@ -250,31 +255,60 @@ void BrowserClient::RegisterBrowserInterfaceBindersForFrame(
       .ExposeInterfacesToRenderFrame(map);
   map->Add<network_hints::mojom::NetworkHintsHandler>(&BindNetworkHintsHandler);
   map->Add<blink::mojom::ShareService>(&BindShareService);
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForFrame);
 #if BUILDFLAG(IS_WIN)
   map->Add<media::mojom::MediaFoundationPreferences>(&BindMediaFoundationPreferences);
 #endif
 }
 
+void BrowserClient::RegisterBrowserInterfaceBindersForServiceWorker(
+    content::BrowserContext* browser_context,
+    const content::ServiceWorkerVersionBaseInfo& service_worker_version_info,
+    mojo::BinderMapWithContext<const content::ServiceWorkerVersionBaseInfo&>* map) {
+  map->Add<blink::mojom::BadgeService>(&BindBadgeServiceForServiceWorker);
+}
+
 void BrowserClient::OpenURL(content::SiteInstance* site_instance,
                             const content::OpenURLParams& params,
                             base::OnceCallback<void(content::WebContents*)> callback) {
-  // A service worker's clients.openWindow(), which has no page behind it: a view
-  // of a page in its context, its policy and kind that page's; none with no page.
+  // A service worker's clients.openWindow(), which has no page behind it: a
+  // view of a page of the worker's origin in its context, whose kind, popup
+  // options, handler and popup policy are used; none without such a page.
   content::BrowserContext* context = site_instance->GetBrowserContext();
-  for (zebkit_view* view : zebkit_view::Views()) {
-    content::WebContents* source = view->web_contents();
-    if (!source || source->GetBrowserContext() != context)
-      continue;
-    Window* window = Window::OpenFrom(source, nullptr, params.url, params.disposition,
-                                      params.user_gesture);
-    content::WebContents* opened = window ? window->web_contents() : nullptr;
-    if (opened)
-      opened->GetController().LoadURLWithParams(
-          content::NavigationController::LoadURLParams(params));
-    std::move(callback).Run(opened);
+  if (!params.initiator_origin) {
+    std::move(callback).Run(nullptr);
     return;
   }
-  std::move(callback).Run(nullptr);
+  const url::Origin& worker = *params.initiator_origin;
+  // The oldest such view, the same one each time: a window the worker opened
+  // is a page of its origin too, and does not take the policy over.
+  zebkit_view* view = nullptr;
+  for (zebkit_view* each : zebkit_view::Views()) {
+    content::WebContents* source = each->web_contents();
+    if (source && source->GetBrowserContext() == context &&
+        source->GetPrimaryMainFrame()->GetLastCommittedOrigin().IsSameOriginWith(worker) &&
+        (!view || each->created_ < view->created_))
+      view = each;
+  }
+  if (!view) {
+    std::move(callback).Run(nullptr);
+    return;
+  }
+  // Only a view that blocks every popup refuses it: openWindow() carries no
+  // user gesture here (the worker's activation, from a notification click,
+  // is checked in the renderer before the request is sent), so "without a
+  // gesture" would refuse every one.
+  if (zebkit_view_get_popup_policy(view) == ZEBKIT_POPUP_POLICY_BLOCK) {
+    std::move(callback).Run(nullptr);
+    return;
+  }
+  Window* window = Window::OpenFrom(view->web_contents(), nullptr, params.url, params.disposition,
+                                    params.user_gesture);
+  content::WebContents* opened = window ? window->web_contents() : nullptr;
+  if (opened)
+    opened->GetController().LoadURLWithParams(
+        content::NavigationController::LoadURLParams(params));
+  std::move(callback).Run(opened);
 }
 
 base::DictValue BrowserClient::GetNetLogConstants() {
@@ -439,6 +473,47 @@ RendererClient::CreateURLLoaderThrottleProvider(
 std::unique_ptr<blink::WebPrescientNetworking> RendererClient::CreatePrescientNetworking(
     content::RenderFrame* render_frame) {
   return std::make_unique<network_hints::WebPrescientNetworkingImpl>(render_frame);
+}
+
+// What every frame of a page has, in its renderer and in the browser.
+
+void RendererClient::DidInitializeWorkerContextOnWorkerThread(
+    v8::Local<v8::Context> context) {
+  AutomationWorkerStarted(context);
+}
+
+void RendererClient::RenderFrameCreated(content::RenderFrame* render_frame) {
+  InstallPrintAgent(render_frame);
+  InstallChromeObject(render_frame);
+  InstallMediaCaptureAgent(render_frame);
+  InstallAutomationAgent(render_frame);
+  InstallPageCallAgent(render_frame);
+  InstallLibraryPageAgent(render_frame);  // a JavaScript library's page's heap
+}
+
+void BrowserClient::RegisterAssociatedInterfaceBindersForRenderFrameHost(
+    content::RenderFrameHost& render_frame_host,
+    blink::AssociatedInterfaceRegistry& associated_registry) {
+  AddPrintBinder(render_frame_host, associated_registry);
+  associated_registry.AddInterface<mojom::AutomationHost>(
+      base::BindRepeating(&BindAutomationHost, &render_frame_host));
+  associated_registry.AddInterface<mojom::PageCallHost>(
+      base::BindRepeating(&BindPageCallHost, &render_frame_host));
+}
+
+bool BrowserClient::IsCrossOriginSubframeAllowedToShowFilePicker(
+    content::RenderFrameHost* rfh,
+    const url::Origin& origin) {
+  if (!rfh || !rfh->IsActive())
+    return false;
+  content::WebContents* contents =
+      content::WebContents::FromRenderFrameHost(rfh);
+  if (!contents || !contents->GetOuterWebContents())
+    return false;
+  content::RenderFrameHost* main_frame = contents->GetPrimaryMainFrame();
+  return main_frame && main_frame->IsActive() &&
+         !main_frame->GetLastCommittedOrigin().opaque() &&
+         main_frame->GetLastCommittedOrigin() == origin;
 }
 
 }  // namespace zebkit

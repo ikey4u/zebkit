@@ -2,21 +2,41 @@
 
 What zebkit weighs, where the bytes go, what was taken out and what was
 kept, and how the compiler is set between size and speed. Numbers are for
-Linux x86-64 and Chromium 155.0.8059.84, from `scripts/measure.sh` (the
-package), `scripts/mapsize.py` (the engine's linker map) and
-`scripts/bench.sh`, unless said otherwise. Where the usual advice for
+Linux x86-64, from `scripts/measure.sh` (the package), `scripts/mapsize.py`
+(the engine's linker map), `scripts/bench.sh` and
+`scripts/electron-compare.sh`. "Now" is of 0.5.0's release build, zebkit
+0.5.0 on Chromium 157.0.8103.38, profile `slim`, measured on 2026-11-13. The
+first table of "Against Electron" is of the same Chromium as released in
+0.3.0 (0.4.0 and 0.5.0 left its hot paths as they were), measured on
+2026-11-08. Every other section and table is history, and its heading says its date and its engine: Chromium was pinned
+to 157 on 2026-11-07, and was 155.0.8059.84 before. Where the usual advice for
 slimming Chromium disagrees with what was measured, the measurement wins.
 
 ## Now
 
 | | Uncompressed | `.tar.xz` | `.zip` |
 |---|---:|---:|---:|
-| zebkit `slim`, 2026-11-06 | **171.2 MiB** | **59.4 MiB** | **79.5 MiB** |
+| zebkit 0.5.0 `slim`, Chromium 157.0.8103.38, 2026-11-13 | **185.2 MiB** | **62.2 MiB** | **83.4 MiB** |
 | Electron 45.2.1, trimmed (the baseline) | 260.5 MiB | 87.1 MiB | 114.8 MiB |
-| zebkit of Electron | 66% | 68% | 69% |
+| zebkit of Electron | 71% | 71% | 73% |
 
-As an application ships it (`scripts/electron-compare.sh`'s size series:
-the package without the headers, with the thin host). 2026-11-02: 160.8,
+zebkit is the package `scripts/package.sh` assembles, with the headers, as
+`scripts/measure.sh` measures it (`docs/reports/slim.md`). Electron is
+trimmed to one locale and no licence file (`docs/reports/electron-compare.md`,
+2026-11-08).
+
+0.5.0's archives, with the tools: Linux 186.4 MiB unpacked and 62.6 MiB as
+`.tar.xz`, macOS 155.5 and 42.0 MiB, Windows 255.0 and 75.6 MiB
+(`docs/releases/0.5.0.md`). 0.4.0's were 184.1 and 62.5, 153.3 and 41.8,
+252.6 and 75.7 MiB (`docs/releases/0.4.0.md`).
+
+History. 2026-11-08, Chromium 157.0.8103.38 as released in 0.3.0
+(`docs/reports/electron-compare.md`): 174.1, 60.5 and 81.0 MiB as an
+application ships it (the package without the headers, with the thin host),
+67%, 69% and 71% of Electron; as published, with the headers, 182.6, 61.9
+and 83.0 MiB.
+
+History. 2026-11-06, Chromium 155: 171.2, 59.4 and 79.5 MiB. 2026-11-02: 160.8,
 54.9 and 73.1 MiB; since then CFI on virtual calls (+1.8%), on indirect
 calls (+1.15%) and the size model's cutoff (+2.1%) for speed (below), and the engine's own additions.
 
@@ -25,10 +45,13 @@ of its browser classes. Package 168,729,926 to 168,590,133 bytes, the library 14
 to 146,791,048: 0.08% less. Almost nothing, as what the shell linked was mostly needed;
 Chrome's origin trial policy in place of the shell's costs a page (4 KiB) of it.
 
-The engine library is 138.9 MiB of it; ICU's data 6.5 MiB, SwiftShader
-with its Vulkan loader 3.6 MiB, the headers an application builds against
-7.6 MiB, V8's snapshots, the resource pack and ANGLE the rest
-(`docs/reports/slim.md`).
+Where the package's bytes go, as `scripts/measure.sh` last wrote it
+(`docs/reports/slim.md`, 2026-11-13, zebkit 0.5.0 on Chromium
+157.0.8103.38): the engine library 162.2 MiB; ICU's data 6.5 MiB,
+SwiftShader 3.4 MiB with its Vulkan loader 0.6 MiB, the third-party notices
+2.0 MiB; the headers an application builds against, V8's snapshots
+(0.7 and 0.4 MiB), the resource pack (0.5 MiB) and ANGLE the rest. On
+2026-10-28, Chromium 155, the engine library was 138.9 MiB.
 
 There was a limit of 150 MiB (owner, 2026-10-19), under which the engine
 was 147.1 MiB with PDFium and FFmpeg's additions. On 2026-10-21 the owner
@@ -39,16 +62,38 @@ Electron.
 
 ## Against Electron, measured the same way
 
-`scripts/electron-compare.sh`, 2026-11-06, zebkit `slim` (Chromium
-155.0.8059.84; CFI on indirect calls and the size model's cutoff of that
-day, built in an experiment directory with `slim`'s arguments) against
-Electron 45.2.1 (Chromium 156.0.8078.75), the latest stable release on npm
-when it was chosen, on Linux x86-64 (a 12-core Ryzen with SMT). Every
-measure, the median of 5 runs (7 for startup and layout) with the lowest and
-highest run, is in `docs/reports/electron-compare.md`; a result is within
-noise when those ranges overlap. Losses are shown as wins are. Startup and
-size were measured again on 2026-11-07, with the cold-start read-ahead
-below, 9 runs each.
+`scripts/electron-compare.sh`, 2026-11-08, zebkit `slim` (Chromium
+157.0.8103.38, the engine released as 0.3.0; 0.4.0 left its hot paths as they
+were) against Electron 45.2.1, on Linux x86-64; medians of 5 runs (7 for
+startup and layout), each with its lowest and highest in
+`docs/reports/electron-compare.md`:
+
+| | zebkit | Electron 45.2.1 | Less |
+|---|---:|---:|---|
+| Size as published, MiB (`.tar.xz`, `.zip`) | 182.6 (61.9, 83.0) | 273.4 (88.7, 117.6) | zebkit, 33% (30%, 29%) |
+| Size as an application ships it | 174.1 (60.5, 81.0) | 260.5 (87.1, 114.8) | zebkit, 33% (30%, 29%) |
+| Start, cold (files out of the cache), to first paint, ms | 2329 | 5769 | zebkit, 60% |
+| Start, warm, to first paint, ms | 124 | 236 | zebkit, 47% |
+| Start, warm, CPU until the first frame, s | 0.23 | 0.47 | zebkit, 51% |
+| Memory, a blank page, MB | 181 | 250 | zebkit, 27% |
+| Processes, a page | 7 | 6 | **Electron**: zebkit runs storage in a process of its own, as Chrome does (below) |
+| Text layout, ms a layout | 7.5 | 7.4 | Electron, 1%, within noise |
+| Text layout, renderer's CPU, ms a layout | 10.8 | 10.2 | Electron, 6%, within noise |
+| JavaScript and DOM, ms, all ten | 1086 | 1161 | zebkit, 6% |
+| DOM (20,000 elements made and laid out), ms | 253 | 276 | zebkit, 8%, within noise |
+| A call from the page to the host and back, 64 bytes / 64 KiB, ms | 0.1 / 0.4 | 0.1 / 0.4 | level |
+| The same with 1 MiB / 16 MiB, ms | 3.3 / 56.5 | 4.2 / 71.6 | zebkit, 21% / 21% |
+| Long document (200,000 words), to its first frame, ms | 165 | 155 | Electron, 6%, within noise |
+| Long document, longest task, ms | 179 | 170 | Electron, 5%, within noise |
+| Long document, CPU of all processes, s / memory, MB | 3.47 / 264 | 4.13 / 333 | zebkit, 16% / 21% |
+| A 756-page PDF in each one's PDF viewer: CPU loading, s / memory, MB / renderers | 0.73 / 264 / 1 | 1.59 / 400 / 3 | zebkit, 54% / 34% |
+| Four local pages and the PDF (five, summed): CPU loading, s / at rest, % of a core / memory, MB | 3.0 / 6.4 / 1171 | 4.9 / 5.6 / 1571 | zebkit / Electron / zebkit |
+| Ten sites: CPU loading, s / at rest, % of a core / memory, MB | 18.3 / 119.6 / 4495 | 19.8 / 130.6 / 4661 | zebkit, 8% / 8% / 4% |
+
+Losses: one process more a page; memory on YouTube (678 against 574 MB);
+within noise, the long document's first frame and longest task, text
+layout, memory and CPU while loading on The New York Times and The Verge;
+CPU at rest on the animated page.
 
 What was held the same: one harness (`tests/bench/equal/compare.py`) that
 does not know which engine it runs; one page set, served by the harness;
@@ -73,6 +118,38 @@ both. The machine's disk is a spinning one shared with other work, which
 is what makes cold starts slow here, and other work on it during a run
 slows it severalfold (one Electron run of 9 on 2026-11-07, 16.9 s).
 
+What could not be made the same:
+
+- **Chromium versions**: Electron 45.2.1 has Chromium 156, zebkit 157. Both
+  send zebkit's user agent (Chrome 157); the client hints still say 156 for
+  Electron.
+- **The sandbox**: off in both. Each needs its set-user-ID helper installed
+  as root or unprivileged user namespaces, which this machine refuses; both
+  ship it on.
+- **Sites**: Reddit showed zebkit a "prove your humanity" page in every run
+  and Electron the page; Stack Overflow showed each a challenge in one run.
+  Both are left out of the sums, and listed.
+- **Defaults that differ** were left as each ships them, as an application
+  gets them: zebkit blocks third-party cookies and keeps no spare renderer;
+  Electron runs Node.js in its browser process.
+- **Not measured**: a real application on both (the roadmap's one
+  application, two hosts, beyond these thin hosts); an EPUB; cold start
+  on macOS.
+
+### History: 2026-11-06, Chromium 155
+
+`scripts/electron-compare.sh`, 2026-11-06, zebkit `slim` (Chromium
+155.0.8059.84; CFI on indirect calls and the size model's cutoff of that
+day, built in an experiment directory with `slim`'s arguments) against
+Electron 45.2.1 (Chromium 156.0.8078.75), the latest stable release on npm
+when it was chosen, on Linux x86-64 (a 12-core Ryzen with SMT). Every
+measure, the median of 5 runs (7 for startup and layout) with the lowest and
+highest run, was in `docs/reports/electron-compare.md` until the run of
+2026-11-08 replaced it (the commits have it); a result is within noise when
+those ranges overlap. Losses are shown as wins are. Startup and
+size were measured again on 2026-11-07, with the cold-start read-ahead
+below, 9 runs each.
+
 | | zebkit | Electron 45.2.1 | Less |
 |---|---:|---:|---|
 | Size as published, MiB (`.tar.xz`, `.zip`) | 179.6 (60.9, 81.5) | 273.4 (88.7, 117.6) | zebkit, 34% (31%, 31%) |
@@ -93,7 +170,7 @@ slows it severalfold (one Electron run of 9 on 2026-11-07, 16.9 s).
 | Long document, scrolling frames p50 / p95 / max | 16.7 / 17.3 / 17.7 | 16.7 / 17.4 / 18.1 | level |
 | Long document, CPU of all processes, s / memory, MB | 3.46 / 260 | 4.33 / 333 | zebkit, 20% / 22% |
 | A 756-page PDF in each one's PDF viewer: CPU loading, s / memory, MB / renderers | 0.75 / 261 / 1 | 1.6 / 399 / 3 | zebkit, 53% / 35% |
-| Five local pages and the PDF: CPU loading, s / at rest, % of a core / memory, MB | 3.0 / 5.6 / 1156 | 4.8 / 5.6 / 1572 | zebkit / level / zebkit |
+| Four local pages and the PDF (five, summed): CPU loading, s / at rest, % of a core / memory, MB | 3.0 / 5.6 / 1156 | 4.8 / 5.6 / 1572 | zebkit / level / zebkit |
 | Ten sites: CPU loading, s / at rest, % of a core / memory, MB | 21.7 / 150 / 4756 | 25.2 / 161 / 5060 | zebkit, 14% / 6% / 6% |
 
 - **Wins**: size; cold and warm startup; memory on every local page and
@@ -105,7 +182,9 @@ slows it severalfold (one Electron run of 9 on 2026-11-07, 16.9 s).
   2026-11-02, 280 against 278 now), the long document's first frame and
   longest task (were 16 to 19% slower), text layout within noise (was 9%
   slower, 12% in CPU). What closed it is below: CFI on indirect calls and
-  the size model kept off more of the code the profile has.
+  the size model kept off more of the code the profile has. (CFI had been
+  off in the size build of 2026-10, "How the size came down" below; it is on
+  since 2026-11-06, for the PGO profile's match.)
 - **Losses**: one process more a page; the memory of two sites, YouTube
   (684 against 583 MB) and The Verge (801 against 686, within noise),
   where the advertising and the video decide. The cold start, lost on
@@ -114,8 +193,9 @@ slows it severalfold (one Electron run of 9 on 2026-11-07, 16.9 s).
   summed, 150 against 161% of a core; zebkit less on 6. Reddit and Stack
   Overflow showed a different page in some run and are left out.
 
-What was done about the losses on 2026-11-02 and after, each measured with
-the same harness before and after (the commits have the runs):
+### History: what was done about the losses, 2026-11-02 to 2026-11-07, Chromium 155
+
+Each measured with the same harness before and after (the commits have the runs):
 
 - **The cold start** (2026-11-07). Measured with the harness's own cold
   start, three ways in turn on the same quiet machine, 7 to 9 runs each,
@@ -193,9 +273,9 @@ the same harness before and after (the commits have the runs):
   (`BlockLayoutAlgorithm::Layout`, `HandleInflow`) were compiled with no
   profile at all (in `block_layout_algorithm.cc`, 172 functions with a
   profile against 224; the warnings that would say so are off in
-  Chromium's build). slim now has CFI on virtual calls (`is_cfi`, not on
-  calls through function pointers, which reach the application's
-  callbacks): DOM 346 to 280 ms, text layout 8.6 to 8.1 ms (CPU 12.1 to
+  Chromium's build). slim then got CFI on virtual calls (`is_cfi`; calls
+  through function pointers followed on 2026-11-06, the next item, with
+  `patches/1078` keeping the application's callbacks out): DOM 346 to 280 ms, text layout 8.6 to 8.1 ms (CPU 12.1 to
   11.2), the long document's longest task 213 to 201 ms, for 3.1 MB (+1.8%
   of the package). What is left to Chrome (280 against 252 ms on the DOM,
   8.1 against 7.6 on text layout) is mostly size optimisation and the
@@ -246,11 +326,6 @@ the same harness before and after (the commits have the runs):
   `tests/engine/vendor.c` calls the libraries with an application's
   allocators, destroy, font and unicode functions, which a missing entry
   would stop with a trap.
-- **Moving to Chromium 156** would take Electron's version: about 14 ms
-  of the long document's first layout, nothing on the DOM or text layout.
-  It is a new pin, the 76 patches carried over and every platform built
-  again (about seven hours of building here, a day or two of porting).
-  It belongs with the next Chromium update rather than on its own.
 - **`page.screenshot`** (native 30 to 41 ms since 2026-11-01): the move to
   `Page.captureScreenshot` waits for a fresh frame, and the PNG encoder,
   Skia's in Rust, was compiled at opt-level s: the encoding crossed a frame
@@ -265,23 +340,7 @@ the same harness before and after (the commits have the runs):
   stored data (IndexedDB, local storage, caches) in a sandbox. Kept, as
   Chrome has it.
 
-What could not be made the same:
-
-- **Chromium versions**: Electron 45.2.1 has Chromium 156, zebkit 157. Both
-  send zebkit's user agent (Chrome 157); the client hints still say 156 for
-  Electron.
-- **The sandbox**: off in both. Each needs its set-user-ID helper installed
-  as root or unprivileged user namespaces, which this machine refuses; both
-  ship it on.
-- **Sites**: Reddit showed zebkit a "prove your humanity" page in every run
-  and Electron the page; Stack Overflow showed each a challenge in one run.
-  Both are left out of the sums, and listed.
-- **Defaults that differ** were left as each ships them, as an application
-  gets them: zebkit blocks third-party cookies and keeps no spare renderer;
-  Electron runs Node.js in its browser process.
-- **Not measured**: a real application on both (the roadmap's one
-  application, two hosts, beyond these thin hosts); an EPUB; cold start
-  on macOS.
+### macOS (history, 2026-11-02, Chromium 155)
 
 On macOS (Apple silicon, a person's desktop, Electron 45.2.1 for arm64,
 `docs/reports/electron-compare-macos.md`), with memory as the sum of
@@ -299,7 +358,7 @@ window was not given the focus and zebkit's was. The Mac's runs used
 the package before the change to `goto` (`docs/AUTOMATION.md`), which
 changes none of these.
 
-## PDF in pages: what it cost
+## PDF in pages: what it cost (history, 2026-11-01, Chromium 155)
 
 Measured 2026-11-01, Linux `slim`, against the package before it (which also lacks the same build's
 Playwright and CDP fixes, so this is an upper bound): library 146,512,520 to 146,872,968 bytes, +0.25%;
@@ -316,11 +375,9 @@ does, runs it, and counts it as `scripts/measure.sh` counts zebkit.
 
 | Electron, Linux x86-64, MiB | Uncompressed | `.tar.xz` | `.zip` |
 |---|---:|---:|---:|
-| 44.9.0 as shipped | 283.3 | 87.1 | 117.2 |
-| 44.9.0 trimmed: one locale, no licence file | **255.7** | **85.3** | **112.6** |
-| 45.0.0-beta.5 as shipped | 273.9 | 88.9 | 117.8 |
-| 45.0.0-beta.5 trimmed | 261.0 | 87.3 | 115.0 |
-| 45.2.1 as shipped (2026-11-02, the latest stable) | 273.4 | 88.7 | 117.6 |
+| 44.9.0 as shipped (history: the baseline until 2026-11-02) | 283.3 | 87.1 | 117.2 |
+| 44.9.0 trimmed: one locale, no licence file (history) | 255.7 | 85.3 | 112.6 |
+| 45.2.1 as shipped (2026-11-02, the latest stable; `docs/reports/electron.md`) | 273.4 | 88.7 | 117.6 |
 | **45.2.1 trimmed: the baseline since 2026-11-02** | **260.5** | **87.1** | **114.8** |
 
 Of 44.9.0's 255.7 MiB, the `electron` binary (Chromium, Node.js and
@@ -350,7 +407,7 @@ layer
 | `net/`, `services/network`, BoringSSL | HTTP/1 to 3, QUIC, cache, cookies, TLS | Kept |
 | `media/`, FFmpeg, libvpx, dav1d | `<video>`, `<audio>`, MSE, EME with Clear Key | Kept, decoders only; FFmpeg with what applications need too |
 | PDFium | Chrome's PDF library | Added: a content embedder has none (`docs/API.md`, PDF) |
-| Dawn (WebGPU), WebXR, WebNN back ends, device APIs, CUPS, Kerberos, GTK and Qt shims | | Removed |
+| Dawn (WebGPU), WebXR, WebNN back ends, CUPS, Kerberos, GTK and Qt shims | | Removed |
 | WebRTC | | Still linked: Blink's platform library depends on it |
 
 Blink cannot be embedded alone: it runs inside `content/`'s renderer
@@ -358,7 +415,7 @@ process, draws through `cc`, loads through the network service and runs on
 V8. The Content API is the smallest unit; Electron, CEF, the content shell
 and `headless_shell` embed the same.
 
-## How the size came down
+## How the size came down (history, 2026-10-17 to 2026-10-21, Chromium 155)
 
 | Build, MiB | Package | `.tar.xz` | Engine |
 |---|---:|---:|---:|
@@ -385,14 +442,17 @@ What each change is (`profiles/slim.gn`, `patches/`):
   (`scripts/build-icu-data.sh`): 9.2 to 6.5 MiB. The 2 to 4 MiB often
   quoted holds only without CJK, whose dictionaries and collation data are
   most of what stays.
-- **No CFI checks**, which are hardening and not a feature.
+- **No CFI checks**, which are hardening and not a feature (reversed
+  2026-11-06: CFI is on, for the PGO profile's match, about +3% of the
+  package; "Against Electron" above).
 - **Features out by switch**: Dawn, WebNN back ends, JPEG XL, AV1 encoding,
   CUPS, Kerberos, GTK, Qt, BlueZ, Widevine, WebXR, media remoting, Cast
   streaming, report delivery, VA-API, the OpenH264 encoder, PipeWire
   capture.
-- **No web-test harness and no test support** in the shell
-  (`patches/1006`, `1009`), which also runs the engine with Chromium's
-  default features instead of its testing field trials.
+- **No web-test harness and no test support** in the shell (two patches,
+  gone with the content shell on 2026-11-01: the engine's own embedder links
+  neither), which also runs the engine with Chromium's default features
+  instead of its testing field trials.
 - **No on-device model service** in the utility process (`patches/1010`),
   which took Dawn (3.0 MiB) and the SPIR-V tools with it.
 - **The size-trained inliner** that Chromium uses for 32-bit Android, for
@@ -415,7 +475,8 @@ regular expressions 55%, parsing 70% and JIT compilation 30%, and was not
 taken. Maglev stays: 2.4 MiB for a JIT tier.
 
 Text layout was what the size build lost. Laying out a chapter of a book,
-as a reader does, when it was decided (2026-10-21):
+as a reader does, when it was decided (history, 2026-10-21, zebkit on
+Chromium 155):
 
 | Build | ms | Package, MiB |
 |---|---:|---:|
@@ -426,7 +487,7 @@ as a reader does, when it was decided (2026-10-21):
 | **and link-time optimization (`zebkit_lto_optimize`): adopted** | **8.7** | **157.3** |
 | and without the size-trained inliner at the link | 8.2 | 171.4, not taken |
 
-Now, 0.0.1-alpha.11 (2026-10-27): `scripts/layout-bench.sh` lays out a
+History, 0.0.1-alpha.11 (2026-10-27, Chromium 155; today's numbers are in "Against Electron" above): `scripts/layout-bench.sh` lays out a
 chapter of about 9,000 words in columns a page wide, again after each
 change of its width by a pixel, as a reader does when its window is
 resized; the median of 50 layouts, the median of 5 runs, in each engine.
@@ -445,7 +506,7 @@ holds, 18 to 19%, and so does the CPU per layout below.)
 directories at `-O2` (a third tier in `patches/1007`). `slim-macos` is
 built without PGO until Chromium's profile for macOS is fetched.
 
-### Where the time went: the build, not the engine
+### Where the time went: the build, not the engine (history, 2026-10-27, Chromium 155)
 
 The gap was taken apart on 2026-10-27, measuring the CPU time of the
 renderer's main thread per layout of the same chapter (its lines, widths
@@ -492,17 +553,20 @@ and the packed relocations cost only at load. `slim` stays the release
 speed is not an improvement, and `slim-speed` costs 19% in size for 7 to
 11% in speed.
 
-What remains is not zebkit's: Google's own build of Chromium 155 takes 8%
+What remained then was not zebkit's: Google's own build of Chromium 155 took 8%
 more CPU per layout than Electron's Chromium 152, and `slim-speed` is
 within 4% of Google's build. Beating Electron on this test means
 beating Chrome 155 at Chromium 155, which is a change of Chromium, not of
 the build.
 
-### Web pages
+### Web pages (history, 2026-10-27, Chromium 155, Electron 44.9.0)
 
+The current comparison of pages is the "Sites" part of
+`docs/reports/electron-compare.md` (summed in "Against Electron" above).
 What pages cost to load and to keep showing, against Electron 44.9.0 on
 the same display, with the same user agent, measured by
-`scripts/web-bench.sh --sites` (`docs/reports/web-bench.md` has every page).
+`scripts/web-bench.sh --sites` (`docs/reports/web-bench.md` had every page
+until 2026-11-13; the commits have it).
 Fifteen pages: three local ones and twelve popular sites (Wikipedia,
 Google, YouTube, GitHub, Amazon, Reddit, The New York Times, BBC News, The
 Verge, Stack Overflow, Apple, MDN). Each is loaded for 10 s and shown for
@@ -551,7 +615,10 @@ Electron, `slim` stays the release build (owner, 2026-10-24).
 
 `scripts/web-bench.sh --check` runs the local pages against the limits in
 `tests/bench/web/limits.json`, so that a change that makes pages cost
-more fails.
+more fails. Its last run (`docs/reports/web-bench.md`, 2026-11-13, zebkit
+0.5.0 on Chromium 157.0.8103.38 against Electron 45.2.1), the three local
+pages summed: CPU loading 2.1 against 2.8 s, at rest 6.8% against 6.5% of a
+core (the animated page, 6.3% against 5.9%), memory 671 against 858 MB.
 
 ## Advice checked against the measurements
 
@@ -559,7 +626,9 @@ more fails.
 - **Unwind tables.** Official builds leave them out on Linux already.
 - **SwiftShader.** Kept on Linux: agents run on servers without a GPU, where
   it is the only way to composite and run WebGL. Left out on macOS, where
-  every machine has a Metal GPU.
+  every machine has a Metal GPU. WebGL on it is opt-in, as in Chrome:
+  `--use-angle=swiftshader --enable-unsafe-swiftshader` (`zebkit_view_capture`
+  in `<zebkit/zebkit.h>`).
 - **Open codecs only.** Ruled out: H.264 and AAC are required.
 - **Compressing the executable.** Ruled out: every renderer process would
   unpack it again.

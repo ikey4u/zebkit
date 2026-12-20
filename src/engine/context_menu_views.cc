@@ -79,11 +79,25 @@ class ContextMenuRun : public ui::SimpleMenuModel::Delegate {
 bool PresentNativeMenu(zebkit_view* view, content::RenderFrameHost* frame, const gfx::Point& point,
                        std::vector<ContextMenuEntry> entries, base::OnceCallback<void(std::string)> chosen) {
   Window* window = view->window();
-  views::Widget* widget = window ? views::Widget::GetWidgetForNativeWindow(window->native_window()) : nullptr;
-  content::RenderWidgetHostView* host = frame->GetView();
+  // ContextMenuParams coordinates are already relative to the outermost root view.
+  content::RenderFrameHost* outer_frame =
+      frame->GetOutermostMainFrameOrEmbedder();
+  content::RenderWidgetHostView* host =
+      outer_frame ? outer_frame->GetView() : frame->GetView();
+  views::Widget* widget =
+      host ? views::Widget::GetTopLevelWidgetForNativeView(host->GetNativeView())
+           : nullptr;
+  if (!widget && view->web_contents()) {
+    content::WebContents* outermost =
+        view->web_contents()->GetOutermostWebContents();
+    widget = views::Widget::GetTopLevelWidgetForNativeView(
+        (outermost ? outermost : view->web_contents())->GetNativeView());
+  }
+  if (!widget && window)
+    widget = views::Widget::GetWidgetForNativeWindow(window->native_window());
   if (!widget || !host || entries.empty())
     return false;
-  // The point is in the frame's widget; the menu's place on the screen.
+  // The point is in the outermost frame's widget; the menu's place on the screen.
   const gfx::Point screen = host->GetViewBounds().origin() + point.OffsetFromOrigin();
   auto* run = new ContextMenuRun(std::move(entries), std::move(chosen));
   run->Run(widget, screen);

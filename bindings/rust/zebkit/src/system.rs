@@ -4,32 +4,24 @@
 //! the system's appearance changing, and web notifications. Engine thread
 //! only; events are JSON, as the C header gives them.
 
-use std::cell::RefCell;
 use std::ffi::{c_char, c_void};
 
 use crate::engine::require_engine_thread;
-use crate::{c_string, string_from, sys, take_error, take_string, Error};
+use crate::{c_string, string_from, sys, take_error, take_string, Error, Slot};
 
-type Event = RefCell<Option<Box<dyn FnMut(&str)>>>;
+type Event = Slot<dyn FnMut(&str)>;
 
 thread_local! {
-    static ON_POWER: Event = const { RefCell::new(None) };
-    static ON_DISPLAYS: Event = const { RefCell::new(None) };
-    static ON_NOTIFICATION: Event = const { RefCell::new(None) };
-    static ON_ENVIRONMENT: Event = const { RefCell::new(None) };
+    static ON_POWER: Event = const { Slot::new() };
+    static ON_DISPLAYS: Event = const { Slot::new() };
+    static ON_NOTIFICATION: Event = const { Slot::new() };
+    static ON_ENVIRONMENT: Event = const { Slot::new() };
 }
 
-// The function is out of its slot while it runs, so that it may replace itself.
+// The function is out of its slot while it runs, so that it may replace or remove itself.
 fn deliver(slot: &'static std::thread::LocalKey<Event>, json: *const c_char) {
     let json = unsafe { string_from(json) }.unwrap_or_default();
-    let Some(mut function) = slot.with(|slot| slot.borrow_mut().take()) else { return };
-    function(&json);
-    slot.with(|slot| {
-        let mut current = slot.borrow_mut();
-        if current.is_none() {
-            *current = Some(function);
-        }
-    });
+    slot.with(|slot| slot.call(|function| function(&json)));
 }
 
 unsafe extern "C" fn on_power(json: *const c_char, _: *mut c_void) {
@@ -51,7 +43,7 @@ unsafe extern "C" fn on_environment(json: *const c_char, _: *mut c_void) {
 pub fn on_power_event<F: FnMut(&str) + 'static>(function: Option<F>) {
     require_engine_thread("system::on_power_event()");
     let set = function.is_some();
-    ON_POWER.with(|slot| *slot.borrow_mut() = function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>));
+    ON_POWER.with(|slot| slot.set(function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>)));
     unsafe { sys::zebkit_on_power_event(set.then_some(on_power as _), std::ptr::null_mut()) }
 }
 
@@ -65,15 +57,26 @@ pub fn displays() -> Option<String> {
 pub fn on_displays_changed<F: FnMut(&str) + 'static>(function: Option<F>) {
     require_engine_thread("system::on_displays_changed()");
     let set = function.is_some();
-    ON_DISPLAYS.with(|slot| *slot.borrow_mut() = function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>));
+    ON_DISPLAYS.with(|slot| slot.set(function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>)));
     unsafe { sys::zebkit_on_displays_changed(set.then_some(on_displays as _), std::ptr::null_mut()) }
 }
 
-/// The system's appearance changing, with what [`crate::environment`] returns. `None` stops.
+/// What the system says of how things should look, as JSON: `colorScheme`,
+/// `contrast`, `forcedColors`, `locale`, `accessibility`, `following`.
+pub fn environment() -> Option<String> {
+    unsafe { take_string(sys::zebkit_get_environment()) }
+}
+
+/// What this build can do on this system and display, as JSON (`<zebkit/window.h>`).
+pub fn capabilities() -> Option<String> {
+    unsafe { take_string(sys::zebkit_get_capabilities()) }
+}
+
+/// The system's appearance changing, with what [`environment`] returns. `None` stops.
 pub fn on_environment_changed<F: FnMut(&str) + 'static>(function: Option<F>) {
     require_engine_thread("system::on_environment_changed()");
     let set = function.is_some();
-    ON_ENVIRONMENT.with(|slot| *slot.borrow_mut() = function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>));
+    ON_ENVIRONMENT.with(|slot| slot.set(function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>)));
     unsafe { sys::zebkit_on_environment_changed(set.then_some(on_environment as _), std::ptr::null_mut()) }
 }
 
@@ -93,7 +96,9 @@ pub fn allow_sleep(token: u64) -> bool {
 }
 
 /// Opens `url` with the system's handler for its scheme, as one argument,
-/// never through a shell.
+/// never through a shell. `Ok` once the URL is valid and the system is asked,
+/// which then goes on off the engine's thread: [`open_external_async`] tells
+/// how it went.
 pub fn open_external(url: &str) -> Result<(), Error> {
     require_engine_thread("system::open_external()");
     let mut error = std::ptr::null_mut();
@@ -104,7 +109,9 @@ pub fn open_external(url: &str) -> Result<(), Error> {
     }
 }
 
-/// Shows the absolute `path` in the system's file manager.
+/// Shows the absolute `path` in the system's file manager. `Ok` once the
+/// path is valid and the system is asked: [`show_in_folder_async`] tells how
+/// it went.
 pub fn show_in_folder(path: &str) -> Result<(), Error> {
     require_engine_thread("system::show_in_folder()");
     let mut error = std::ptr::null_mut();
@@ -115,13 +122,38 @@ pub fn show_in_folder(path: &str) -> Result<(), Error> {
     }
 }
 
+unsafe extern "C" fn on_desktop_done<F: FnOnce(Result<(), Error>)>(done: bool, error: *const c_char, data: *mut c_void) {
+    let function = Box::from_raw(data.cast::<F>());
+    let result = if done { Ok(()) } else { Err(Error::new(string_from(error).unwrap_or_else(|| "the system did not do it".into()))) };
+    crate::guard(|| function(result));
+}
+
+/// [`open_external`], telling `done` how it went, once, on the engine's
+/// thread, after this returns: `Ok`, or the error (an invalid URL, no program
+/// for it).
+pub fn open_external_async<F: FnOnce(Result<(), Error>) + 'static>(url: &str, done: F) {
+    require_engine_thread("system::open_external_async()");
+    let data = Box::into_raw(Box::new(done)).cast::<c_void>();
+    unsafe { sys::zebkit_open_external_async(c_string(url).as_ptr(), Some(on_desktop_done::<F>), data) }
+}
+
+/// [`show_in_folder`], telling `done` how it went, once, on the engine's
+/// thread, after this returns: `Ok`, or the error (a relative path, a file
+/// that is not there, a file manager that failed). macOS's Finder says
+/// nothing of itself: `Ok` once it is asked.
+pub fn show_in_folder_async<F: FnOnce(Result<(), Error>) + 'static>(path: &str, done: F) {
+    require_engine_thread("system::show_in_folder_async()");
+    let data = Box::into_raw(Box::new(done)).cast::<c_void>();
+    unsafe { sys::zebkit_show_in_folder_async(c_string(path).as_ptr(), Some(on_desktop_done::<F>), data) }
+}
+
 /// The pages' web notifications are the application's to show while this is
 /// set: `{"event": "show", "id", "title", "body", ...}` and `{"event":
 /// "close", "id"}`; without it the system shows them. `None` stops.
 pub fn on_notification<F: FnMut(&str) + 'static>(function: Option<F>) {
     require_engine_thread("system::on_notification()");
     let set = function.is_some();
-    ON_NOTIFICATION.with(|slot| *slot.borrow_mut() = function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>));
+    ON_NOTIFICATION.with(|slot| slot.set(function.map(|f| Box::new(f) as Box<dyn FnMut(&str)>)));
     unsafe { sys::zebkit_on_notification(set.then_some(on_notification_call as _), std::ptr::null_mut()) }
 }
 

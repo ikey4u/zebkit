@@ -23,6 +23,21 @@ namespace zebkit::pdf {
 // removes it when @value is null; the dictionary is made if there is none.
 bool SetInfo(FPDF_DOCUMENT document, const char* tag, const char* value);
 
+// Reads or sets /Info /Trapped as a PDF Name ("True", "False", "Unknown");
+// empty string when absent, null removes it.
+std::string GetTrapped(FPDF_DOCUMENT document);
+bool SetTrapped(FPDF_DOCUMENT document, const char* value);
+
+// All non-standard string entries in /Info (excluding Title, Author, Subject,
+// Keywords, Creator, Producer, CreationDate, ModDate, Trapped).
+std::vector<std::pair<std::string, std::string>> CustomInfoEntries(
+    FPDF_DOCUMENT document);
+
+// The annotation's blend mode name ("Multiply", "Screen", ...): from its /BM
+// entry when present, or from /AP /N /Resources /ExtGState/*/BM. Empty when
+// none is found.
+std::string AnnotationBlendMode(FPDF_ANNOTATION annot);
+
 struct OutlineItem {
   std::string title;
   int page = -1;

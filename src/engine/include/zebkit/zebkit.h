@@ -1,9 +1,12 @@
 /*
  * zebkit: the web engine, for applications that embed it.
  *
- * The engine is Chromium's content layer, in a library (libzebkit.so.1 on
- * Linux) with a helper program beside it (zebkit-helper) that runs the
- * renderer, GPU and utility processes. An application links the library,
+ * The engine is Chromium's content layer, in a library: libzebkit.so.1 on
+ * Linux, Zebkit.framework on macOS, zebkit.dll on Windows. On Linux and
+ * macOS a helper program beside it runs the renderer, GPU and utility
+ * processes; on Windows the application's own executable runs them, linking
+ * zebkit_sandbox.lib and calling zebkit_win_startup() first in main()
+ * (<zebkit/win_sandbox.h>). An application links the library,
  * calls zebkit_main() from its main thread, and creates views when the
  * engine is ready:
  *
@@ -15,13 +18,21 @@
  *         return zebkit_main(argc, argv, ready, NULL);
  *     }
  *
- * Threads: everything here is for the thread that called zebkit_main(),
- * and every callback is called on it, except zebkit_post_task(), which any
- * thread may call to run a function there.
+ * Threads: everything here is for the engine's thread, the one that called
+ * zebkit_main() or zebkit_init(), and every callback is called on it, except
+ * where a function says otherwise: zebkit_post_task(), which any thread may
+ * call to run a function there, is one.
  *
  * Strings are UTF-8. A string the engine returns is the caller's, to free
  * with zebkit_free(); one it passes to a callback is the engine's, valid
  * for the call.
+ *
+ * A function that returns bool and takes a function to answer it (its
+ * completion: zebkit_post_task(), zebkit_view_set_user_agent_override(),
+ * zebkit_view_export_native_window(), zebkit_view_context_menu_show()) never
+ * calls that function when it returns false: what was given for it can be
+ * released at once. Functions that take a handler of events (zebkit_view_on_*,
+ * menus) are not completions.
  */
 
 #ifndef ZEBKIT_ZEBKIT_H
@@ -107,7 +118,10 @@ ZEBKIT_API int zebkit_init_with_settings(int argc, char **argv,
  * Call on the initializing thread, outside an engine callback. Returns false
  * before init, after shutdown, on another thread or during a nested pump.
  * The host remains responsible for its own loop and for calling this again
- * when delayed work becomes due (for example from a toolkit timer).
+ * when delayed work becomes due (for example from a toolkit timer). Native
+ * events are the platform loop's: on macOS the application's own timers and
+ * events can run inside this call, where zebkit_shutdown() is refused; stop
+ * after it returns.
  */
 ZEBKIT_API bool zebkit_pump(void);
 
@@ -129,11 +143,17 @@ ZEBKIT_API bool zebkit_shutdown(void);
  * Linux; on macOS always) and none otherwise or with --headless; a page
  * loads, runs and can be driven over CDP either way. Profile data is kept
  * in --user-data-dir, by default $XDG_CONFIG_HOME/zebkit/<program name>,
- * on macOS ~/Library/Application Support/zebkit/<program name>. The log
+ * on macOS ~/Library/Application Support/zebkit/<program name>, on Windows
+ * %LOCALAPPDATA%\zebkit\<program name>; with no
+ * home to put it in, a new private directory in the temporary one, deleted
+ * as the engine stops. A --user-data-dir that cannot be made fails the
+ * start (exit code 1). The log
  * goes to stderr unless --enable-logging or --log-file says otherwise.
  *
  * The loop runs until zebkit_quit(), also with no view open: closing the
  * last window is the application's to act on (zebkit_view_on_close()).
+ * Returns the engine's exit code; 1 also when a zebkit_script (below) left an
+ * error uncaught while it ran.
  */
 ZEBKIT_API int zebkit_main(int argc, char **argv, zebkit_task_func ready, void *data);
 
@@ -167,11 +187,13 @@ ZEBKIT_API bool zebkit_set_cookie_encryption_key(const uint8_t *key, size_t size
  */
 ZEBKIT_API void zebkit_quit(void);
 
-/* Runs @func(@data) on the engine's thread. Any thread may call it. */
-ZEBKIT_API void zebkit_post_task(zebkit_task_func func, void *data);
+/* Runs @func(@data) on the engine's thread. Any thread may call it. False,
+ * and @func is never called, for a NULL @func, before the engine has started
+ * and once it has stopped. */
+ZEBKIT_API bool zebkit_post_task(zebkit_task_func func, void *data);
 
 /* The same, @delay_ms milliseconds from now. */
-ZEBKIT_API void zebkit_post_delayed_task(zebkit_task_func func, void *data, uint32_t delay_ms);
+ZEBKIT_API bool zebkit_post_delayed_task(zebkit_task_func func, void *data, uint32_t delay_ms);
 
 /* Whether views are without windows: no display, or --headless. */
 ZEBKIT_API bool zebkit_is_headless(void);
@@ -180,8 +202,9 @@ ZEBKIT_API bool zebkit_is_headless(void);
  * What the system says of how things should look, as JSON: {"colorScheme":
  * "light" | "dark", "contrast": "no-preference" | "more" | "less" | "custom",
  * "forcedColors", "reducedTransparency", "invertedColors", "locale",
- * "following"} (pages follow the system with the startup setting
- * appearance.follow). Caller frees. NULL off the engine's thread.
+ * "following", "accessibility": "off" | "native" | "basic" | "complete"}
+ * (pages follow the system with the startup setting appearance.follow; the
+ * rest is the system's whether they do or not). Caller frees. NULL off the engine's thread.
  * zebkit_on_environment_changed() tells changes; NULL stops. The JSON is the
  * engine's, for the call. The engine never changes the system's settings.
  */
@@ -190,7 +213,9 @@ ZEBKIT_API char *zebkit_get_environment(void);
 /*
  * Web notifications (new Notification(), a service worker's
  * showNotification()), once a page has the "notifications" permission, which is
- * denied by default (zebkit_view_on_permission). With @func the application shows
+ * undecided until the application decides (zebkit_view_on_permission,
+ * zebkit_view_set_permission): Notification.permission is "default", and a
+ * request nobody answers is denied. With @func the application shows
  * them: @func gets {"event": "show", id, persistent, origin, title, body, icon,
  * image, badge, tag, lang, silent, requireInteraction, renotify, actions: [{action,
  * title}]} and {"event": "close", id} when the page closes one; it tells what the
@@ -204,10 +229,35 @@ ZEBKIT_API char *zebkit_get_environment(void);
 typedef void (*zebkit_notification_func)(const char *json, void *data);
 
 /*
+ * The system's handler for @url (a browser for https:, the mail program for
+ * mailto:, the default program of a file: URL), or the file manager showing
+ * @path selected in its folder. For the application: pages reach neither
+ * (zebkit_view_on_external_protocol tells their links to other programs). The
+ * URL or path is one argument to the system, never a shell's. False with
+ * @error for javascript:, data:, blob:, about: and invalid URLs, or a
+ * relative path; true once the system is asked, which then goes on off the
+ * engine's thread: the _async forms tell how it went.
+ */
+ZEBKIT_API bool zebkit_open_external(const char *url, char **error);
+ZEBKIT_API bool zebkit_show_in_folder(const char *path, char **error);
+/*
+ * The same, telling @func how it went, once, on the engine's thread, after
+ * the call returns: done, or false with the error (an invalid URL or path, a
+ * file that is not there, no program for the URL, a file manager that
+ * failed). macOS's Finder says nothing of itself: done once it is asked.
+ * Off the engine's thread, @func is told the error at once. Not called if the
+ * engine stops first: what @data holds is the application's to free then.
+ */
+typedef void (*zebkit_desktop_done_func)(bool done, const char *error, void *data);
+ZEBKIT_API void zebkit_open_external_async(const char *url, zebkit_desktop_done_func func, void *data);
+ZEBKIT_API void zebkit_show_in_folder_async(const char *path, zebkit_desktop_done_func func, void *data);
+
+/*
  * What the system tells of itself, as JSON to @func on the engine's thread.
  * zebkit_on_power_event(): {"event": "suspend"}, {"event": "resume"},
  * {"event": "power-source", "onBattery"}, {"event": "lock"} and
- * {"event": "unlock"} for the session's lock (checked each second). zebkit_get_displays(): the screens,
+ * {"event": "unlock"} for the session's lock, from the system's notifications (on Linux the
+ * desktop screen saver's, over D-Bus; nothing is told on a desktop without one). zebkit_get_displays(): the screens,
  * [{id, bounds, workArea, scale, rotation, primary}] in DIPs (free it);
  * zebkit_on_displays_changed() tells {"event": "displays", "displays": [...]}.
  * NULL @func stops.
@@ -215,18 +265,6 @@ typedef void (*zebkit_notification_func)(const char *json, void *data);
  * with @keep_display_on) for the application until zebkit_allow_sleep(token),
  * or the engine's end; pages have the Wake Lock API for their own. 0 on failure.
  */
-/*
- * The system's handler for @url (a browser for https:, the mail program for
- * mailto:, the default program of a file: URL), or the file manager showing
- * @path selected in its folder. For the application: pages reach neither
- * (zebkit_view_on_external_protocol tells their links to other programs). The
- * URL or path is one argument to the system, never a shell's. False with
- * @error for javascript:, data:, blob:, about: and invalid URLs, a relative
- * path, or a system that cannot.
- */
-ZEBKIT_API bool zebkit_open_external(const char *url, char **error);
-ZEBKIT_API bool zebkit_show_in_folder(const char *path, char **error);
-
 typedef void (*zebkit_system_event_func)(const char *json, void *data);
 ZEBKIT_API void zebkit_on_power_event(zebkit_system_event_func func, void *data);
 ZEBKIT_API char *zebkit_get_displays(void);
@@ -336,6 +374,16 @@ ZEBKIT_API void zebkit_tray_close(zebkit_tray *tray);
 typedef struct zebkit_view zebkit_view;
 
 /*
+ * The rule for every zebkit_view_*() function: on the engine's thread, with a
+ * view that has not closed. Called otherwise (NULL, a closed view, another
+ * thread) it does nothing and returns its failure value: false, NULL, or
+ * nothing. A callback the engine owes a view (an evaluation, a capture, a
+ * PDF, a media list, a drag's answer) is called exactly once: with the result,
+ * or, when the view closes first, with an error, the view still valid and
+ * before its on_close.
+ */
+
+/*
  * A view loading @url (NULL for none: about:blank, whose loading is not
  * reported, until zebkit_view_load_url()), @width by @height pixels, or
  * a default size when either is 0. It lives until it is closed, by
@@ -349,8 +397,10 @@ ZEBKIT_API zebkit_view *zebkit_view_new(const char *url, int width, int height);
 /*
  * A context: a profile of its own, in memory, as an incognito window's:
  * its cookies, storage, cache and permissions are its own and go with it.
- * Playwright's BrowserContext. zebkit_context_close() closes its views; the
- * profile itself is freed when the engine stops.
+ * Playwright's BrowserContext. zebkit_context_close() closes its views once
+ * the current callback has returned, as zebkit_view_close() does, so it may
+ * be called from any of them; the profile itself is freed when its pages'
+ * processes have gone, or else when the engine stops.
  */
 typedef struct zebkit_context zebkit_context;
 ZEBKIT_API zebkit_context *zebkit_context_new(void);
@@ -380,9 +430,12 @@ ZEBKIT_API void zebkit_view_set_size_limits(zebkit_view *view, int min_width, in
  * Places @view inside @parent's window, over @parent's page, at (@x, @y),
  * @width by @height, in @parent's coordinates (CSS pixels at zoom 1); its
  * own window is hidden. A browser inside an application's window. The view
- * goes with @parent's window when that closes.
+ * closes with @parent (zebkit_view_on_close()). Attached again to another
+ * view, it moves there; zebkit_view_attach_native() puts its page back in
+ * its own window first. False for a NULL or closed view, @view itself as
+ * @parent, or a parent without a window to be in.
  */
-ZEBKIT_API void zebkit_view_attach(zebkit_view *view, zebkit_view *parent, int x, int y, int width, int height);
+ZEBKIT_API bool zebkit_view_attach(zebkit_view *view, zebkit_view *parent, int x, int y, int width, int height);
 
 /* Where an attached view is in its parent's window. */
 ZEBKIT_API void zebkit_view_set_bounds(zebkit_view *view, int x, int y, int width, int height);
@@ -448,9 +501,11 @@ ZEBKIT_API bool zebkit_view_get_native_window(zebkit_view *view, zebkit_native_w
  * handle, or NULL when there is none (headless, off-screen, a compositor
  * without xdg-foreign, the view closed meanwhile; on Windows and macOS always,
  * where zebkit_view_get_native_window() is the handle). The string is the
- * callback's to copy. A handle stays valid while its window is open. False,
- * and no callback, for a NULL view or callback or on another thread. */
-typedef void (*zebkit_native_window_export_func)(void *data, const char *handle);
+ * callback's to copy. A handle stays valid while its window is open. A view
+ * that closes first is told NULL before its on_close, @view still valid, as
+ * every callback the engine owes a view. False, and no callback, for a NULL
+ * view or callback or on another thread. */
+typedef void (*zebkit_native_window_export_func)(zebkit_view *view, const char *handle, void *data);
 ZEBKIT_API bool zebkit_view_export_native_window(zebkit_view *view, zebkit_native_window_export_func callback,
                                                  void *data);
 
@@ -480,6 +535,49 @@ typedef void (*zebkit_title_func)(zebkit_view *view, const char *title, void *da
 ZEBKIT_API void zebkit_view_on_load(zebkit_view *view, zebkit_load_func func, void *data);
 ZEBKIT_API void zebkit_view_on_title(zebkit_view *view, zebkit_title_func func, void *data);
 ZEBKIT_API void zebkit_view_on_close(zebkit_view *view, zebkit_view_func func, void *data);
+
+/*
+ * The page's process went (Electron's render-process-gone), told
+ * asynchronously as JSON: {"reason", "exitCode"}, reason one of "crashed" (a
+ * crash, chrome://crash), "killed" (a signal, the system, chrome://kill),
+ * "oom" (out of memory), "abnormal-exit" (a non-zero exit), "clean-exit",
+ * "launch-failed", "integrity-failure" (Windows' code integrity),
+ * "memory-eviction"; exitCode is the process's exit code or signal as the
+ * system gives it. The view stays open, its page blank: zebkit_view_reload()
+ * or zebkit_view_load_url() start a process again. One function per view;
+ * NULL removes it.
+ */
+typedef void (*zebkit_process_func)(zebkit_view *view, const char *json, void *data);
+ZEBKIT_API void zebkit_view_on_process_gone(zebkit_view *view, zebkit_process_func func, void *data);
+
+/*
+ * The page stopped answering input, as Chrome's "page unresponsive" dialog
+ * (which zebkit does not show) and Electron's unresponsive/responsive events:
+ * {"responsive": false}, then {"responsive": true} once it answers again. Only
+ * the changes are told, asynchronously.
+ *
+ * It is Chromium's hang monitor, so it is told when:
+ * - input that waits on the page's main thread (a key, a mouse button, a
+ *   wheel or touch the page listens to) has not been answered after 15
+ *   seconds and a ping of that thread a second more; a page that hangs
+ *   without input is not told until input comes. The delay is the feature
+ *   --enable-features=RendererHangWatcher:delay/2s (a switch at start);
+ *   --disable-hang-monitor turns it off. Input is the user's in a window or
+ *   attached view, or zebkit_view_send_key() / zebkit_view_send_mouse() to an
+ *   off-screen view;
+ * - or a navigation or its cancellation waits on a page that does not answer;
+ * - and the view is shown (not minimised, or hidden with zebkit_view_set_visible());
+ * - and no debugger is attached to the page: a CDP client (zebkit_cdp_listen(),
+ *   --remote-debugging-port, a CDP session a Playwright client opens on the
+ *   endpoint) holds it, as in Chrome, since its page may sit on a breakpoint.
+ *   Automation is not a debugger: a page driven by zebkit_automation_*() or
+ *   through a Playwright endpoint (<zebkit/automation.h>) is told, as is one
+ *   driven by the view's own session (zebkit_view_evaluate(), init scripts,
+ *   grants).
+ * A page whose process goes is told by zebkit_view_on_process_gone() instead,
+ * and starts responsive. One function per view; NULL removes it.
+ */
+ZEBKIT_API void zebkit_view_on_responsiveness(zebkit_view *view, zebkit_process_func func, void *data);
 
 /*
  * The result of a script, or of a call from the page. @json is the value as
@@ -519,10 +617,12 @@ ZEBKIT_API void zebkit_view_set_user_agent(zebkit_view *view, const char *user_a
 /* Atomically set the string and optional client hints using
  * Emulation.setUserAgentOverride JSON: userAgent is required; acceptLanguage,
  * platform and userAgentMetadata are optional. Up to 65536 UTF-8 bytes.
- * Returns true when queued. Validation errors arrive through func; successful
- * completion supplies {}. Only successful settings persist into future pages.
- * Loads wait for completion. Engine thread only; closing reports an error
- * for pending callbacks before the view's close notification.
+ * True when queued: func is then told once, after this returns, {} on success
+ * or the error (invalid JSON or options among them). False, func never
+ * called, for a NULL or closed view or off the engine's thread. Only
+ * successful settings persist into future pages. Loads wait for completion.
+ * Closing reports an error for pending callbacks before the view's close
+ * notification.
  */
 ZEBKIT_API bool zebkit_view_set_user_agent_override(zebkit_view *view, const char *json,
                                                     zebkit_result_func func, void *data);
@@ -532,7 +632,20 @@ typedef void (*zebkit_capture_func)(zebkit_view *view, const uint8_t *png, size_
 
 /*
  * A picture of what the view shows, as PNG bytes, valid during @func; or
- * @error. Chrome's Page.captureScreenshot: with or without a window.
+ * @error. Chrome's Page.captureScreenshot: with or without a window. It is the
+ * page as composited, its DOM and its WebGL and 2D canvases together.
+ *
+ * WebGL needs a GPU Chromium accepts. Where there is none (a server, a
+ * virtual machine, Mesa's llvmpipe, which Chromium blocklists) a page has no
+ * WebGL, as in Chrome, and its canvas is blank. Software WebGL is opt-in,
+ * with Chromium's switches given to zebkit_init():
+ *
+ *     --use-angle=swiftshader --enable-unsafe-swiftshader
+ *
+ * (SwiftShader, on Linux and Windows; on macOS every machine has a Metal
+ * GPU). Chrome calls it unsafe for untrusted pages: shaders are compiled to
+ * code on the CPU. --enable-unsafe-swiftshader alone falls back only after a
+ * GPU process has failed, which loses a page's first WebGL context.
  */
 ZEBKIT_API void zebkit_view_capture(zebkit_view *view, zebkit_capture_func func, void *data);
 
@@ -589,7 +702,7 @@ ZEBKIT_API void zebkit_view_on_drop(zebkit_view *view, zebkit_drop_func func, vo
  *                          mkdir, remove, under the directory granted
  *   ZEBKIT_ALLOW_COMPRESS  zebkit.compress(format, bytes, level) and
  *                          zebkit.decompress(format, bytes)
- *   ZEBKIT_ALLOW_CRYPTO    zebkit.crypto: digest, hmac, randomBytes
+ *   ZEBKIT_ALLOW_CRYPTO    zebkit.crypto: digest, hmac, randomBytes, aesGcmSeal, aesGcmOpen
  *   ZEBKIT_ALLOW_IMAGE     zebkit.image: decode(bytes), encode(format, image, quality)
  *   ZEBKIT_ALLOW_URL       zebkit.url: parse(url, base), registrableDomain(host)
  *   ZEBKIT_ALLOW_PDF       zebkit.pdf: open(bytes), and the document's
@@ -626,7 +739,10 @@ typedef struct zebkit_call zebkit_call;
 /*
  * A call from the page: zebkit.app.<name>(...args). @args_json is the
  * arguments as a JSON array, @origin the calling page's. Answer it, now or
- * later, with exactly one of zebkit_call_resolve() and zebkit_call_reject().
+ * later, with exactly one of zebkit_call_resolve() and zebkit_call_reject(),
+ * from any thread (an answer from another thread reaches the page through the
+ * engine's thread), or drop it with zebkit_call_free(). A call never answered
+ * nor freed stays in memory until the end, its promise pending.
  */
 typedef void (*zebkit_bind_func)(zebkit_view *view, const char *origin, const char *args_json, zebkit_call *call,
                                  void *data);
@@ -645,6 +761,12 @@ ZEBKIT_API void zebkit_call_resolve_json(zebkit_call *call, const char *json, si
 /* Rejects the page's promise with an Error of @message. */
 ZEBKIT_API void zebkit_call_reject(zebkit_call *call, const char *message);
 
+/* Drops a call the application will not answer, a binding's object for it
+ * gone unanswered: the page's promise is rejected with an Error ("the
+ * application dropped the call") and @call is freed. From any thread, as the
+ * answers; after one of them @call is gone, and is not to be freed. */
+ZEBKIT_API void zebkit_call_free(zebkit_call *call);
+
 /* ---- Script outside any page ---------------------------------------- */
 
 /*
@@ -652,11 +774,15 @@ ZEBKIT_API void zebkit_call_reject(zebkit_call *call, const char *message);
  * engine's thread: V8 with the whole of zebkit.* (no grants: it is the
  * application's code, as an Electron application's main process is), and
  * zebkit.View to make views, load pages in them and answer their calls.
- * <zebkit/zebkit.h>'s script reference is docs/API.md.
+ * <zebkit/zebkit.h>'s script reference is docs/API.md. An error thrown from
+ * one of its callbacks, or a promise rejected with no handler, is printed to
+ * stderr ("Uncaught ...") and the script runs on; zebkit_main() then returns 1.
+ * A page's call to a bound function whose result never settles is dropped
+ * (zebkit_call_free()) once that result is collected or the script ends.
  */
 typedef struct zebkit_script zebkit_script;
 
-/* @args: what the script sees as zebkit.args; may be NULL. */
+/* @argc strings at @argv: what the script sees as zebkit.args; @argv may be NULL. */
 ZEBKIT_API zebkit_script *zebkit_script_new(int argc, const char *const *argv);
 
 /*
@@ -689,9 +815,23 @@ ZEBKIT_API void zebkit_script_destroy(zebkit_script *script);
  * @port (0 for one the system chooses), as Chrome does with
  * --remote-debugging-port. Returns the port, or 0 with @error set (free it
  * with zebkit_free(); @error may be NULL). If the endpoint already runs,
- * returns its port.
+ * returns its port; asking for another address or port then is an error.
+ * Waits, on the engine's thread, for the server's thread to bind (up to ten
+ * seconds): zebkit_cdp_listen_async() does not.
  */
 ZEBKIT_API unsigned zebkit_cdp_listen(const char *address, unsigned port, char **error);
+/*
+ * zebkit_cdp_listen() without waiting: @func gets the port and the browser
+ * target's WebSocket address (as zebkit_cdp_get_url() gives it), or 0, NULL
+ * and the error, once, on the engine's thread, after this returns. Calls
+ * while it starts are answered together; zebkit_cdp_stop() answers them with
+ * an error. Off the engine's thread, @func is told the error at once. Not
+ * called if the engine stops first (a call refused at once is answered by a
+ * task of the engine's thread, which then does not run): what @data holds is
+ * the application's to free then.
+ */
+typedef void (*zebkit_cdp_listen_func)(unsigned port, const char *url, const char *error, void *data);
+ZEBKIT_API void zebkit_cdp_listen_async(const char *address, unsigned port, zebkit_cdp_listen_func func, void *data);
 
 /* The port CDP is served on, or 0. */
 ZEBKIT_API unsigned zebkit_cdp_get_port(void);
@@ -699,6 +839,8 @@ ZEBKIT_API unsigned zebkit_cdp_get_port(void);
 /*
  * The browser target's WebSocket address, what Puppeteer calls
  * browserWSEndpoint, or NULL when CDP is not served. Free with zebkit_free().
+ * Right after zebkit_cdp_listen() it may wait a little for the server to
+ * write it; zebkit_cdp_listen_async() gives it without waiting.
  */
 ZEBKIT_API char *zebkit_cdp_get_url(void);
 
@@ -772,7 +914,7 @@ ZEBKIT_API int zebkit_helper_main(int argc, char **argv);
 
 /* Host-owned WebAuthn UI. Register before a request; NULL restores default UI
  * for future requests. This interface is shared by supported desktop platforms.
- * Events are versioned JSON, valid during the callback (see PASSKEYS.md).
+ * Events are versioned JSON, valid during the callback (see docs/notes/passkeys.md).
  * Calls run on the engine thread. Respond using the request and revision from
  * the latest event. Never log events (QR pairing data) or PIN actions.
  * Removing/replacing a handler cancels its active requests. Hosts must retain

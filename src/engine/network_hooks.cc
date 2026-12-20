@@ -34,10 +34,13 @@
 #include "base/task/task_traits.h"
 #include "base/task/thread_pool.h"
 #include "content/public/browser/browser_context.h"
+#include "content/public/browser/devtools_agent_host.h"
 #include "content/public/browser/global_request_id.h"
 #include "content/public/browser/render_frame_host.h"
+#include "content/public/browser/render_process_host.h"
 #include "content/public/browser/web_contents.h"
 #include "content/public/browser/zebkit_automation.h"
+#include "content/public/browser/zebkit_websocket.h"
 #include "mojo/public/cpp/bindings/self_owned_receiver.h"
 #include "mojo/public/cpp/bindings/receiver.h"
 #include "mojo/public/cpp/bindings/receiver_set.h"
@@ -47,6 +50,7 @@
 #include "mojo/public/cpp/system/data_pipe_producer.h"
 #include "mojo/public/cpp/system/file_data_source.h"
 #include "mojo/public/cpp/system/simple_watcher.h"
+#include "net/base/ip_endpoint.h"
 #include "net/base/mime_sniffer.h"
 #include "net/base/net_errors.h"
 #include "net/http/http_request_headers.h"
@@ -70,6 +74,7 @@
 #include "third_party/re2/src/re2/re2.h"
 #include "url/gurl.h"
 #include "zebkit/engine/automation_network.h"
+#include "zebkit/engine/engine.h"
 #include "zebkit/engine/hook_requests.h"
 
 namespace zebkit {
@@ -147,7 +152,20 @@ struct Traits {
       decision.state = "refused";
     }
   }
-  static const char* State(const Decision& decision) { return decision.state; }
+  // What the application's answer did; otherwise what happened unanswered.
+  static const char* State(const Decision& decision) {
+    if (strcmp(decision.state, "answered"))
+      return decision.state;
+    switch (decision.action) {
+      case Action::kContinue: return "continued";
+      case Action::kBlock: return "blocked";
+      case Action::kRedirect: return "redirected";
+      case Action::kFulfill:
+      case Action::kFile:
+      case Action::kStream: return "fulfilled";
+    }
+    return "continued";
+  }
 };
 using Requests = HookRequests<Traits>;
 
@@ -297,8 +315,18 @@ std::string RawResponseHeaders(const std::string& status_line,
   return net::HttpUtil::AssembleRawHeaders(raw + "\r\n");
 }
 
+// The view whose on_network_event function hears of @view's requests: its
+// own, or that of the opener a popup inherits from; null when none.
+zebkit_view* EventTeller(zebkit_view* view) {
+  zebkit_view* teller = view ? view->Decider(&zebkit_view::on_network_event_) : nullptr;
+  return teller && teller->on_network_event_ ? teller : nullptr;
+}
+
 // Told, without waiting. Bounded, and what was dropped is counted.
 void PostEvent(zebkit_view* view, base::DictValue event) {
+  zebkit_view* teller = EventTeller(view);
+  if (!teller)
+    return;
   if (view->network_events_pending_ >= 4096) {
     ++view->network_events_dropped_;
     return;
@@ -307,19 +335,20 @@ void PostEvent(zebkit_view* view, base::DictValue event) {
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
       FROM_HERE,
       base::BindOnce(
-          [](base::WeakPtr<zebkit_view> view, uint64_t generation, base::DictValue event) {
+          [](base::WeakPtr<zebkit_view> view, base::WeakPtr<zebkit_view> teller, uint64_t generation,
+             base::DictValue event) {
             if (!view)
               return;
             --view->network_events_pending_;
-            if (view->network_generation_ != generation || !view->on_network_event_)
+            if (!teller || teller->network_generation_ != generation || !teller->on_network_event_)
               return;
-            event.Set("dropped", base::NumberToString(view->network_events_dropped_));
+            event.Set("dropped", static_cast<double>(view->network_events_dropped_));
             view->network_events_dropped_ = 0;
             const std::string json = base::WriteJson(event).value_or("{}");
-            auto function = view->on_network_event_;
-            function(view.get(), json.c_str(), view->on_network_event_data_);
+            auto function = teller->on_network_event_;
+            function(view.get(), json.c_str(), teller->on_network_event_data_);
           },
-          view->GetWeakPtr(), view->network_generation_, std::move(event)));
+          view->GetWeakPtr(), teller->GetWeakPtr(), teller->network_generation_, std::move(event)));
 }
 
 // A response's body on its way to the page. The next chunk is read only when the
@@ -581,12 +610,17 @@ class HeaderWatch : public network::mojom::TrustedHeaderClient {
   void OnBeforeSendHeaders(const GURL& url, const net::HttpRequestHeaders& headers,
                            OnBeforeSendHeadersCallback callback) override {
     url_ = url;
+    send_ = std::move(callback);
+    Requests::Reply reply = base::BindOnce(&HeaderWatch::SendDecided, weak_factory_.GetWeakPtr());
+    // Described only for a rule of this stage: the description has the body.
+    if (!Wanted(kSendHeaders)) {
+      std::move(reply).Run(Pass());
+      return;
+    }
     base::DictValue description = describe_.Run(kSendHeaders);
     description.Set("url", url.spec());
     description.Set("headers", RequestHeaderList(headers));
     Tell(kSendHeaders, description);
-    send_ = std::move(callback);
-    Requests::Reply reply = base::BindOnce(&HeaderWatch::SendDecided, weak_factory_.GetWeakPtr());
     if (!Hold(kSendHeaders, std::move(description), reply) && reply)
       std::move(reply).Run(Pass());
   }
@@ -594,11 +628,19 @@ class HeaderWatch : public network::mojom::TrustedHeaderClient {
                          const std::optional<net::SSLInfo>& ssl_info, OnHeadersReceivedCallback callback) override {
     auto parsed = base::MakeRefCounted<net::HttpResponseHeaders>(headers);
     status_line_ = parsed->GetStatusLine();
+    if (!Wanted(kHeadersReceived)) {
+      std::move(callback).Run(net::OK, std::nullopt, std::nullopt);
+      return;
+    }
     base::DictValue description = describe_.Run(kHeadersReceived);
     description.Set("url", url_.spec());
     description.Set("status", parsed->response_code());
     description.Set("statusText", parsed->GetStatusText());
     description.Set("responseHeaders", ResponseHeaderList(parsed.get()));
+    // The address the response came from, after DNS: a host's rules can see a
+    // public name that resolved to a private address.
+    if (endpoint.address().IsValid())
+      description.Set("remoteAddress", endpoint.ToStringWithoutPort());
     Tell(kHeadersReceived, description);
     received_ = std::move(callback);
     Requests::Reply reply = base::BindOnce(&HeaderWatch::ReceivedDecided, weak_factory_.GetWeakPtr());
@@ -606,6 +648,8 @@ class HeaderWatch : public network::mojom::TrustedHeaderClient {
       std::move(reply).Run(Pass());
   }
   void OnRequestHeadersSent(std::vector<network::mojom::HttpRawHeaderPairPtr> headers) override {
+    if (!Wanted(kSent))
+      return;
     base::DictValue description = describe_.Run(kSent);
     base::ListValue list;
     for (const auto& header : headers) {
@@ -632,11 +676,25 @@ class HeaderWatch : public network::mojom::TrustedHeaderClient {
     return decision;
   }
 
+  // Whether a rule tells or holds @stage of this request, or it is to be refused:
+  // what Tell() and Hold() would do anything for.
+  bool Wanted(const char* stage) {
+    bool refused = false;
+    zebkit_view* view = PolicyViewFor(view_, profile_, worker_, &refused);
+    zebkit_view* decider = view ? view->Decider(&zebkit_view::network_rules_) : nullptr;
+    if (refused || (!view && had_view_) || (view && !decider))
+      return true;
+    if (!decider)
+      return false;
+    return NetworkStageMatches(decider, stage, type_, url_, main_frame_, true) ||
+           (EventTeller(view) && NetworkStageMatches(decider, stage, type_, url_, main_frame_, false));
+  }
+
   void Tell(const char* stage, const base::DictValue& description) {
     bool refused = false;
     zebkit_view* view = PolicyViewFor(view_, profile_, worker_, &refused);
     zebkit_view* decider = view ? view->Decider(&zebkit_view::network_rules_) : nullptr;
-    if (!decider || !view->on_network_event_ || !NetworkStageMatches(decider, stage, type_, url_, main_frame_, false))
+    if (!decider || !EventTeller(view) || !NetworkStageMatches(decider, stage, type_, url_, main_frame_, false))
       return;
     base::DictValue event = description.Clone();
     event.Set("kind", stage);
@@ -748,8 +806,13 @@ class Loader : public network::mojom::URLLoader,
   ~Loader() override {
     Loaders().erase(this);
     Requests::Get().Abandon(held_);
+    ForgetRequestId();
+  }
+
+  void ForgetRequestId() {
     if (network_request_id_ && target_->header_client)
       target_->header_client->Remove(*network_request_id_);
+    network_request_id_.reset();
   }
 
   void Start() { AskAtRequest(); }
@@ -938,6 +1001,9 @@ class Loader : public network::mojom::URLLoader,
       // Ours to tell apart: a page chooses its request's number.
       options |= network::mojom::kURLLoadOptionUseHeaderClient;
       request_id = content::GlobalRequestID::MakeBrowserInitiated().request_id;
+      // A second send (a redirect the application made) leaves no entry of
+      // the first behind to reach this loader after it has gone.
+      ForgetRequestId();
       network_request_id_ = request_id;
       target_->header_client->Add(request_id, this);
     } else if (hold) {
@@ -1025,6 +1091,10 @@ class Loader : public network::mojom::URLLoader,
       value.Set("statusText", head->headers ? head->headers->GetStatusText() : "");
       value.Set("responseHeaders", ResponseHeaderList(head->headers.get()));
       value.Set("mimeType", head->mime_type);
+      // The address it came from, as at headersReceived: checked here without
+      // a rule inside the network.
+      if (head->remote_endpoint.address().IsValid())
+        value.Set("remoteAddress", head->remote_endpoint.ToStringWithoutPort());
     }
     return value;
   }
@@ -1046,7 +1116,7 @@ class Loader : public network::mojom::URLLoader,
     bool refused = false;
     zebkit_view* view = PolicyView(&refused);
     zebkit_view* decider = view ? view->Decider(&zebkit_view::network_rules_) : nullptr;
-    if (!decider || !view->on_network_event_)
+    if (!decider || !EventTeller(view))
       return;
     const bool response_kind = strcmp(kind, "request") != 0;
     if (!always && !Matches(decider, !response_kind, false))
@@ -1300,6 +1370,7 @@ class Loader : public network::mojom::URLLoader,
 
   // Nothing more from the network.
   void Drop() {
+    ForgetRequestId();
     network_client_.reset();
     network_.reset();
     follow_.reset();
@@ -1530,7 +1601,7 @@ class WebSocketHold {
       Refuse(net::ERR_BLOCKED_BY_CLIENT);
       return;
     }
-    if (view->on_network_event_ && RulesMatch(decider, kWebSocket, url_, main_frame, true, false, false)) {
+    if (EventTeller(view) && RulesMatch(decider, kWebSocket, url_, main_frame, true, false, false)) {
       base::DictValue event = description.Clone();
       event.Set("kind", "request");
       PostEvent(view, std::move(event));
@@ -1719,12 +1790,37 @@ void InterceptNetworkHookFactory(content::BrowserContext* profile, content::Rend
               !frame->GetParentOrOuterDocument(), worker, std::move(receiver), std::move(target), header_client);
 }
 
+// A shared or service worker's socket, which has no frame: its profile and kind,
+// from what content says of the socket it is making (patches/1086).
+bool FramelessWebSocketOwner(content::BrowserContext** profile, Worker* worker) {
+  const content::WebSocketInitiator* initiator = content::CurrentWebSocketInitiator();
+  content::RenderProcessHost* process =
+      initiator ? content::RenderProcessHost::FromID(initiator->process_id) : nullptr;
+  if (!process)
+    return false;
+  *profile = process->GetBrowserContext();
+  *worker = Worker::kShared;
+  if (initiator->devtools_worker_token) {
+    scoped_refptr<content::DevToolsAgentHost> host =
+        content::DevToolsAgentHost::GetForId(initiator->devtools_worker_token->ToString());
+    if (host && host->GetType() == content::DevToolsAgentHost::kTypeServiceWorker)
+      *worker = Worker::kService;
+  }
+  return true;
+}
+
 bool WillInterceptNetworkHookWebSocket(content::RenderFrameHost* frame) {
   if (!Requests::Get().Ready())
     return false;
-  // Shared and service workers' have no frame, and nothing says whose they are.
-  if (!frame)
+  // A worker's of a profile with a policy; one whose profile is unknown is
+  // refused while any profile has one.
+  if (!frame) {
+    content::BrowserContext* profile = nullptr;
+    Worker worker = Worker::kShared;
+    if (FramelessWebSocketOwner(&profile, &worker))
+      return WorkerPolicies().contains(profile);
     return !WorkerPolicies().empty();
+  }
   zebkit_view* view = ViewOf(content::WebContents::FromRenderFrameHost(frame));
   return view && HasNetworkPolicy(view);
 }
@@ -1738,8 +1834,11 @@ void CreateNetworkHookWebSocket(content::RenderFrameHost* frame,
   bool refused = false;
   bool main_frame = false;
   std::string frame_id;
+  content::BrowserContext* profile = nullptr;
+  Worker worker = Worker::kNone;
   base::DictValue description;
   if (frame) {
+    profile = frame->GetBrowserContext();
     view = ViewOf(content::WebContents::FromRenderFrameHost(frame));
     main_frame = !frame->GetParentOrOuterDocument();
     frame_id = "f" + base::NumberToString(frame->GetFrameTreeNodeId().value());
@@ -1747,14 +1846,19 @@ void CreateNetworkHookWebSocket(content::RenderFrameHost* frame,
     // A dedicated worker's is given its frame, and is not told from the frame's own.
     description.Set("worker", false);
   } else {
-    // Two profiles with a policy: nothing says which this one's is.
-    auto& policies = WorkerPolicies();
-    refused = policies.size() != 1 || !policies.begin()->second;
-    if (!refused)
-      view = policies.begin()->second.get();
+    // Its profile's policy decides; it is refused when that policy's view has
+    // gone, or when nothing says whose it is.
+    worker = Worker::kShared;
+    if (!FramelessWebSocketOwner(&profile, &worker)) {
+      refused = true;
+    } else {
+      bool gone = false;
+      view = PolicyViewFor(base::WeakPtr<zebkit_view>(), profile, worker, &gone);
+      refused = gone;
+    }
     description.Set("initiator", "");
     description.Set("worker", true);
-    description.Set("workerType", "shared-or-service");
+    description.Set("workerType", WorkerName(worker));
   }
   net::HttpRequestHeaders headers;
   if (user_agent)
@@ -1773,10 +1877,7 @@ void CreateNetworkHookWebSocket(content::RenderFrameHost* frame,
   description.Set("bodyComplete", true);
   auto* hold = new WebSocketHold(std::move(factory), url, std::move(headers), std::move(client),
                                  std::move(header_client));
-  hold->SetOwner(frame ? frame->GetBrowserContext() : view && view->web_contents()
-                                                          ? view->web_contents()->GetBrowserContext()
-                                                          : nullptr,
-                 frame ? Worker::kNone : Worker::kShared);
+  hold->SetOwner(profile, worker);
   hold->Start(view, refused, std::move(description), main_frame);
 }
 
@@ -1786,7 +1887,7 @@ extern "C" {
 bool zebkit_view_set_network_filter(zebkit_view* view, const char* json, char** error) {
   using namespace zebkit;
   auto fail = [&](const std::string& message) { if (error) *error = strdup(message.c_str()); return false; };
-  if (!Requests::Get().Ready() || !view || !view->web_contents()) return fail("the view is closed");
+  if (!Requests::Get().Ready() || !zebkit::LiveView(view) || !view->web_contents()) return fail("the view is closed");
   std::optional<base::Value> parsed = base::JSONReader::Read(json ? json : "", base::JSON_PARSE_RFC);
   if (!parsed || !parsed->is_list() || parsed->GetList().size() > 256)
     return fail("a filter is a JSON array of at most 256 rules");
@@ -1850,7 +1951,7 @@ bool zebkit_view_set_network_filter(zebkit_view* view, const char* json, char** 
 }
 bool zebkit_view_set_network_filter_for_workers(zebkit_view* view, bool on) {
   using namespace zebkit;
-  if (!Requests::Get().Ready() || !view || !view->web_contents()) return false;
+  if (!Requests::Get().Ready() || !zebkit::LiveView(view) || !view->web_contents()) return false;
   content::BrowserContext* profile = view->web_contents()->GetBrowserContext();
   auto& policies = WorkerPolicies();
   auto it = policies.find(profile);
@@ -1867,19 +1968,22 @@ bool zebkit_view_set_network_filter_for_workers(zebkit_view* view, bool on) {
 }
 void zebkit_view_on_network_body(zebkit_view* view, zebkit_network_body_func function, void* data) {
   using namespace zebkit;
-  if (!Requests::Get().Ready() || !view || !view->web_contents()) return;
+  if (!Requests::Get().Ready() || !zebkit::LiveView(view) || !view->web_contents()) return;
   // Bodies under way are not told to a function that did not see their start.
   ++view->network_body_generation_;
   view->on_network_body_ = function;
   view->on_network_body_data_ = data;
 }
 void zebkit_view_on_network(zebkit_view* view, zebkit_network_func function, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   zebkit::Requests::Get().Install(view, function, data);
 }
 void zebkit_view_on_network_event(zebkit_view* view, zebkit_network_event_func function, void* data) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   zebkit::Requests::Get().Observe(view, function, data);
 }
 bool zebkit_view_set_network_timeout(zebkit_view* view, uint32_t milliseconds) {
+  ZEBKIT_LIVE_VIEW_OR_RETURN(view, false);
   return zebkit::Requests::Get().SetTimeout(view, milliseconds);
 }
 char* zebkit_network_request_info(zebkit_network_request* request) {
