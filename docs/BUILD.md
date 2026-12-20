@@ -52,6 +52,22 @@ desktop has (X11, GLib, NSS, ALSA, D-Bus). `scripts/package.sh` refuses a
 package that needs a newer glibc, and `scripts/glibc-test.sh` runs it on
 CentOS 7's.
 
+Linux arm64 can be cross-built on the same Linux x86-64 host. Install
+Chromium's pinned arm64 sysroot, then use the arm64 release profile:
+
+```sh
+scripts/fetch-upstream.sh
+python3 upstream/chromium/src/build/linux/sysroot_scripts/install-sysroot.py --arch=arm64
+scripts/build.sh slim-linux-arm64
+scripts/package.sh slim-linux-arm64    # out/blink/slim-linux-arm64/package
+```
+
+The profile keeps release optimization and ThinLTO, but disables the
+x86-64-only packed relocation bootstrap and the x86-64 Chrome PGO profile
+(and its CFI settings). FFmpeg's Linux arm64 configuration is checked in;
+regenerate it after updating Chromium with
+`FFMPEG_ONLY=linux/arm64 scripts/ffmpeg-config.sh`.
+
 ## macOS
 
 On an Apple silicon Mac with full Xcode installed:
@@ -92,6 +108,7 @@ Built on Linux, the same API: [docs/WINDOWS.md](WINDOWS.md).
 | Profile | What it is |
 |---|---|
 | `slim` | The product: the engine as a library, without what an embedder does not need, optimized for speed where speed is spent (`docs/SIZE_AND_SPEED.md`) |
+| `slim-linux-arm64` | `slim` cross-built for Linux aarch64, without x86-64 PGO, CFI or the x86-64 relocation bootstrap |
 | `slim-macos` | `slim` for macOS on arm64; without PGO until Chromium's macOS profile is fetched |
 | `slim-macos-native` | macOS on arm64 with installed Xcode, without ML inlining or ThinLTO |
 | `slim-macos-native-dev` | The native macOS profile with debug information and DCHECKs |
