@@ -52,6 +52,52 @@ desktop has (X11, GLib, NSS, ALSA, D-Bus). `scripts/package.sh` refuses a
 package that needs a newer glibc, and `scripts/glibc-test.sh` runs it on
 CentOS 7's.
 
+### Linux arm64
+
+Linux arm64 can be cross-built on the same Linux x86-64 host. Install
+Chromium's pinned arm64 sysroot, then use the arm64 release profile:
+
+```sh
+scripts/fetch-upstream.sh
+python3 upstream/chromium/src/build/linux/sysroot_scripts/install-sysroot.py --arch=arm64
+scripts/build.sh slim-linux-arm64
+scripts/package.sh slim-linux-arm64    # out/blink/slim-linux-arm64/package
+```
+
+The profile keeps release optimization and ThinLTO, but disables the
+x86-64-only packed relocation bootstrap and the x86-64 Chrome PGO profile
+(and its CFI settings). FFmpeg's Linux arm64 configuration is checked in;
+regenerate it after updating Chromium with
+`FFMPEG_ONLY=linux/arm64 scripts/ffmpeg-config.sh` (install `pkg-config` and
+`llvm` for `llvm-ranlib`). This generates the arm64 source list separately
+and shares the renamed sources with the other platforms.
+
+To check the package on the build host, use Debian 13's `qemu-user` and
+`mmdebstrap`. Extract an arm64 runtime with the desktop libraries once.
+Chromium's link sysroot alone cannot run the tests.
+
+```sh
+runtime="$PWD/.cache/debian13-arm64"
+mmdebstrap --mode=chrootless --variant=extract --architectures=arm64 \
+  --include=libc6,libgcc-s1,libdbus-1-3,libglib2.0-0t64,libnss3,libatk-bridge2.0-0t64,libxcomposite1,libxdamage1,libxfixes3,libxrandr2,libexpat1,libxkbcommon0,libgbm1,libudev1,libasound2t64 \
+  trixie "$runtime" https://deb.debian.org/debian
+scripts/linux-arm64-test.sh "$runtime/usr"
+```
+
+The script cross-compiles the C tests with Chromium's Clang
+(`--target=aarch64-linux-gnu`), the same sysroot and the package's headers
+and library. It runs vendor, services and PDF in strict mode, then transcodes
+`tests/engine/pages/media/clip.webm` to H.264/AAC in MP4 with
+`zebkit_ffmpeg`. The packaged FFmpeg must decode all 192 video frames and
+produce audio with no decode errors. A populated arm64 root with
+`lib/ld-linux-aarch64.so.1` also works in place of the extracted `usr` tree.
+
+This checks the library without launching a browser. On Linux,
+`scripts/engine-test.sh` uses the host compiler. The automated Linux archives
+in `scripts/release.sh` and the CentOS 7 runtime in `scripts/glibc-test.sh`
+remain x86-64 only. ARM64 release automation, glibc 2.17 runtime testing
+and the full browser suite are separate work.
+
 ## macOS
 
 On an Apple silicon Mac with full Xcode installed:
@@ -92,6 +138,7 @@ Built on Linux, the same API: [docs/WINDOWS.md](WINDOWS.md).
 | Profile | What it is |
 |---|---|
 | `slim` | The product: the engine as a library, without what an embedder does not need, optimized for speed where speed is spent (`docs/SIZE_AND_SPEED.md`) |
+| `slim-linux-arm64` | `slim` cross-built for Linux aarch64, without x86-64 PGO, CFI or the x86-64 relocation bootstrap |
 | `slim-macos` | `slim` for macOS on arm64; without PGO until Chromium's macOS profile is fetched |
 | `slim-macos-native` | macOS on arm64 with installed Xcode, without ML inlining or ThinLTO |
 | `slim-macos-native-dev` | The native macOS profile with debug information and DCHECKs |

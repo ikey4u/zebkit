@@ -17,7 +17,7 @@ the C layout that calls the C++ one.
 
 --- a/third_party/ffmpeg/BUILD.gn
 +++ b/third_party/ffmpeg/BUILD.gn
-@@ -286,6 +286,24 @@
+@@ -290,6 +290,24 @@
      # zebkit: VP8 and VP9 decoded by the engine's libvpx, through FFmpeg's
      # wrapper, rather than by a second decoder of FFmpeg's own.
      deps += [ "//third_party/libvpx" ]

@@ -6,7 +6,8 @@
 #
 # --no-build takes FFmpeg's builds already in the tree, from a run before;
 # FFMPEG_ONLY=<os> or <os>/<arch> (mac/x64) builds that system's and takes the
-# others from a run before.
+# others from a run before. FFMPEG_ONLY=linux/arm64 generates the separate
+# Linux arm64 configuration, without the other systems' builds.
 #
 # Chromium's FFmpeg has what a browser plays. Applications need more of it
 # (audio resampled for Whisper, frames scaled, files remuxed, VP8 and
@@ -57,6 +58,16 @@ FLAGS=(
     "--extra-cflags=-I$SRC_DIR/third_party/boringssl/src/include"
 )
 PLATFORMS=("linux x64" "mac arm64" "mac x64" "win x64")
+linux_arm64=0
+gni_name=ffmpeg_generated.gni
+if [[ "${FFMPEG_ONLY:-}" == linux/arm64 ]]; then
+    linux_arm64=1
+    PLATFORMS=("linux arm64")
+    gni_name=ffmpeg_linux_arm64.gni
+    # generate_gn.py runs in a copy outside the Chromium checkout, where
+    # depot_tools cannot locate the checkout's gn for formatting.
+    export PATH="$SRC_DIR/buildtools/linux64:$PATH"
+fi
 
 ffmpeg="$SRC_DIR/third_party/ffmpeg"
 scripts="$SRC_DIR/media/ffmpeg/scripts"
@@ -70,7 +81,7 @@ windows_sdk=0
 [[ -f "$SDK_DIR/windows/win_toolchain.json" ]] && windows_sdk=1
 windows_built=0
 [[ -d "$ffmpeg/build.x64.win/Chrome" ]] && windows_built=1
-if (( ! windows_sdk )); then
+if (( ! linux_arm64 && ! windows_sdk )); then
     [[ "${FFMPEG_ONLY:-}" == win ]] && die "FFMPEG_ONLY=win needs the Windows SDK; run scripts/windows-toolchain.sh first"
     if (( windows_built )); then
         log "no Windows SDK: skipping FFmpeg's build for Windows, taking the one of a run before (scripts/windows-toolchain.sh sets the SDK up)"
@@ -94,6 +105,10 @@ stub_libs() {
     # configuration's comment); macOS on Intel has one of its own.
     [[ "$os" == mac && "$arch" == x64 ]] && dir="$CACHE_DIR/ffmpeg-vpx-stub/mac-x64"
     local target=x86_64-unknown-linux-gnu
+    if [[ "$os" == linux && "$arch" == arm64 ]]; then
+        dir="$CACHE_DIR/ffmpeg-vpx-stub/linux-arm64"
+        target=aarch64-unknown-linux-gnu
+    fi
     [[ "$os" == mac && "$arch" == arm64 ]] && target=arm64-apple-macos13
     [[ "$os" == mac && "$arch" == x64 ]] && target=x86_64-apple-macos13
     [[ "$os" == win ]] && target=x86_64-pc-windows-msvc
@@ -132,15 +147,24 @@ for platform in "${PLATFORMS[@]}"; do
     stub="$(stub_libs $platform)"
     libpath="-L$stub"
     [[ "${platform%% *}" == win ]] && libpath="/LIBPATH:$stub"
+    tools=()
+    if (( linux_arm64 )); then
+        tools=(--ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip --pkg-config=pkg-config)
+    fi
     # shellcheck disable=SC2086
     (cd "$ffmpeg" && PKG_CONFIG_PATH="$stub/pkgconfig" PKG_CONFIG_LIBDIR="$stub/pkgconfig" \
         python3 "$scripts/build_ffmpeg.py" $platform --branding Chrome -- \
-        "--extra-cflags=-I$stub/include" "${FLAGS[@]}" "--extra-ldflags=$libpath")
+        "--extra-cflags=-I$stub/include" "${FLAGS[@]}" "--extra-ldflags=$libpath" "${tools[@]}")
 done
 
-# Only over every system's builds: a list of two would leave Windows without sources.
+# The shared source list needs every desktop build. The Linux arm64 list is
+# generated from its own build.
 regenerate=1
-(( windows_sdk || windows_built )) || regenerate=0
+(( linux_arm64 || windows_sdk || windows_built )) || regenerate=0
+if (( linux_arm64 )); then
+    [[ -f "$ffmpeg/build.arm64.linux/Chrome/THIS_BUILD_WORKED" ]] \
+        || die "no Linux arm64 FFmpeg build to generate from"
+fi
 log "finding the sources of what was built"
 # The copy is laid out as in Chromium's tree, src/third_party/ffmpeg, beside
 # the license checker the script runs.
@@ -195,7 +219,7 @@ final="$out"
 out="$work/out"
 log "writing $final"
 mkdir -p "$out"
-cp -a "$final/ffmpeg_generated.gni" "$out/" 2>/dev/null || true
+cp -a "$final/$gni_name" "$out/" 2>/dev/null || true
 for platform in "${PLATFORMS[@]}"; do
     read -r os arch <<< "$platform"
     # What copy_config.sh copies for Chromium's configurations.
@@ -211,20 +235,23 @@ for platform in "${PLATFORMS[@]}"; do
         # The configure line names the checkout, and the Windows SDK's place on
         # this machine; neither belongs in the repository.
         sed -E -e "s|$ZEBKIT_ROOT/||g" -e "s#(/winsysroot:?)[^ ']*#\1#g" "$from/$file" > "$to/$file"
+        if (( linux_arm64 )); then
+            sed -i -E 's/[[:blank:]]+$//' "$to/$file"
+        fi
     done
 done
 if (( regenerate )); then
-cp "$copy/ffmpeg_generated.gni" "$out/ffmpeg_generated.gni"
+cp "$copy/ffmpeg_generated.gni" "$out/$gni_name"
 # Files generate_gn.py made for sources whose objects would share a name.
 (cd "$copy" && find . -name 'autorename_*' -newer "$work/builds" -type f) | while read -r file; do
     mkdir -p "$out/autorename/$(dirname "$file")"
     cp "$copy/$file" "$out/autorename/$file"
 done
 # The list names them as FFmpeg's own; they are zebkit's.
-python3 -I - "$out" <<'PY'
+python3 -I - "$out" "$gni_name" <<'PY'
 import pathlib, sys
 out = pathlib.Path(sys.argv[1])
-gni = out / "ffmpeg_generated.gni"
+gni = out / sys.argv[2]
 text = gni.read_text()
 for path in sorted((out / "autorename").rglob("autorename_*")):
     relative = path.relative_to(out / "autorename").as_posix()
@@ -242,20 +269,25 @@ ffmpeg_c_sources += [ "libavformat/sdp.c" ]
 """
 gni.write_text(text)
 PY
+if (( linux_arm64 )); then
+    gn format "$out/$gni_name"
+fi
 else
     # The list as it is.
-    rm -f "$out/ffmpeg_generated.gni"
+    rm -f "$out/$gni_name"
 fi
-python3 -I - "$out" "$final" "$regenerate" <<'PY'
+python3 -I - "$out" "$final" "$regenerate" "$gni_name" <<'PY'
 import pathlib, shutil, sys
 new, old = map(pathlib.Path, sys.argv[1:3])
 names = {p.relative_to(new) for p in new.rglob("*") if p.is_file()}
-# A list made anew names every renamed file there is: those it no longer
-# names go.
-if sys.argv[3] == "1" and (old / "autorename").is_dir():
+# The desktop and Linux arm64 lists share renamed sources. Keep any
+# wrapper still referenced by a list we did not regenerate.
+if sys.argv[3] == "1":
+    other = [p.read_text() for p in old.glob("ffmpeg_*.gni") if p.name != sys.argv[4]]
     for path in sorted((old / "autorename").rglob("*")):
-        if path.is_file() and path.relative_to(old) not in names:
-            print("removing", path.relative_to(old))
+        name = path.relative_to(old)
+        if path.is_file() and name not in names and not any(f'"//zebkit/ffmpeg/{name}"' in gni for gni in other):
+            print("removing", name)
             path.unlink()
 # A renamed file's first line is the time it was generated.
 def text(path):
