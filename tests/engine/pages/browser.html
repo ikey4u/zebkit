@@ -16,6 +16,43 @@ setTimeout(async () => {
   Error.prepareStackTrace = previous;
   results.chrome = typeof window.chrome === "object" && typeof chrome.loadTimes === "function" &&
       typeof chrome.csi === "function";
+  // Optional web-page chrome.runtime surface (only present when opted in).
+  const rt = chrome.runtime;
+  results.runtime = {present: typeof rt === "object" && rt !== null};
+  if (results.runtime.present) {
+    Object.assign(results.runtime, {
+      id: rt.id,
+      lastErrorBefore: rt.lastError,
+      connectNative: typeof rt.connect === "function" && Function.prototype.toString.call(rt.connect).includes("[native code]"),
+      sendMessageNative: typeof rt.sendMessage === "function" && Function.prototype.toString.call(rt.sendMessage).includes("[native code]"),
+      platformOs: rt.PlatformOs,
+      platformArch: rt.PlatformArch,
+      onInstalledReason: rt.OnInstalledReason,
+      badCalls: [
+        () => rt.connect(),
+        () => rt.connect(123),
+        () => rt.sendMessage(),
+        () => rt.sendMessage(123, {}),
+      ].map(call => { try { call(); return false; } catch (error) { return error instanceof TypeError; } }),
+    });
+    let rtSync = true;
+    results.runtime.sendMessageCallback = await new Promise(resolve => {
+      rt.sendMessage("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {ping: 1}, () => {
+        resolve({async: !rtSync, lastError: rt.lastError?.message || null});
+      });
+      rtSync = false;
+    });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    results.runtime.lastErrorAfter = rt.lastError;
+    results.runtime.sendMessagePromiseError = await rt.sendMessage("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {ping: 1})
+        .then(() => null, error => error?.message || String(error));
+    const port = rt.connect("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", {name: "probe"});
+    results.runtime.portName = port.name;
+    results.runtime.portDisconnected = await new Promise(resolve => {
+      port.onDisconnect.addListener(p => resolve({same: p === port, lastError: rt.lastError?.message || null}));
+      setTimeout(() => resolve(null), 1000);
+    });
+  }
   // Legacy hosted-app queries must work without an extension runtime.
   const app = chrome.app;
   results.app = {
@@ -67,6 +104,18 @@ setTimeout(async () => {
   results.userAgent = navigator.userAgent;
   results.languages = navigator.languages;
   results.userAgentData = navigator.userAgentData?.toJSON();
+  results.userAgentHighEntropy = navigator.userAgentData
+      ? await navigator.userAgentData.getHighEntropyValues(["fullVersionList"])
+      : null;
+  const webglCanvas = document.createElement("canvas");
+  const webgl = webglCanvas.getContext("webgl");
+  const webgl2 = document.createElement("canvas").getContext("webgl2");
+  const dbg = webgl?.getExtension("WEBGL_debug_renderer_info");
+  results.webgl = {
+    webgl: !!webgl,
+    webgl2: !!webgl2,
+    renderer: dbg ? webgl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+  };
   try {
     results.headers = await fetch('/__zebkit_headers__').then(response => response.json());
   } catch (error) {

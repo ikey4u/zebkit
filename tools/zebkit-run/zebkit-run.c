@@ -110,6 +110,41 @@ static const char *const playwright_headless_switches[] = {
 
 #define COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
 
+static int ignore_playwright_switch(const char *flag, int ignore_all,
+                                    const char *ignore_list) {
+    if (ignore_all)
+        return 1;
+    if (!ignore_list || !*ignore_list)
+        return 0;
+    const char *flag_name = flag;
+    if (flag_name[0] == '-' && flag_name[1] == '-')
+        flag_name += 2;
+    else if (flag_name[0] == '-')
+        flag_name += 1;
+    const char *flag_eq = strchr(flag_name, '=');
+    size_t flag_name_len = flag_eq ? (size_t)(flag_eq - flag_name) : strlen(flag_name);
+    const char *p = ignore_list;
+    while (*p) {
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        const char *item = p;
+        while (len > 0 && (*item == ' ' || *item == '\t')) { ++item; --len; }
+        while (len > 0 && (item[len - 1] == ' ' || item[len - 1] == '\t')) { --len; }
+        if (len >= 2 && item[0] == '-' && item[1] == '-') { item += 2; len -= 2; }
+        else if (len >= 1 && item[0] == '-') { item += 1; len -= 1; }
+        if (len > 0) {
+            if ((len == strlen(flag_name) && strncmp(item, flag_name, len) == 0) ||
+                (!memchr(item, '=', len) && len == flag_name_len &&
+                 strncmp(item, flag_name, len) == 0))
+                return 1;
+        }
+        if (!comma)
+            break;
+        p = comma + 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
 #if defined(_WIN32) && defined(ZEBKIT_WIN_SANDBOX)
     int child_code;
@@ -119,35 +154,58 @@ int main(int argc, char **argv) {
     /* Every argument may be a URL: as many places as arguments. */
     char **found = malloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
     int headless = 0;
+    int after_separator = 0;
+    int ignore_all_defaults = 0;
+    const char *ignore_defaults_list = NULL;
     if (!found) {
         fprintf(stderr, "zebkit-run: out of memory\n");
         return 1;
     }
     urls = found;
     for (int i = 1; i < argc; ++i) {
-        if (strncmp(argv[i], "--playwright-port=", 18) == 0)
+        if (after_separator) {
+            found[url_count++] = argv[i];
+            continue;
+        }
+        if (strcmp(argv[i], "--") == 0)
+            after_separator = 1;
+        else if (strncmp(argv[i], "--playwright-port=", 18) == 0)
             playwright_port = atoi(argv[i] + 18);
         else if (strcmp(argv[i], "--headless") == 0 || strncmp(argv[i], "--headless=", 11) == 0)
             headless = 1;
         else if (strcmp(argv[i], "--no-startup-window") == 0)
             no_startup_window = 1;
-        else if (strncmp(argv[i], "--", 2) != 0)
+        else if (strcmp(argv[i], "--zebkit-ignore-default-args") == 0)
+            ignore_all_defaults = 1;
+        else if (strncmp(argv[i], "--zebkit-ignore-default-args=", 29) == 0)
+            ignore_defaults_list = argv[i] + 29;
+        else if (argv[i][0] != '-')
             found[url_count++] = argv[i];
     }
     if (playwright_port < 0) {
         /* Served over a pipe, the client launched it: its Browser.close ends it. */
         int pipe = 0;
-        for (int i = 1; i < argc; ++i)
+        for (int i = 1; i < argc; ++i) {
+            if (strcmp(argv[i], "--") == 0)
+                break;
             pipe |= strcmp(argv[i], "--remote-debugging-pipe") == 0;
+        }
         if (!pipe)
             return zebkit_main(argc, argv, ready, NULL);
         char **with = malloc(sizeof(char *) * (size_t)(argc + 2));
         if (!with)
             return 1;
         int count = 0;
-        for (int i = 0; i < argc; ++i)
+        int inserted = 0;
+        for (int i = 0; i < argc; ++i) {
+            if (!inserted && i > 0 && strcmp(argv[i], "--") == 0) {
+                with[count++] = "--zebkit-quit-on-browser-close";
+                inserted = 1;
+            }
             with[count++] = argv[i];
-        with[count++] = "--zebkit-quit-on-browser-close";
+        }
+        if (!inserted)
+            with[count++] = "--zebkit-quit-on-browser-close";
         with[count] = NULL;
         return zebkit_main(count, with, ready, NULL);
     }
@@ -158,10 +216,16 @@ int main(int argc, char **argv) {
         return 1;
     int count = 0;
     with[count++] = argv[0];
-    for (int i = 0; i < COUNT(playwright_switches); ++i)
-        with[count++] = (char *)playwright_switches[i];
-    for (int i = 0; headless && i < COUNT(playwright_headless_switches); ++i)
-        with[count++] = (char *)playwright_headless_switches[i];
+    for (int i = 0; i < COUNT(playwright_switches); ++i) {
+        if (!ignore_playwright_switch(playwright_switches[i], ignore_all_defaults,
+                                      ignore_defaults_list))
+            with[count++] = (char *)playwright_switches[i];
+    }
+    for (int i = 0; headless && i < COUNT(playwright_headless_switches); ++i) {
+        if (!ignore_playwright_switch(playwright_headless_switches[i], ignore_all_defaults,
+                                      ignore_defaults_list))
+            with[count++] = (char *)playwright_headless_switches[i];
+    }
     for (int i = 1; i < argc; ++i)
         with[count++] = argv[i];
     with[count] = NULL;

@@ -208,6 +208,8 @@ bool HasSwitch(int argc, char** argv, const char* name) {
   const size_t length = strlen(name);
   for (int i = 1; i < argc; ++i) {
     const char* arg = argv[i];
+    if (strcmp(arg, "--") == 0)
+      break;
     if (arg[0] != '-' || arg[1] != '-')
       continue;
     if (strncmp(arg + 2, name, length) == 0 &&
@@ -218,33 +220,92 @@ bool HasSwitch(int argc, char** argv, const char* name) {
   return false;
 }
 
-// The value of --name=value, or "" when it is not given.
-std::string SwitchValue(int argc, char** argv, const char* name) {
-  const size_t length = strlen(name);
-  for (int i = 1; i < argc; ++i) {
-    const char* arg = argv[i];
-    if (arg[0] == '-' && arg[1] == '-' && strncmp(arg + 2, name, length) == 0 &&
-        arg[2 + length] == '=') {
-      return arg + 3 + length;
+bool HasSwitch(const std::vector<std::string>& args, std::string_view name) {
+  for (size_t i = 1; i < args.size(); ++i) {
+    const std::string& arg = args[i];
+    if (arg == "--")
+      break;
+    if (!arg.starts_with("--"))
+      continue;
+    std::string_view rest = std::string_view(arg).substr(2);
+    if (rest == name ||
+        (rest.size() > name.size() && rest.starts_with(name) &&
+         rest[name.size()] == '=')) {
+      return true;
     }
   }
-  return "";
+  return false;
 }
 
-// The arguments Chromium sees: the application's, and what the engine
-// needs that the application did not say.
-std::vector<std::string> EngineArguments(int argc, char** argv) {
+// The last value of --name=value, or "" when it is not given.
+std::string SwitchValue(const std::vector<std::string>& args,
+                        std::string_view name) {
+  std::string result;
+  for (size_t i = 1; i < args.size(); ++i) {
+    const std::string& arg = args[i];
+    if (arg == "--")
+      break;
+    if (!arg.starts_with("--"))
+      continue;
+    std::string_view rest = std::string_view(arg).substr(2);
+    if (rest.size() > name.size() && rest.starts_with(name) &&
+        rest[name.size()] == '=') {
+      result = std::string(rest.substr(name.size() + 1));
+    }
+  }
+  return result;
+}
+
+// The arguments Chromium sees: the application's, any extra arguments from
+// ZEBKIT_ARGS, and what the engine needs that the application did not say
+// (respecting ignoreDefaultArgs / --zebkit-ignore-default-args).
+std::vector<std::string> EngineArguments(
+    int argc, char** argv,
+    const DefaultArgsPolicy& initial_policy = DefaultArgsPolicy{}) {
   std::vector<std::string> args;
-  for (int i = 0; i < argc; ++i)
-    args.emplace_back(argv[i]);
+  std::vector<std::string> positional;
+  for (int i = 0; i < argc; ++i) {
+    if (i > 0 && (!positional.empty() || strcmp(argv[i], "--") == 0))
+      positional.emplace_back(argv[i]);
+    else
+      args.emplace_back(argv[i]);
+  }
   if (args.empty())
     args.push_back("zebkit");
+
+  if (!HasSwitch(args, "zebkit-ignore-env-args")) {
+    if (const char* env_args = getenv("ZEBKIT_ARGS"); env_args && *env_args) {
+      std::vector<std::string> extra;
+      std::string parse_error;
+      if (!ParseLaunchArgs(env_args, &extra, &parse_error)) {
+        fprintf(stderr, "zebkit: ignoring invalid ZEBKIT_ARGS: %s\n",
+                parse_error.c_str());
+      } else {
+        bool seen_sep = false;
+        for (std::string& token : extra) {
+          if (seen_sep || token == "--") {
+            seen_sep = true;
+            positional.push_back(std::move(token));
+          } else {
+            args.push_back(std::move(token));
+          }
+        }
+      }
+    }
+  }
+
+  DefaultArgsPolicy policy = initial_policy;
+  CollectIgnoreDefaultArgsSwitches(args, &policy);
+
   const base::FilePath library = LibraryDirectory();
-  if (!HasSwitch(argc, argv, switches::kBrowserSubprocessPath)) {
+  if (!HasSwitch(args, switches::kBrowserSubprocessPath) &&
+      !policy.Ignores(switches::kBrowserSubprocessPath, "",
+                      /*optional_default=*/false)) {
     args.push_back(std::string("--") + switches::kBrowserSubprocessPath + "=" +
                    PathToUTF8(HelperPath(library)));
   }
-  if (!HasSwitch(argc, argv, kUserDataDirSwitch)) {
+  if (!HasSwitch(args, kUserDataDirSwitch) &&
+      !policy.Ignores(kUserDataDirSwitch, "", /*optional_default=*/false)) {
     std::string config;
 #if BUILDFLAG(IS_MAC)
     if (const char* home = getenv("HOME"); home && *home)
@@ -269,11 +330,13 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
     }
   }
 #if BUILDFLAG(IS_OZONE)
-  if (!HasSwitch(argc, argv, switches::kOzonePlatform)) {
+  if (!HasSwitch(args, switches::kOzonePlatform) &&
+      !policy.Ignores(switches::kOzonePlatform, "headless",
+                      /*optional_default=*/false)) {
     const char* wayland = getenv("WAYLAND_DISPLAY");
     const char* x11 = getenv("DISPLAY");
     const bool display = (wayland && *wayland) || (x11 && *x11);
-    if (!display || HasSwitch(argc, argv, switches::kHeadless))
+    if (!display || HasSwitch(args, switches::kHeadless))
       args.push_back(std::string("--") + switches::kOzonePlatform + "=headless");
   }
   // Ozone's headless screen is 1 by 1 pixel, which no person's screen is:
@@ -283,14 +346,12 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
   // since its headless views are shown to people. --ozone-override-screen-size
   // and --screen-info still decide.
   const bool headless_ozone =
-      SwitchValue(argc, argv, switches::kOzonePlatform) == "headless" ||
-      std::find(args.begin(), args.end(),
-                std::string("--") + switches::kOzonePlatform + "=headless") !=
-          args.end();
+      SwitchValue(args, switches::kOzonePlatform) == "headless";
   if (headless_ozone &&
-      !HasSwitch(argc, argv, switches::kOzoneOverrideScreenSize) &&
-      !HasSwitch(argc, argv, "screen-info")) {
-    std::string size = SwitchValue(argc, argv, "window-size");
+      !HasSwitch(args, switches::kOzoneOverrideScreenSize) &&
+      !HasSwitch(args, "screen-info") &&
+      !policy.Ignores(switches::kOzoneOverrideScreenSize)) {
+    std::string size = SwitchValue(args, "window-size");
     if (size.empty())
       size = "1920,1080";
     args.push_back(std::string("--") + switches::kOzoneOverrideScreenSize +
@@ -299,9 +360,10 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
 #endif
   // The log goes to stderr, not to a file beside the executable, which for
   // the engine is in its package, perhaps read-only or shared.
-  if (!HasSwitch(argc, argv, switches::kEnableLogging) &&
-      !HasSwitch(argc, argv, switches::kLogFile) &&
-      !HasSwitch(argc, argv, "disable-logging")) {
+  if (!HasSwitch(args, switches::kEnableLogging) &&
+      !HasSwitch(args, switches::kLogFile) &&
+      !HasSwitch(args, "disable-logging") &&
+      !policy.Ignores(switches::kEnableLogging, "stderr")) {
     args.push_back(std::string("--") + switches::kEnableLogging + "=stderr");
   }
   // Features a browser wants and an application showing its pages does not,
@@ -318,10 +380,14 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
   // application that answers its dialogs (docs/HOOKS.md).
   // Both are added to any --disable-features given.
   std::vector<std::string> disabled;
-  if (!HasSwitch(argc, argv, "zebkit-spare-renderer"))
+  if (!HasSwitch(args, "zebkit-spare-renderer") &&
+      !policy.IgnoresDisabledFeature("SpareRendererForSitePerProcess")) {
     disabled.push_back("SpareRendererForSitePerProcess");
-  if (!HasSwitch(argc, argv, "zebkit-fedcm"))
+  }
+  if (!HasSwitch(args, "zebkit-fedcm") &&
+      !policy.IgnoresDisabledFeature("FedCm")) {
     disabled.push_back("FedCm");
+  }
   for (const std::string& feature : disabled) {
     const std::string prefix = "--disable-features=";
     auto given = std::find_if(args.begin(), args.end(), [&](const std::string& arg) {
@@ -332,6 +398,7 @@ std::vector<std::string> EngineArguments(int argc, char** argv) {
     else
       *given += "," + feature;
   }
+  args.insert(args.end(), positional.begin(), positional.end());
   return args;
 }
 
@@ -801,7 +868,8 @@ void BrowserClient::AppendExtraCommandLineSwitches(
     base::CommandLine* command_line,
     int child_process_id) {
   const auto& process = *base::CommandLine::ForCurrentProcess();
-  for (const char* flag : {"enable-logging", "disable-logging", "log-file", "log-level"}) {
+  for (const char* flag : {"enable-logging", "disable-logging", "log-file", "log-level",
+                           "zebkit-chrome-runtime"}) {
 #if BUILDFLAG(IS_WIN)
     // Chromium gives a child the open log by handle and refuses to start one
     // that has been given these (child_process_launcher_helper_win.cc).
@@ -1741,13 +1809,20 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   zebkit::PrefetchEngineFiles(argc, argv);
 #endif
   bool application_integration = false;
+  zebkit::DefaultArgsPolicy default_args;
   std::string problem;
-  if (!zebkit::ApplyStartupSettings(settings_json, &input, &application_integration, &problem))
+  if (!zebkit::ApplyStartupSettings(settings_json, &input,
+                                    &application_integration, &default_args,
+                                    &problem)) {
     return fail(problem);
+  }
+  zebkit::CollectIgnoreDefaultArgsSwitches(input, &default_args);
   // Chromium already exposes switches for these two process-wide behaviors.
   // The rest is controlled by ContentMainParams::preserve_process_state.
-  input.emplace_back("--disable-main-thread-name-override");
-  input.emplace_back("--disable-in-process-stack-traces");
+  if (!default_args.Ignores("disable-main-thread-name-override"))
+    input.emplace_back("--disable-main-thread-name-override");
+  if (!default_args.Ignores("disable-in-process-stack-traces"))
+    input.emplace_back("--disable-in-process-stack-traces");
 #if BUILDFLAG(IS_POSIX)
   // Chromium ignores SIGPIPE in its own signal setup, which an embedded engine
   // skips; its raw writes (--remote-debugging-pipe to a client that has gone)
@@ -1764,7 +1839,8 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   zebkit::SetUpBundle(zebkit::LibraryDirectory());
 #endif
   auto engine = std::make_unique<EmbeddedEngine>();
-  engine->args = zebkit::EngineArguments(static_cast<int>(input.size()), input_argv.data());
+  engine->args = zebkit::EngineArguments(static_cast<int>(input.size()),
+                                         input_argv.data(), default_args);
   engine->args.insert(engine->args.end(), positional.begin(), positional.end());
   if (!zebkit::PrepareUserDataDirectory(&engine->args, &problem))
     return fail(problem);

@@ -21,6 +21,7 @@
 #include "base/task/sequenced_task_runner.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
+#include "base/version_info/version_info.h"
 #include "build/build_config.h"
 #include "components/custom_handlers/protocol_handler_registry.h"
 #include "components/custom_handlers/protocol_handler_throttle.h"
@@ -72,6 +73,8 @@
 #include "zebkit/engine/share.h"
 #include "zebkit/engine/protocol_handlers.h"
 #include "zebkit/engine/speech_delegate.h"
+#include "net/http/http_util.h"
+#include "zebkit/engine/startup_settings.h"
 #include "zebkit/engine/view.h"
 #include "zebkit/engine/window.h"
 
@@ -332,7 +335,35 @@ std::optional<base::FilePath> BrowserClient::GetLocalTracesDirectory() {
 }
 
 blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
-  return embedder_support::GetUserAgentMetadata();
+  blink::UserAgentMetadata metadata = embedder_support::GetUserAgentMetadata();
+  const base::CommandLine& command_line =
+      *base::CommandLine::ForCurrentProcess();
+  // Default is Chromium's own metadata. Embedders may opt into a custom brand
+  // or metadata via --zebkit-ua-brand / --zebkit-ua-metadata (or startup
+  // settings userAgentMetadata).
+  if (command_line.HasSwitch("zebkit-ua-brand")) {
+    const std::string brand = command_line.GetSwitchValueASCII("zebkit-ua-brand");
+    int major_version = 0;
+    if (!brand.empty() && net::HttpUtil::IsValidHeaderValue(brand) &&
+        base::StringToInt(version_info::GetMajorVersionNumber(),
+                          &major_version)) {
+      metadata.brand_version_list =
+          embedder_support::GenerateBrandVersionList(
+              major_version, brand, version_info::GetMajorVersionNumber(),
+              blink::UserAgentBrandVersionType::kMajorVersion);
+      metadata.brand_full_version_list =
+          embedder_support::GenerateBrandVersionList(
+              major_version, brand,
+              std::string(version_info::GetVersionNumber()),
+              blink::UserAgentBrandVersionType::kFullVersion);
+    }
+  }
+  if (command_line.HasSwitch("zebkit-ua-metadata")) {
+    const std::string json =
+        command_line.GetSwitchValueASCII("zebkit-ua-metadata");
+    ApplyUserAgentMetadataJson(json, &metadata, nullptr);
+  }
+  return metadata;
 }
 
 void BrowserClient::OnNetworkServiceCreated(network::mojom::NetworkService* network_service) {

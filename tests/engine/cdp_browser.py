@@ -98,6 +98,9 @@ def main():
 
         check(watched.get("chrome") is True, "window.chrome with loadTimes() and csi()", watched.get("chrome"))
         for label, sample in (("alone", alone), ("watched", watched)):
+            rt = sample.get("runtime") or {}
+            check(rt.get("present") is False,
+                  f"window.chrome.runtime is absent by default ({label})", rt)
             app = sample.get("app") or {}
             check(app.get("installed") is False and app.get("queriedInstalled") is False
                   and app.get("details") is None and app.get("running") == "cannot_run",
@@ -120,6 +123,8 @@ def main():
         brands = hints.get("brands", [])
         check(any(brand.get("brand") == "Chromium" and brand.get("version") == major for brand in brands),
               "client hints name Chromium of the same version", brands)
+        check(not any(brand.get("brand") == "Google Chrome" for brand in brands),
+              "default client hints do not hardcode Google Chrome", brands)
         platform = {"darwin": "macOS", "linux": "Linux", "win32": "Windows"}.get(sys.platform)
         check(platform is not None and hints.get("platform") == platform,
               "client hints name the actual desktop platform", hints.get("platform"))
@@ -128,6 +133,8 @@ def main():
         headers = {name.lower(): value for name, value in watched.get("headers", {}).items()}
         check(f'"Chromium";v="{major}"' in headers.get("sec-ch-ua", ""),
               "requests send Chromium client hints", headers.get("sec-ch-ua"))
+        check('"Google Chrome"' not in headers.get("sec-ch-ua", ""),
+              "default Sec-CH-UA does not hardcode Google Chrome", headers.get("sec-ch-ua"))
         check(headers.get("sec-ch-ua-platform") == f'"{hints.get("platform")}"',
               "HTTP and JavaScript agree on the platform", headers.get("sec-ch-ua-platform"))
         languages = watched.get("languages") or []
@@ -145,6 +152,52 @@ def main():
         # and the WebDriver standard has a browser under automation say so.
         check(watched.get("webdriver") is True, "navigator.webdriver as Chrome sets it with port 0",
               watched.get("webdriver"))
+
+        # Opt-in embedder customization interfaces (--zebkit-chrome-runtime, --zebkit-ua-brand).
+        custom_switches = [s + "-custom" if "user-data-dir" in s else s for s in switches]
+        custom_engine = launch_engine([run, *custom_switches, "--zebkit-chrome-runtime", "--zebkit-ua-brand=CustomBrand"])
+        try:
+            custom_url = custom_engine.url
+            check(custom_url is not None, "opt-in customized engine serves CDP", custom_url)
+            if custom_url:
+                custom_cdp = Cdp(custom_url)
+                custom_target = custom_cdp.call("Target.createTarget", {"url": "about:blank"})["targetId"]
+                custom_session = custom_cdp.call("Target.attachToTarget", {"targetId": custom_target, "flatten": True})["sessionId"]
+                custom_cdp.call("Page.enable", session=custom_session)
+                custom_cdp.call("Page.navigate", {"url": f"{base}/browser.html"}, session=custom_session)
+                custom = None
+                end = time.time() + 15
+                while time.time() < end and not (custom or {}).get("done"):
+                    time.sleep(0.01)
+                    custom = custom_cdp.call("Runtime.evaluate", {"expression": "window.results", "returnByValue": True},
+                                             session=custom_session).get("result", {}).get("value")
+                custom = custom or {}
+                rt = custom.get("runtime") or {}
+                check(rt.get("present") is True and rt.get("id") is None and rt.get("lastErrorBefore") is None
+                      and rt.get("lastErrorAfter") is None,
+                      "opt-in window.chrome.runtime web-page surface", rt)
+                check(rt.get("connectNative") is True and rt.get("sendMessageNative") is True,
+                      "opt-in chrome.runtime methods are native functions", rt)
+                check(rt.get("badCalls") == [True, True, True, True],
+                      "opt-in chrome.runtime rejects missing/non-string extension IDs", rt.get("badCalls"))
+                check(rt.get("sendMessageCallback") == {"async": True, "lastError": "Could not establish connection. Receiving end does not exist."},
+                      "opt-in chrome.runtime.sendMessage callback reports no receiver asynchronously", rt.get("sendMessageCallback"))
+                check(rt.get("sendMessagePromiseError") == "Could not establish connection. Receiving end does not exist.",
+                      "opt-in chrome.runtime.sendMessage without callback rejects with no receiver", rt.get("sendMessagePromiseError"))
+                check(rt.get("portName") == "probe" and rt.get("portDisconnected") == {"same": True, "lastError": "Could not establish connection. Receiving end does not exist."},
+                      "opt-in chrome.runtime.connect returns a port that disconnects asynchronously", rt.get("portDisconnected"))
+                custom_brands = (custom.get("userAgentData") or {}).get("brands", [])
+                check(any(b.get("brand") == "CustomBrand" and b.get("version") == major for b in custom_brands),
+                      "opt-in --zebkit-ua-brand adds embedder brand to userAgentData", custom_brands)
+                custom_full = (custom.get("userAgentHighEntropy") or {}).get("fullVersionList", [])
+                check(any(b.get("brand") == "CustomBrand" and b.get("version", "").startswith(f"{major}.") for b in custom_full),
+                      "opt-in --zebkit-ua-brand adds embedder brand to fullVersionList", custom_full)
+                custom_headers = {k.lower(): v for k, v in (custom.get("headers") or {}).items()}
+                check(f'"CustomBrand";v="{major}"' in custom_headers.get("sec-ch-ua", ""),
+                      "opt-in --zebkit-ua-brand sends embedder brand in Sec-CH-UA", custom_headers.get("sec-ch-ua"))
+                custom_cdp.close()
+        finally:
+            custom_engine.stop(bool(failures))
     finally:
         engine.stop(bool(failures))
     return finish()

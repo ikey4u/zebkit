@@ -61,9 +61,12 @@ def main():
         agent = "Zebkit configured host"
         config = {
             "profileDirectory": str(profile), "proxy": f"http://127.0.0.1:{server.server_port}",
-            "userAgent": agent, "headless": True, "sandbox": False, "gpu": "disabled",
+            "userAgent": agent, "userAgentMetadata": {"brand": "ZebkitHost"},
+            "headless": True, "sandbox": False, "gpu": "disabled",
             "logging": logging, "cookies": {"storage": "file", "keyDirectory": str(keys)},
-            "applicationIntegration": False,
+            "applicationIntegration": False, "chromeRuntime": True,
+            "args": ["--js-flags=--expose-gc"],
+            "ignoreDefaultArgs": ["--disable-features=FedCm"],
         }
         if not check(zebkit.init([sys.argv[0], "--no-proxy-server", "--user-agent=argv-agent",
                                   f"--user-data-dir={root / 'unused-profile'}"], settings=config) == 0,
@@ -79,15 +82,15 @@ def main():
             if url != "http://zebkit-startup.invalid/page":
                 return
             if event == zebkit.LOAD_FINISHED:
-                view.evaluate("[navigator.userAgent, document.title]", evaluated)
+                view.evaluate("[navigator.userAgent, document.title, typeof gc, typeof chrome.runtime.connect]", evaluated)
             elif event == zebkit.LOAD_FAILED:
                 state.update(value=False, error="proxy navigation failed")
 
         view.on_load(loaded)
         view.load("http://zebkit-startup.invalid/page")
         wait(lambda: state["value"] is not None, 15)
-        check(state == {"value": [agent, "configured proxy"], "error": None},
-              "the page through the configured proxy, with the configured user agent", state)
+        check(state == {"value": [agent, "configured proxy", "function", "function"], "error": None},
+              "the page through the configured proxy, with the configured user agent, custom args and chromeRuntime", state)
         check(("http://zebkit-startup.invalid/page", agent) in requests, "the proxy saw the user agent", requests)
         check(profile.is_dir() and keys.is_dir() and any(keys.iterdir()), "the profile and the cookies' key directory")
         check(not (root / "unused-profile").exists(), "the settings win over the matching switches")

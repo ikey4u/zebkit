@@ -298,6 +298,8 @@ fn parse(args: &[String], bounds: &mut Bounds) -> Options {
             "log-net-log", "ssl-key-log-file", "log-file", "disk-cache-dir",
             // Code the engine would load or programs it would start.
             "load-extension", "disable-extensions-except", "renderer-cmd-prefix", "utility-cmd-prefix", "gpu-launcher", "zygote-cmd-prefix", "browser-subprocess-path",
+            // Startup-argument overrides that could bypass zebkit-mcp's own flags.
+            "zebkit-ignore-default-args", "zebkit-ignore-env-args",
         ];
         let name = switch.trim_start_matches('-').to_ascii_lowercase();
         if !switch.starts_with('-') || refused.iter().any(|refused| name.starts_with(refused)) {
@@ -467,6 +469,8 @@ fn main() {
     let profile = options.profile.clone().unwrap_or_else(|| temporary.join("profile").display().to_string());
 
     let mut engine_args = vec!["zebkit-mcp".to_string(), format!("--user-data-dir={profile}"), format!("--host-resolver-rules={rules}")];
+    // Bounds are set explicitly on the command line: never pull extra switches from ZEBKIT_ARGS.
+    engine_args.push("--zebkit-ignore-env-args".to_string());
     // WebRTC's own sockets do not go through what the bounds watch.
     engine_args.push("--force-webrtc-ip-handling-policy=disable_non_proxied_udp".to_string());
     // As Playwright launches Chromium: a page restored whole from the back-forward

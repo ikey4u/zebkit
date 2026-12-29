@@ -121,11 +121,25 @@ Python accepts `init(argv, settings={...})`; Rust provides
 | `profileDirectory` | Absolute profile path |
 | `proxy` | Chromium proxy-server syntax, for example `http://127.0.0.1:8080` |
 | `userAgent` | User agent string |
+| `userAgentMetadata` | Optional object to customize engine-wide Client Hints (`brand`, `brands`, `fullVersionList`, `fullVersion`, `platform`, `platformVersion`, `architecture`, `model`, `mobile`, `bitness`, `wow64`, `formFactors`); omitted uses Chromium's default metadata |
 | `headless`, `sandbox` | Boolean |
 | `gpu` | `auto`, `disabled`, `software` |
 | `logging` | Object: `destination` (`stderr`, `file`, `none`), `path` (required absolute path for `file`), optional `level` (integer 0–3) |
 | `cookies` | Object: `storage` (`os`, `file`), optional absolute `keyDirectory` for file storage, `thirdParty` boolean |
 | `applicationIntegration` | Boolean: opt into zebkit's macOS delegate, menu and Dock policy |
+| `appearance` | Object: `follow` boolean (pages follow system colour scheme and contrast) |
+| `chromeRuntime` | Boolean (default `false`): opt into exposing the minimal web-page `window.chrome.runtime` surface |
+| `args` | Array of non-empty strings: arbitrary Chromium launch arguments applied after structured settings |
+| `ignoreDefaultArgs` | Boolean (`true` skips optional engine-injected defaults) or array of switch names/flags to suppress |
+
+Any launch path (`zebkit_main()`, `zebkit_init()`, `zebkit_init_with_settings()`,
+`zebkit-run`, `zebkit-js`) also honours `--zebkit-ignore-default-args` (all
+optional defaults, or `=flag1,flag2`), `--zebkit-ua-brand=<Brand>`,
+`--zebkit-ua-metadata=<JSON>`, `--zebkit-chrome-runtime`, and the `ZEBKIT_ARGS`
+environment variable (either a JSON array of strings or shell-quoted
+whitespace-separated tokens; disabled when `--zebkit-ignore-env-args` is
+present, as in `zebkit-mcp`). All optional compatibility customizations stay off
+by default so embedders decide what to expose.
 
 The embedded entry skips Chromium's process-wide signal-handler, locale,
 thread-name, process-title, crash-handler and environment setup. DBus session
@@ -171,12 +185,17 @@ int main(int argc, char **argv) {
   `Chrome/157.0.0.0`, not `HeadlessChrome`, since headless views are shown
   to people and sites take HeadlessChrome for a bot.
   `--zebkit-headless-user-agent` gives Chrome's headless string;
-  `--user-agent` replaces it.
+  `--user-agent` replaces it. Embedders that want a custom Client Hints brand
+  or metadata engine-wide can opt in via `userAgentMetadata` /
+  `--zebkit-ua-brand` / `--zebkit-ua-metadata` (or per view via
+  `zebkit_view_set_user_agent_override()`).
 - **What sites read to know it is Chrome.** `window.chrome` has
   `chrome.loadTimes()` and `chrome.csi()` from Chrome's renderer, plus the
   legacy `chrome.app` hosted-app queries. Without a hosted-app registry,
   these report `false`, `null`, `cannot_run` and asynchronously
-  `not_installed`; no extension runtime is linked. Popups are blocked as
+  `not_installed`; no extension runtime is linked. `window.chrome.runtime` is
+  not exposed by default; embedders can opt in via `chromeRuntime: true` or
+  `--zebkit-chrome-runtime`. Popups are blocked as
   Chrome blocks them: a page opens a window or a tab only
   while the person clicks or types; `--disable-popup-blocking` lets every
   one open. `--window-size=W,H` is the window's size, as in Chrome. A

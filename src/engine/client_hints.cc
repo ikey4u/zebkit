@@ -71,7 +71,7 @@ class ClientHints : public content::ClientHintsControllerDelegate {
   }
 
   blink::UserAgentMetadata GetUserAgentMetadata() override {
-    return embedder_support::GetUserAgentMetadata();
+    return BrowserClient::Get()->GetUserAgentMetadata();
   }
 
   // A site's Accept-CH, kept for its origin while the engine runs, on secure

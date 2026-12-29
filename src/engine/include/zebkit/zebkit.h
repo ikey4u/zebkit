@@ -102,12 +102,24 @@ ZEBKIT_API int zebkit_init(int argc, char **argv);
 /* init with validated JSON startup settings, applied over corresponding argv
  * switches. Other Chromium switches remain an escape hatch. NULL is {}.
  * profileDirectory (absolute path), proxy (Chrome proxy-server syntax),
- * userAgent (string), headless/sandbox (boolean), gpu (auto/disabled/software),
+ * userAgent (string), userAgentMetadata (object: optional brand, brands,
+ * fullVersionList, fullVersion, platform, platformVersion, architecture,
+ * model, mobile, bitness, wow64, formFactors; default is Chromium's own
+ * metadata), headless/sandbox (boolean), gpu (auto/disabled/software),
  * logging: {destination: stderr/file/none, path: absolute file path, level: 0..3},
  * cookies: {storage: os/file, keyDirectory: absolute path, thirdParty: boolean},
  * applicationIntegration (boolean; opt into zebkit's macOS delegate/menu/Dock),
  * appearance: {follow: boolean}: pages take the system's colour scheme and
- * contrast, and their changes (default false: light, as before).
+ * contrast, and their changes (default false: light, as before),
+ * chromeRuntime (boolean; default false: opt into exposing the minimal
+ * web-page chrome.runtime surface; also available via --zebkit-chrome-runtime),
+ * args (array of non-empty Chromium launch arguments, applied after structured
+ * settings so callers have full control over browser switches),
+ * ignoreDefaultArgs (boolean or array of switch names/flags to suppress from
+ * zebkit's engine-injected defaults; also available on the command line via
+ * --zebkit-ignore-default-args[=flag1,flag2]). Extra launch arguments may also
+ * be supplied via the ZEBKIT_ARGS environment variable (JSON string array or
+ * whitespace-delimited tokens) unless --zebkit-ignore-env-args is given.
  * Unknown keys and malformed values fail before startup or file IO. error,
  * when provided, is NULL on success or a message to free with zebkit_free().
  */
@@ -638,7 +650,8 @@ typedef void (*zebkit_capture_func)(zebkit_view *view, const uint8_t *png, size_
  * WebGL needs a GPU Chromium accepts. Where there is none (a server, a
  * virtual machine, Mesa's llvmpipe, which Chromium blocklists) a page has no
  * WebGL, as in Chrome, and its canvas is blank. Software WebGL is opt-in,
- * with Chromium's switches given to zebkit_init():
+ * either via startup setting gpu: "software" or with Chromium's switches given
+ * to zebkit_init() / args / ZEBKIT_ARGS:
  *
  *     --use-angle=swiftshader --enable-unsafe-swiftshader
  *

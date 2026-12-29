@@ -19,8 +19,8 @@ static int evaluated;
 static char made[PATH_MAX];
 static void result(zebkit_view *view, const char *json, const char *error, void *data) {
     (void)view; (void)data;
-    check(!error && json && strcmp(json, "\"Zebkit Startup Settings\"") == 0,
-          "a page sees the API's user agent", NULL);
+    check(!error && json && strcmp(json, "[\"Zebkit Startup Settings\",\"function\",\"function\"]") == 0,
+          "a page sees the API's user agent, custom args, and opt-in chromeRuntime", json);
     evaluated = 1;
 }
 
@@ -58,7 +58,14 @@ int main(int argc, char **argv) {
         "{\"cookies\":{\"storage\":\"unknown\"}}",
         "{\"cookies\":{\"storage\":\"os\",\"keyDirectory\":\"/tmp/key\"}}",
         "{\"userAgent\":\"bad\\u0000value\"}",
-        "{\"applicationIntegration\":1}", "{\"sandbox\":null}"
+        "{\"applicationIntegration\":1}", "{\"sandbox\":null}",
+        "{\"args\":\"--headless\"}", "{\"args\":[\"\"]}", "{\"args\":[123]}",
+        "{\"args\":[\"bad\\u0000arg\"]}", "{\"ignoreDefaultArgs\":\"--enable-logging\"}",
+        "{\"ignoreDefaultArgs\":[\"\"]}", "{\"ignoreDefaultArgs\":[1]}",
+        "{\"chromeRuntime\":\"yes\"}", "{\"userAgentMetadata\":123}",
+        "{\"userAgentMetadata\":{\"unknown\":true}}",
+        "{\"userAgentMetadata\":{\"brand\":\"\"}}",
+        "{\"userAgentMetadata\":{\"brands\":[{\"brand\":\"Ok\"}]}}"
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
         char *error = NULL;
@@ -99,9 +106,12 @@ int main(int argc, char **argv) {
           "invalid settings create neither the profile nor the key directory", NULL);
     snprintf(config, sizeof(config),
              "{\"profileDirectory\":\"%s\",\"userAgent\":\"Zebkit Startup Settings\","
+             "\"userAgentMetadata\":{\"brand\":\"ZebkitEmbedder\"},"
              "\"cookies\":{\"storage\":\"file\",\"keyDirectory\":\"%s\",\"thirdParty\":false},"
              "\"logging\":{\"destination\":\"none\"},\"gpu\":\"disabled\","
-             "\"headless\":true,\"sandbox\":false,\"applicationIntegration\":false}", profile, keys);
+             "\"headless\":true,\"sandbox\":false,\"applicationIntegration\":false,"
+             "\"chromeRuntime\":true,\"args\":[\"--js-flags=--expose-gc\"],"
+             "\"ignoreDefaultArgs\":[\"--disable-features=FedCm\"]}", profile, keys);
     error = NULL;
     int code = zebkit_init_with_settings(argc, argv, config, &error);
     check(code == 0 && !error, "valid settings start the engine after validation failures", NULL);
@@ -112,7 +122,7 @@ int main(int argc, char **argv) {
     check(access(profile, F_OK) == 0 && access(keys, F_OK) == 0,
           "profile and file-cookie key locations come from the API", NULL);
     zebkit_view *view = zebkit_view_new(NULL, 320, 200);
-    zebkit_view_evaluate(view, "navigator.userAgent", result, NULL);
+    zebkit_view_evaluate(view, "[navigator.userAgent, typeof gc, typeof chrome.runtime.connect]", result, NULL);
     WAIT(evaluated, 10);
     check(evaluated, "the configured engine drives a real page", NULL);
     check(zebkit_shutdown(), "configured startup shuts down normally", NULL);
