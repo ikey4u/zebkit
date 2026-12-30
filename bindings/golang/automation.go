@@ -7,6 +7,7 @@ import "C"
 
 import (
 	"encoding/json"
+	"errors"
 	"unsafe"
 )
 
@@ -169,6 +170,75 @@ func ListenAutomation(port int, done func(url string, err error)) {
 		}
 	})
 	C.zebkit_automation_listen(C.int(port), C.zebkit_automation_listen_func(C.zk_listen), data(h))
+}
+
+// Exposure grants tools for one document, until Close, navigation or expiry.
+type Exposure struct{ handle *C.zebkit_exposure }
+
+// Expose applies a versioned policy to this view's current main document.
+func (v *View) Expose(policy any) (*Exposure, error) {
+	raw, err := automationView(v)
+	if err != nil {
+		return nil, err
+	}
+	options, err := optionalJSON(policy)
+	if err != nil {
+		return nil, err
+	}
+	defer free(options)
+	var message *C.char
+	handle := C.zebkit_view_expose(raw, options, &message)
+	if handle == nil {
+		return nil, takeError(message, "cannot expose this view")
+	}
+	return &Exposure{handle}, nil
+}
+
+// Call runs a tool. The host decides approved for this exact call.
+func (e *Exposure) Call(name string, args any, approved bool, done func(json.RawMessage, error)) {
+	if e == nil || e.handle == nil {
+		if done != nil {
+			done(nil, errors.New("session revoked"))
+		}
+		return
+	}
+	onEngineThread()
+	params, err := optionalJSON(args)
+	if err != nil {
+		if done != nil {
+			done(nil, err)
+		}
+		return
+	}
+	defer free(params)
+	method := cString(name)
+	defer free(method)
+	C.zebkit_exposure_call(e.handle, method, params, C.bool(approved), C.zebkit_result_func(C.zk_result), data(resultOnce(done)))
+}
+
+// Restrict keeps a subset of the session's tools.
+func (e *Exposure) Restrict(tools []string) bool {
+	if e == nil || e.handle == nil {
+		return false
+	}
+	onEngineThread()
+	selection, err := optionalJSON(tools)
+	if err != nil {
+		return false
+	}
+	defer free(selection)
+	return bool(C.zebkit_exposure_restrict(e.handle, selection))
+}
+
+// Close revokes this session.
+func (e *Exposure) Close() {
+	if e == nil || e.handle == nil {
+		return
+	}
+	onEngineThread()
+	handle := e.handle
+	e.handle = nil
+	C.zebkit_exposure_close(handle)
 }
 
 // ReloadHooks reloads registered browser plugins for future views.

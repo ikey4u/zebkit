@@ -111,6 +111,25 @@ ZEBKIT_API void zebkit_automation_listen(int port, zebkit_automation_listen_func
  * version, or zero on error (free *error with zebkit_free). Engine thread. */
 ZEBKIT_API int zebkit_hooks_reload(char **error);
 
+/* A grant for one live document. Engine thread only. The application pairs
+ * its client, owns the handle and calls close once, including after expiry.
+ * Policy JSON requires version 1 and a profile. Free *error with zebkit_free. */
+typedef struct zebkit_exposure zebkit_exposure;
+ZEBKIT_API zebkit_exposure *zebkit_view_expose(zebkit_view *view, const char *policy, char **error);
+/* "list" returns the current tool names and confirmation requirements.
+ * approved is the host's decision for this exact call. Never copy it from a
+ * client message. "check" verifies liveness without enumerating the tools.
+ * A pending list reflects the latest restrictions. A refusal preserves its
+ * reason. Successful results require a live grant and permission at delivery.
+ * On the engine thread all results (including errors) are posted, with a
+ * NULL view. A call on another thread reports misuse immediately. */
+ZEBKIT_API void zebkit_exposure_call(zebkit_exposure *session, const char *name, const char *arguments,
+                                     bool approved, zebkit_result_func func, void *data);
+/* Restrict an idle session to a JSON array of previously granted tools.
+ * Returns false on a new permission, malformed input or while a call runs. */
+ZEBKIT_API bool zebkit_exposure_restrict(zebkit_exposure *session, const char *tools);
+ZEBKIT_API void zebkit_exposure_close(zebkit_exposure *session);
+
 /* The commands this engine has, as a JSON array of their names. Free with
  * zebkit_free(). */
 ZEBKIT_API char *zebkit_automation_commands(void);

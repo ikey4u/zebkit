@@ -316,6 +316,30 @@ constexpr char kBootstrap[] = R"js((function (native) {
     attachNative(handle, x, y, width, height) { return this.#more('attach-native', typeof handle === 'bigint' ? String(handle) : handle, x, y, width, height); }
     detachNative() { return this.#more('detach-native'); }
     setTitle(title) { this.#more('title', String(title)); }
+    expose(policy) {
+      const id = native.more('expose', this.#id, JSON.stringify(policy));
+      let approval, closed = false;
+      const call = (name, args, approved) =>
+        native.more('exposure-call', id, name, args, approved);
+      return Object.freeze({
+        onApproval(fn) { approval = fn; },
+        tools: () => call('list', '{}', false),
+        restrict: tools => native.more('exposure-restrict', id, JSON.stringify(tools)),
+        async dispatch(name, params = {}) {
+          const args = JSON.stringify(params);
+          const tools = await call('list', '{}', false);
+          const tool = tools.find(t => t.name === name);
+          if (!tool) throw new Error('tool not granted');
+          const approved = tool.confirm && approval &&
+            await approval({name, arguments: JSON.parse(args)}) === true;
+          return call(name, args, !!approved);
+        },
+        revoke() {
+          if (!closed) native.more('exposure-close', id);
+          closed = true;
+        }
+      });
+    }
     addScript(source) { this.#more('add-script', String(source)); }
     stop() { this.#more('stop'); }
     get isLoading() { return this.#more('is-loading'); }
@@ -1163,6 +1187,8 @@ struct zebkit_script {
   void ForgetTarget(const std::string& key);
   void Deliver(const std::string& key, std::vector<v8::Local<v8::Value>> args);
   std::map<int, zebkit_context*> contexts_;
+  int next_exposure_ = 1;
+  std::map<int, zebkit_exposure*> exposures_;
   int next_context_ = 1;
   std::map<int, zebkit_request*> requests_;
   int next_request_ = 1;
@@ -1392,6 +1418,8 @@ zebkit_script::~zebkit_script() {
   for (const auto& [id, entry] : views_)
     if (!plugin_host_ && entry.view) kept.emplace_back(entry.view->GetWeakPtr(), entry.bound);
   weak_factory_.InvalidateWeakPtrs();
+  for (const auto& [id, exposure] : exposures_)
+    zebkit_exposure_close(exposure);
   for (const auto& [view, bound] : kept) {
     for (const std::string& name : bound)
       if (view) zebkit_view_bind(view.get(), name.c_str(), nullptr, nullptr);
@@ -2650,6 +2678,32 @@ void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
     if (!version)
       return take_error(error, "cannot reload browser hooks");
     info.GetReturnValue().Set(version);
+  } else if (kind == "expose") {
+    char* error = nullptr;
+    auto* session = zebkit_view_expose(view_at(1), text(2).c_str(), &error);
+    if (!session)
+      return take_error(error, "cannot expose this view");
+    int id = self->next_exposure_++;
+    self->exposures_[id] = session;
+    info.GetReturnValue().Set(id);
+  } else if (kind == "exposure-call" || kind == "exposure-close" || kind == "exposure-restrict") {
+    auto it = self->exposures_.find(static_cast<int>(number(1)));
+    if (it == self->exposures_.end())
+      return fail("session revoked");
+    if (kind == "exposure-restrict")
+      return info.GetReturnValue().Set(zebkit_exposure_restrict(it->second, text(2).c_str()));
+    if (kind == "exposure-close") {
+      auto* session = it->second;
+      self->exposures_.erase(it);
+      zebkit_exposure_close(session);
+      return;
+    }
+    zebkit_exposure_call(it->second, text(2).c_str(), text(3).c_str(), info[4]->IsTrue(),
+        [](zebkit_view*, const char* json, const char* error, void* data) {
+          std::unique_ptr<PendingCall> pending(static_cast<PendingCall*>(data));
+          if (pending->script)
+            pending->script->SettleJson(pending->id, json, error);
+        }, promise());
   } else if (kind == "automation-call" || kind == "automation-pixels") {
     zebkit_view* view = view_at(1);
     if (!view)

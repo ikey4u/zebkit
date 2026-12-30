@@ -166,6 +166,19 @@ func main() {
 	zebkit.OnViewCreated(nil)
 	check(observed == view, "OnViewCreated and NewView share the view")
 	check(load(view, base+"/"), "a page loads")
+	grant, err := view.Expose(map[string]any{"version": 1, "profile": "interactive"})
+	check(err == nil, "Expose", err)
+	if grant != nil {
+		check(grant.Restrict([]string{"page_read"}) && !grant.Restrict([]string{"page_click"}), "restrict only narrows")
+		var tools string
+		grant.Call("list", nil, false, func(result json.RawMessage, err error) {
+			tools = string(result)
+		})
+		check(wait(func() bool { return tools != "" }, 2) && strings.Contains(tools, "page_read") &&
+			!strings.Contains(tools, "page_click"), "only granted tools are listed", tools)
+		grant.Close()
+		grant.Close()
+	}
 	check(wakeups.Load() > 0, "the engine asked for pumps (SetWakeup)", wakeups.Load())
 	check(view.TargetID() != "", "TargetID")
 

@@ -30,6 +30,7 @@ macro_rules! opaque {
 }
 
 opaque!(zebkit_view);
+opaque!(zebkit_exposure);
 opaque!(zebkit_viewer);
 opaque!(zebkit_context);
 opaque!(zebkit_call);
@@ -1397,6 +1398,17 @@ extern "C" {
     pub fn zebkit_view_on_find(view: *mut zebkit_view, func: Option<zebkit_find_func>, data: *mut c_void);
     pub fn zebkit_view_find_result(view: *mut zebkit_view) -> *mut c_char;
     pub fn zebkit_hooks_reload(error: *mut *mut c_char) -> c_int;
+    pub fn zebkit_view_expose(view: *mut zebkit_view, policy: *const c_char, error: *mut *mut c_char) -> *mut zebkit_exposure;
+    pub fn zebkit_exposure_call(
+        session: *mut zebkit_exposure,
+        name: *const c_char,
+        arguments: *const c_char,
+        approved: bool,
+        func: Option<zebkit_result_func>,
+        data: *mut c_void,
+    );
+    pub fn zebkit_exposure_restrict(session: *mut zebkit_exposure, tools: *const c_char) -> bool;
+    pub fn zebkit_exposure_close(session: *mut zebkit_exposure);
     pub fn zebkit_automation_call(
         view: *mut zebkit_view,
         method: *const c_char,

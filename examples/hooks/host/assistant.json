@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "profile": "custom",
+  "origins": ["https://editor.example"],
+  "ttlSeconds": 600,
+  "tools": ["page_read", "page_click", "navigation_result", "event_counts"],
+  "confirm": ["page_click"]
+}

@@ -32,6 +32,7 @@ import os
 import pathlib
 import sys
 import threading
+import time
 
 __all__ = [
     "View", "PermissionRequest", "NavigationRequest", "CertificateRequest", "HttpAuthRequest", "DownloadRequest", "ClientCertificateRequest", "FileChooserRequest", "MediaAccessRequest", "NetworkRequest", "NetworkStream", "main", "init", "pump", "shutdown", "set_wakeup", "quit", "post", "version", "engine_version", "is_headless", "set_engine_settings", "engine_settings",
@@ -54,7 +55,7 @@ __all__ = [
     "app_set_menu", "app_update_menu_item", "app_menu", "app_set_badge", "app_set_progress",
     "app_request_attention", "app_set_dock_menu", "app_on_open_files", "app_on_reopen", "app_on_quit_request",
     "Tray", "DeviceChooserRequest", "EyeDropperRequest", "ShareRequest", "UNDEFINED",
-    "reload_hooks", "on_view_created", "environment", "on_environment_changed", "capabilities", "displays", "on_displays_changed",
+    "AppCommand", "reload_hooks", "Exposure", "on_view_created", "environment", "on_environment_changed", "capabilities", "displays", "on_displays_changed",
     "on_notification", "notification_clicked", "notification_closed", "on_power_event",
     "prevent_sleep", "allow_sleep", "open_external", "show_in_folder", "open_external_async", "show_in_folder_async",
 ]
@@ -750,6 +751,10 @@ _view_popup_policy = _declare("zebkit_view_set_popup_policy", _B, _V, _I)
 _view_get_popup_policy = _declare("zebkit_view_get_popup_policy", _I, _V)
 _view_on_popup_blocked = _declare("zebkit_view_on_popup_blocked", None, _V, _POPUP_BLOCKED, _P)
 _hooks_reload = _declare("zebkit_hooks_reload", ctypes.c_int, ctypes.POINTER(_P))
+_view_expose = _declare("zebkit_view_expose", _P, _V, _S, ctypes.POINTER(_P))
+_exposure_call = _declare("zebkit_exposure_call", None, _P, _S, _S, _B, _RESULT, _P)
+_exposure_restrict = _declare("zebkit_exposure_restrict", _B, _P, _S)
+_exposure_close = _declare("zebkit_exposure_close", None, _P)
 _view_evaluate = _declare("zebkit_view_evaluate", None, _V, _S, _RESULT, _P)
 _view_grant = _declare("zebkit_view_grant", None, _V, _S, _U, _S)
 _view_bind = _declare("zebkit_view_bind", None, _V, _S, _BIND, _P)
@@ -3582,6 +3587,185 @@ class Pdf(_PdfMore, _PdfRest):
         return _buffer(out, size.value)
 
 
+class AppCommand:
+    """Synchronous host command with required scalar input and result fields."""
+
+    _types = {str: "string", int: "integer", bool: "boolean"}
+
+    def __init__(self, inputs, outputs, handler):
+        self._inputs = dict(inputs)
+        self._outputs = dict(outputs)
+        self._handler = handler
+        for fields in (self._inputs, self._outputs):
+            if any(not isinstance(k, str) or t not in self._types for k, t in fields.items()):
+                raise ValueError("expected field names mapped to str, int or bool")
+
+    def _schema(self, fields):
+        return {"type": "object", "required": list(fields), "additionalProperties": False,
+                "properties": {k: {"type": self._types[t]} for k, t in fields.items()}}
+
+    def describe(self, name):
+        return {"name": name, "confirm": True, "inputSchema": self._schema(self._inputs),
+                "outputSchema": self._schema(self._outputs)}
+
+    @staticmethod
+    def _validate(value, fields):
+        if not isinstance(value, dict) or value.keys() != fields.keys() or any(
+                type(value[k]) is not t for k, t in fields.items()):
+            raise ValueError("command fields do not match schema")
+
+    def invoke(self, arguments):
+        self._validate(arguments, self._inputs)
+        result = self._handler(**arguments)
+        self._validate(result, self._outputs)
+        return result
+
+
+class _ExposureHandle:
+    """The view can release the native grant even if a finalizer is still queued."""
+
+    def __init__(self, handles, handle):
+        self.handles = handles
+        self.value = handle
+        handles.add(self)
+
+    def close(self):
+        if self.value:
+            handle, self.value = self.value, None
+            self.handles.remove(self)
+            _exposure_close(handle)
+
+
+class Exposure:
+    """A document-scoped grant. Close it on the engine thread when the client disconnects."""
+
+    def __init__(self, view, policy, commands=None):
+        _require_thread("View.expose()")
+        if not isinstance(policy, dict):
+            raise TypeError("policy must be a dictionary")
+        self._commands = dict(commands or {})
+        self._calls_per_second = policy.get("callsPerSecond")
+        self._max_bytes = policy.get("maxResultBytes", 128 * 1024)
+        self._next_window = 0.0
+        self._calls = 0
+        for name, command in self._commands.items():
+            if not isinstance(name, str) or not name.startswith("app.") or not name[4:].isidentifier() or not isinstance(command, AppCommand):
+                raise ValueError("expected app.name mapped to an AppCommand")
+        error = _P()
+        handle = _view_expose(view._check(), json.dumps(policy).encode(), ctypes.byref(error))
+        if not handle:
+            _raise(error, "cannot expose this view")
+        self._native = _ExposureHandle(view._exposures, handle)
+
+    @property
+    def _handle(self):
+        return self._native.value if self._native else None
+
+    def call(self, name, arguments, done, *, approved=False):
+        """The host supplies approved for this exact call, never the client."""
+        _require_thread("Exposure.call()")
+        if not self._handle:
+            raise Error("session revoked")
+        if "\0" in name:
+            raise ValueError("invalid tool name")
+        if name.startswith("app."):
+            return self._invoke(name, arguments, done, approved)
+        encoded = json.dumps(arguments, allow_nan=False).encode()
+
+        def answered(view, result, error, data):
+            _alive.discard(callback)
+            if error:
+                done(None, _text(error))
+            else:
+                value = json.loads(result)
+                if name == "list":
+                    value.extend(cmd.describe(key) for key, cmd in self._commands.items())
+                done(value, None)
+
+        callback = _RESULT(_guard(answered))
+        _alive.add(callback)
+        _exposure_call(self._handle, name.encode(), encoded, approved is True, callback, None)
+
+    def _invoke(self, name, arguments, done, approved):
+        command = self._commands.get(name)
+        if not command:
+            return done(None, "tool not granted")
+        if approved is not True:
+            return done(None, "host approval required")
+
+        # Check document and expiry before and after invoking a host command. A command
+        # may itself revoke the session, so check again before returning data.
+        def run(_, error):
+            if error:
+                return done(None, error)
+            if self._commands.get(name) is not command:
+                return done(None, "session revoked")
+            if self._calls_per_second:
+                now = time.monotonic()
+                if now >= self._next_window:
+                    self._next_window = now + 1
+                    self._calls = 0
+                if self._calls >= self._calls_per_second:
+                    return done(None, "rate limit exceeded")
+                self._calls += 1
+            try:
+                result = command.invoke(arguments)
+                size = len(json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode())
+            except Exception as exc:
+                import logging
+                logging.getLogger(__name__).warning("Command %s failed (%s)", name, type(exc).__name__)
+                return done(None, "application command failed")
+            if not self._handle or name not in self._commands:
+                return done(None, "session revoked")
+            if size > self._max_bytes:
+                return done(None, "result too large")
+            self.call("check", {}, lambda _, reason: done(None if reason else result, reason))
+
+        self.call("check", {}, run)
+
+    def restrict(self, tools):
+        """Keep only the selected tools. Return False if the policy cannot be applied."""
+        _require_thread("Exposure.restrict()")
+        if not self._handle or isinstance(tools, (str, bytes, dict)):
+            return False
+        try:
+            tools = list(tools)
+        except TypeError:
+            return False
+        if not all(isinstance(name, str) for name in tools):
+            return False
+        commands = {key: cmd for key, cmd in self._commands.items() if key in tools}
+        native = [key for key in tools if key not in commands]
+        if not _exposure_restrict(self._handle, json.dumps(native).encode()):
+            return False
+        self._commands = commands
+        return True
+
+    def close(self):
+        _require_thread("Exposure.close()")
+        native, self._native = self._native, None
+        self._commands.clear()
+        if native:
+            native.close()
+
+    revoke = close
+
+    def __del__(self):
+        native, self._native = getattr(self, "_native", None), None
+        if not native or not native.value or _engine_thread is None:
+            return
+        if threading.get_ident() == _engine_thread:
+            native.close()
+        else:
+            post(native.close)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+
 class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
     """A page, in a window when the machine has a display."""
 
@@ -3590,6 +3774,10 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
         _require_thread("View()")
         handle = cls._create(url, width, height, options, context)
         return cls._adopt(handle)
+
+    def expose(self, policy, *, commands=None):
+        """Grant selected tools on this view's current main document."""
+        return Exposure(self, policy, commands)
 
     @staticmethod
     def _create(url, width, height, options, context):
@@ -3666,6 +3854,7 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
 
     def _initialize_callbacks(self):
         _created_views[self._handle] = self
+        self._exposures = set()
         self._callbacks = {}
         self._on_close_user = None
         self._close_hooks = []
@@ -3687,6 +3876,8 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
 
     def _closed_by_engine(self, handle, data):
         _created_views.pop(handle, None)
+        for native in tuple(self._exposures):
+            native.close()
         self._closed = True
         _alive.discard(self)
         try:

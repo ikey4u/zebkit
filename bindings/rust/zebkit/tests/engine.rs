@@ -765,6 +765,17 @@ fn find_and_downloads(port: u16) {
         }
         let Some((results, reports, save)) = once.take() else { return };
         ready.clear_load_handler();
+        let grant = ready.expose(r#"{"version":1,"profile":"interactive"}"#);
+        check(grant.is_ok(), "document grant", grant.as_ref().err());
+        if let Ok(grant) = grant {
+            check(grant.restrict(r#"["page_read"]"#) && !grant.restrict(r#"["page_click"]"#), "grant only narrows", ());
+            let grant = std::rc::Rc::new(grant);
+            let keep = grant.clone();
+            grant.call("list", "{}", false, move |result| {
+                drop(keep);
+                check(result.as_ref().is_ok_and(|s| s.contains("page_read") && !s.contains("page_click")), "grant list", &result);
+            });
+        }
         let finding = ready.clone();
         ready.evaluate("document.body.innerHTML = '<p>apple pie</p><p>apple tart</p><p>an apple</p>'; true", move |_| {
             let refused = finding.find("app\0le", 0);

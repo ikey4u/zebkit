@@ -46,6 +46,46 @@ pub fn reload_hooks() -> Result<i32, Error> {
     if version == 0 { Err(unsafe { crate::take_error(error, "cannot reload hooks") }) } else { Ok(version) }
 }
 
+/// A grant for one document. Dropping it revokes the grant.
+pub struct Exposure(*mut sys::zebkit_exposure);
+
+impl View {
+    /// Grant the tools in a versioned JSON policy to a host-paired client.
+    pub fn expose(&self, policy: &str) -> Result<Exposure, Error> {
+        let raw = self.raw().ok_or_else(|| Error::new("the view is closed"))?;
+        let mut error = std::ptr::null_mut();
+        let session = unsafe { sys::zebkit_view_expose(raw, c_string(policy).as_ptr(), &mut error) };
+        if session.is_null() {
+            return Err(unsafe { crate::take_error(error, "cannot expose this view") });
+        }
+        Ok(Exposure(session))
+    }
+}
+
+impl Exposure {
+    /// Keep the subset of tools given as a JSON array.
+    pub fn restrict(&self, tools: &str) -> bool {
+        crate::engine::require_engine_thread("Exposure::restrict");
+        unsafe { sys::zebkit_exposure_restrict(self.0, c_string(tools).as_ptr()) }
+    }
+
+    /// The host, never the client, decides whether this exact call was approved.
+    pub fn call<F: FnOnce(Result<String, Error>) + 'static>(&self, name: &str, args: &str, approved: bool, done: F) {
+        crate::engine::require_engine_thread("Exposure::call");
+        let data = Box::into_raw(Box::new(done));
+        unsafe {
+            sys::zebkit_exposure_call(self.0, c_string(name).as_ptr(), c_string(args).as_ptr(), approved, Some(on_done::<F>), data.cast())
+        }
+    }
+}
+
+impl Drop for Exposure {
+    fn drop(&mut self) {
+        crate::engine::require_engine_thread("Exposure::drop");
+        unsafe { sys::zebkit_exposure_close(self.0) }
+    }
+}
+
 /// The commands the engine has, by their protocol names.
 pub fn commands() -> Vec<String> {
     let text = unsafe { take_string(sys::zebkit_automation_commands()) }.unwrap_or_default();

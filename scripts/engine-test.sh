@@ -1226,6 +1226,7 @@ for family in http_auth certificate user_agent console; do
         "$tests/script/$family.mjs"
 done
 run reload-hooks env ZEBKIT_DIR="$package" python3 "$tests/reload_hooks.py"
+run exposure-javascript "$bin/tools/zebkit-js" --no-sandbox --headless --user-data-dir="$work/profile-exposure" "$tests/script/exposure.mjs" "http://127.0.0.1:$port/browser.html" "$ZEBKIT_ROOT/examples/hooks/host/assistant.json"
 run diagnostics-hooks "${python_run[@]}" "$tests/diagnostics.py" "$bin/tools/zebkit-run"
 run run-hooks "${python_run[@]}" "$tests/run_hooks.py" "$bin/tools/zebkit-run"
 run user-agent-cdp "${python_run[@]}" "$tests/user_agent.py" cdp "$bin/tools/zebkit-run"
