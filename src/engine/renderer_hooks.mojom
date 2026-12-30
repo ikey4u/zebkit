@@ -1,0 +1,44 @@
+module zebkit.mojom;
+
+// The browser is the sole authority for the active version and event mask.
+struct ObserverModule {
+  string name;
+  string source;
+  bool include_workers;
+};
+
+struct HookBundle {
+  int32 version;
+  bool contexts;
+  array<ObserverModule> observers;
+};
+
+enum ContextEvent {
+  kMainFrame,
+  kSubframe,
+  kWorker,
+  kReleased,
+  kWorkerReleased,
+};
+
+struct Sample {
+  uint32 observer;
+  int32 value;
+  string error;
+};
+
+struct ContextRecord {
+  ContextEvent event;
+  int32 id;
+  array<Sample> samples;
+};
+
+interface RendererHooks {
+  Configure(HookBundle bundle);
+};
+
+interface HookHost {
+  Subscribe(pending_remote<RendererHooks> renderer);
+  Applied(int32 version, uint32 loaded, uint32 failed);
+  Report(int32 version, array<ContextRecord> records, uint32 dropped);
+};

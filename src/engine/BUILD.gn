@@ -420,6 +420,10 @@ if (zebkit_build_engine) {
 
   # zebkit's automation (automation*.cc, docs/AUTOMATION.md): the browser's
   # calls to each frame's agent.
+  mojom("renderer_hooks_mojom") {
+    sources = [ "renderer_hooks.mojom" ]
+  }
+
   mojom("automation_mojom") {
     sources = [ "automation.mojom" ]
   }
@@ -715,6 +719,7 @@ if (zebkit_build_engine) {
 
   _deps = [
     ":automation_mojom",
+    ":renderer_hooks_mojom",
     "//components/find_in_page",
     ":page_call_mojom",
     "//components/download/public/common:public",
