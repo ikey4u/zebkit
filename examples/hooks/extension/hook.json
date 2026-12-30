@@ -1,0 +1,30 @@
+{
+  "name": "my-custom-hooks",
+  "version": "1",
+  "renderer": {
+    "script": "./renderer.mjs",
+    "matchOrigins": [
+      "https://*"
+    ],
+    "includeWorkers": true,
+    "idlMode": "selective",
+    "hooks": {
+      "compileScript": true,
+      "compileWasm": true,
+      "codeGenFromStrings": true,
+      "webidl": [
+        "WebGL*.*",
+        "HTMLCanvasElement.toDataURL",
+        "Navigator.userAgent#get",
+        "Location.href#set",
+        "WebSocket.constructor",
+        "Storage.[[GetNamed]]",
+        "!WebGLRenderingContext.isContextLost"
+      ],
+      "v8Builtins": [
+        "JSON.parse",
+        "Date.now"
+      ]
+    }
+  }
+}
