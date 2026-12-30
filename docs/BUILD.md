@@ -54,23 +54,24 @@ CentOS 7's.
 
 ### Linux arm64
 
-Linux arm64 can be cross-built on the same Linux x86-64 host. Install
-Chromium's pinned arm64 sysroot, then use the arm64 release profile:
+On x86-64 Linux, fetch the tree and install the target sysroot before
+configuring the build. The package appears in
+`out/blink/slim-linux-arm64/package`.
 
 ```sh
 scripts/fetch-upstream.sh
-python3 upstream/chromium/src/build/linux/sysroot_scripts/install-sysroot.py --arch=arm64
-scripts/build.sh slim-linux-arm64
-scripts/package.sh slim-linux-arm64    # out/blink/slim-linux-arm64/package
+cd upstream/chromium/src
+python3 build/linux/sysroot_scripts/install-sysroot.py --arch=arm64
+cd ../../..
+profile=slim-linux-arm64
+scripts/build.sh "$profile"
+scripts/package.sh "$profile"
 ```
 
-The profile keeps release optimization and ThinLTO, but disables the
-x86-64-only packed relocation bootstrap and the x86-64 Chrome PGO profile
-(and its CFI settings). FFmpeg's Linux arm64 configuration is checked in;
-regenerate it after updating Chromium with
-`FFMPEG_ONLY=linux/arm64 scripts/ffmpeg-config.sh` (install `pkg-config` and
-`llvm` for `llvm-ranlib`). This generates the arm64 source list separately
-and shares the renamed sources with the other platforms.
+AArch64 uses ThinLTO without the x64 profile, CFI or relocation loader.
+After a Chromium roll, install `llvm` and `pkg-config` and run
+`FFMPEG_ONLY=linux/arm64 scripts/ffmpeg-config.sh` to refresh the checked-in
+configuration and GN sources.
 
 To check the package on the build host, use Debian 13's `qemu-user` and
 `mmdebstrap`. Extract an arm64 runtime with the desktop libraries once.
@@ -138,7 +139,7 @@ Built on Linux, the same API: [docs/WINDOWS.md](WINDOWS.md).
 | Profile | What it is |
 |---|---|
 | `slim` | The product: the engine as a library, without what an embedder does not need, optimized for speed where speed is spent (`docs/SIZE_AND_SPEED.md`) |
-| `slim-linux-arm64` | `slim` cross-built for Linux aarch64, without x86-64 PGO, CFI or the x86-64 relocation bootstrap |
+| `slim-linux-arm64` | Linux AArch64 shared library and helper built on x86-64 |
 | `slim-macos` | `slim` for macOS on arm64; without PGO until Chromium's macOS profile is fetched |
 | `slim-macos-native` | macOS on arm64 with installed Xcode, without ML inlining or ThinLTO |
 | `slim-macos-native-dev` | The native macOS profile with debug information and DCHECKs |

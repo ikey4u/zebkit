@@ -6,8 +6,7 @@
 #
 # --no-build takes FFmpeg's builds already in the tree, from a run before;
 # FFMPEG_ONLY=<os> or <os>/<arch> (mac/x64) builds that system's and takes the
-# others from a run before. FFMPEG_ONLY=linux/arm64 generates the separate
-# Linux arm64 configuration, without the other systems' builds.
+# others from a run before.
 #
 # Chromium's FFmpeg has what a browser plays. Applications need more of it
 # (audio resampled for Whisper, frames scaled, files remuxed, VP8 and
@@ -58,16 +57,6 @@ FLAGS=(
     "--extra-cflags=-I$SRC_DIR/third_party/boringssl/src/include"
 )
 PLATFORMS=("linux x64" "mac arm64" "mac x64" "win x64")
-linux_arm64=0
-gni_name=ffmpeg_generated.gni
-if [[ "${FFMPEG_ONLY:-}" == linux/arm64 ]]; then
-    linux_arm64=1
-    PLATFORMS=("linux arm64")
-    gni_name=ffmpeg_linux_arm64.gni
-    # generate_gn.py runs in a copy outside the Chromium checkout, where
-    # depot_tools cannot locate the checkout's gn for formatting.
-    export PATH="$SRC_DIR/buildtools/linux64:$PATH"
-fi
 
 ffmpeg="$SRC_DIR/third_party/ffmpeg"
 scripts="$SRC_DIR/media/ffmpeg/scripts"
@@ -81,7 +70,17 @@ windows_sdk=0
 [[ -f "$SDK_DIR/windows/win_toolchain.json" ]] && windows_sdk=1
 windows_built=0
 [[ -d "$ffmpeg/build.x64.win/Chrome" ]] && windows_built=1
-if (( ! linux_arm64 && ! windows_sdk )); then
+# Generate the AArch64 list in isolation, even on Linux-only builders.
+manifest=ffmpeg_generated.gni
+case "${FFMPEG_ONLY-}" in
+    linux/arm64)
+        manifest=ffmpeg_linux_arm64.gni
+        PLATFORMS=('linux arm64')
+        export PATH="$SRC_DIR/buildtools/linux64:$PATH"
+        FLAGS+=(--pkg-config=pkg-config --strip=llvm-strip --nm=llvm-nm --ar=llvm-ar --ranlib=llvm-ranlib)
+        ;;
+esac
+if [[ $manifest == ffmpeg_generated.gni && $windows_sdk == 0 ]]; then
     [[ "${FFMPEG_ONLY:-}" == win ]] && die "FFMPEG_ONLY=win needs the Windows SDK; run scripts/windows-toolchain.sh first"
     if (( windows_built )); then
         log "no Windows SDK: skipping FFmpeg's build for Windows, taking the one of a run before (scripts/windows-toolchain.sh sets the SDK up)"
@@ -105,13 +104,12 @@ stub_libs() {
     # configuration's comment); macOS on Intel has one of its own.
     [[ "$os" == mac && "$arch" == x64 ]] && dir="$CACHE_DIR/ffmpeg-vpx-stub/mac-x64"
     local target=x86_64-unknown-linux-gnu
-    if [[ "$os" == linux && "$arch" == arm64 ]]; then
-        dir="$CACHE_DIR/ffmpeg-vpx-stub/linux-arm64"
-        target=aarch64-unknown-linux-gnu
-    fi
     [[ "$os" == mac && "$arch" == arm64 ]] && target=arm64-apple-macos13
     [[ "$os" == mac && "$arch" == x64 ]] && target=x86_64-apple-macos13
     [[ "$os" == win ]] && target=x86_64-pc-windows-msvc
+    case "$os/$arch" in
+        linux/arm64) target=aarch64-linux-gnu; dir="$dir-aarch64" ;;
+    esac
     mkdir -p "$dir/include/openssl" "$dir/pkgconfig"
     printf 'void *vpx_codec_vp8_dx(void) { return 0; }\nvoid *vpx_codec_vp9_dx(void) { return 0; }\n' > "$dir/vpx.c"
     printf 'void WelsGetCodecVersion(void) {}\n' > "$dir/openh264.c"
@@ -147,24 +145,18 @@ for platform in "${PLATFORMS[@]}"; do
     stub="$(stub_libs $platform)"
     libpath="-L$stub"
     [[ "${platform%% *}" == win ]] && libpath="/LIBPATH:$stub"
-    tools=()
-    if (( linux_arm64 )); then
-        tools=(--ar=llvm-ar --nm=llvm-nm --ranlib=llvm-ranlib --strip=llvm-strip --pkg-config=pkg-config)
-    fi
     # shellcheck disable=SC2086
     (cd "$ffmpeg" && PKG_CONFIG_PATH="$stub/pkgconfig" PKG_CONFIG_LIBDIR="$stub/pkgconfig" \
         python3 "$scripts/build_ffmpeg.py" $platform --branding Chrome -- \
-        "--extra-cflags=-I$stub/include" "${FLAGS[@]}" "--extra-ldflags=$libpath" "${tools[@]}")
+        "--extra-cflags=-I$stub/include" "${FLAGS[@]}" "--extra-ldflags=$libpath")
 done
 
-# The shared source list needs every desktop build. The Linux arm64 list is
-# generated from its own build.
+# Only over every system's builds: a list of two would leave Windows without sources.
 regenerate=1
-(( linux_arm64 || windows_sdk || windows_built )) || regenerate=0
-if (( linux_arm64 )); then
-    [[ -f "$ffmpeg/build.arm64.linux/Chrome/THIS_BUILD_WORKED" ]] \
-        || die "no Linux arm64 FFmpeg build to generate from"
-fi
+case "$manifest" in
+    ffmpeg_generated.gni) (( windows_sdk || windows_built )) || regenerate=0 ;;
+    *) test -s "$ffmpeg/build.arm64.linux/Chrome/config.h" || die "build Linux arm64 first" ;;
+esac
 log "finding the sources of what was built"
 # The copy is laid out as in Chromium's tree, src/third_party/ffmpeg, beside
 # the license checker the script runs.
@@ -219,7 +211,7 @@ final="$out"
 out="$work/out"
 log "writing $final"
 mkdir -p "$out"
-cp -a "$final/$gni_name" "$out/" 2>/dev/null || true
+
 for platform in "${PLATFORMS[@]}"; do
     read -r os arch <<< "$platform"
     # What copy_config.sh copies for Chromium's configurations.
@@ -235,23 +227,20 @@ for platform in "${PLATFORMS[@]}"; do
         # The configure line names the checkout, and the Windows SDK's place on
         # this machine; neither belongs in the repository.
         sed -E -e "s|$ZEBKIT_ROOT/||g" -e "s#(/winsysroot:?)[^ ']*#\1#g" "$from/$file" > "$to/$file"
-        if (( linux_arm64 )); then
-            sed -i -E 's/[[:blank:]]+$//' "$to/$file"
-        fi
     done
 done
 if (( regenerate )); then
-cp "$copy/ffmpeg_generated.gni" "$out/$gni_name"
+cp "$copy/ffmpeg_generated.gni" "$out/ffmpeg_generated.gni"
 # Files generate_gn.py made for sources whose objects would share a name.
 (cd "$copy" && find . -name 'autorename_*' -newer "$work/builds" -type f) | while read -r file; do
     mkdir -p "$out/autorename/$(dirname "$file")"
     cp "$copy/$file" "$out/autorename/$file"
 done
 # The list names them as FFmpeg's own; they are zebkit's.
-python3 -I - "$out" "$gni_name" <<'PY'
+python3 -I - "$out" <<'PY'
 import pathlib, sys
 out = pathlib.Path(sys.argv[1])
-gni = out / sys.argv[2]
+gni = out / "ffmpeg_generated.gni"
 text = gni.read_text()
 for path in sorted((out / "autorename").rglob("autorename_*")):
     relative = path.relative_to(out / "autorename").as_posix()
@@ -269,26 +258,24 @@ ffmpeg_c_sources += [ "libavformat/sdp.c" ]
 """
 gni.write_text(text)
 PY
-if (( linux_arm64 )); then
-    gn format "$out/$gni_name"
+if [[ $manifest != ffmpeg_generated.gni ]]; then
+    mv "$out/ffmpeg_generated.gni" "$out/$manifest"
+    gn format "$out/$manifest"
+    sed -i 's/[[:blank:]]*$//' "$out/config/linux/arm64/config.h"
 fi
-else
-    # The list as it is.
-    rm -f "$out/$gni_name"
 fi
-python3 -I - "$out" "$final" "$regenerate" "$gni_name" <<'PY'
+python3 -I - "$out" "$final" "$regenerate" <<'PY'
 import pathlib, shutil, sys
 new, old = map(pathlib.Path, sys.argv[1:3])
 names = {p.relative_to(new) for p in new.rglob("*") if p.is_file()}
-# The desktop and Linux arm64 lists share renamed sources. Keep any
-# wrapper still referenced by a list we did not regenerate.
+# A wrapper may be used by either manifest.
 if sys.argv[3] == "1":
-    other = [p.read_text() for p in old.glob("ffmpeg_*.gni") if p.name != sys.argv[4]]
-    for path in sorted((old / "autorename").rglob("*")):
-        name = path.relative_to(old)
-        if path.is_file() and name not in names and not any(f'"//zebkit/ffmpeg/{name}"' in gni for gni in other):
-            print("removing", name)
-            path.unlink()
+    lists = [(new / p.name if (new / p.name).exists() else p).read_text()
+             for p in old.glob("ffmpeg_*.gni")]
+    for path in (old / "autorename").rglob("*"):
+        if path.is_file() and path.relative_to(old) not in names:
+            if not any(path.name in listing for listing in lists):
+                path.unlink()
 # A renamed file's first line is the time it was generated.
 def text(path):
     return path.read_bytes().split(b"\n", 1)[-1] if "autorename_" in path.name else path.read_bytes()

@@ -434,11 +434,8 @@ CPU = ""
 
 
 def ffmpeg_config():
-    """zebkit's FFmpeg configuration directory for the target."""
-    if TARGET == "linux" and CPU == "arm64":
-        return "linux/arm64"
-    if TARGET == "mac" and CPU == "x64":
-        return "mac/x64"
+    if CPU in ("arm64", "x64") and TARGET in ("linux", "mac"):
+        return f"{TARGET}/{CPU}"
     return FFMPEG_CONFIGS.get(TARGET, TARGET)
 
 

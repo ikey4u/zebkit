@@ -18,11 +18,11 @@ decodes VP8 and VP9 with.
 -import("ffmpeg_generated.gni")
  import("ffmpeg_options.gni")
 +if (zebkit_ffmpeg) {
-+  if (is_linux && current_cpu == "arm64") {
-+    import("//zebkit/ffmpeg/ffmpeg_linux_arm64.gni")
-+  } else {
-+    import("//zebkit/ffmpeg/ffmpeg_generated.gni")
++  _source_list = "ffmpeg_generated.gni"
++  if (os_config == "linux" && ffmpeg_arch == "arm64") {
++    _source_list = "ffmpeg_linux_arm64.gni"
 +  }
++  import("//zebkit/ffmpeg/$_source_list")
 +} else {
 +  import("ffmpeg_generated.gni")
 +}
