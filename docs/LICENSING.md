@@ -11,6 +11,14 @@ tools and build scripts, is licensed under the Apache License, Version 2.0
 (`Apache-2.0`). See [LICENSE](../LICENSE). Earlier versions distributed
 under LGPL-2.1-or-later remain available under those terms.
 
+### Which license applies to my build?
+
+Check the source revision and the package separately. For example,
+[0.8.1](https://github.com/ikey4u/zebkit/tree/v0.8.1) shipped under
+LGPL-2.1-or-later. A checkout of `main` can still carry that version number
+until the next release. If you build a binding from source and download a
+prebuilt engine, keep the license and notices from that engine archive.
+
 Third-party sources, upstream portions of patches, generated material
 derived from upstream sources and bundled dependencies retain their
 respective licenses. This includes the Playwright code in

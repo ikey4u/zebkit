@@ -6,6 +6,7 @@ release archive, on crates.io or on PyPI.
 
 ## Changes
 
-- Original zebkit code now uses Apache-2.0. Third-party licenses are unchanged.
-
+- Original zebkit code, including the bindings and tools, now uses
+  Apache-2.0. Earlier releases and third-party components keep their
+  existing licenses. See [Licensing](../LICENSING.md).
 - Linux builders can target AArch64 with `slim-linux-arm64`.

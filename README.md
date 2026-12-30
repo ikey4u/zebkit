@@ -788,7 +788,8 @@ Chromium rather than working around it (`docs/BUILD.md`).
 ## License
 
 zebkit's own code is licensed under the [Apache License 2.0](LICENSE).
-Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md).
+Check the license included with the version you use. The 0.8.1 release
+uses LGPL-2.1-or-later. Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Chromium, Blink, FFmpeg and other third-party code retain their own licenses.
 See [Licensing](docs/LICENSING.md) before distributing the engine.

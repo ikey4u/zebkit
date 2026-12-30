@@ -145,3 +145,11 @@ system, whose SHA-256 goes into `zebkit-rs/engines.txt`, published on
 GitHub before the crates (`mise run r`, then `mise run r:github:publish`;
 `docs/BUILD.md`, "Releases"). Where the release archives cannot be
 reached, point `ZEBKIT_DIR` at a package you built.
+
+## License
+
+The Rust bindings in this revision use the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+If you ship the engine with your application, keep the notices from the
+engine package you use. See the
+[distribution guide](https://github.com/ikey4u/zebkit/blob/main/docs/LICENSING.md).

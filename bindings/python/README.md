@@ -38,3 +38,11 @@ Everything the binding offers is in
 [docs/API.md](https://github.com/ikey4u/zebkit/blob/main/docs/API.md), and
 Playwright's API from Python (`zebkit.automation`) in
 [docs/AUTOMATION.md](https://github.com/ikey4u/zebkit/blob/main/docs/AUTOMATION.md).
+
+## License
+
+The Python binding in this revision uses the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+If you ship the engine with your application, keep the notices from the
+engine package you use. See the
+[distribution guide](https://github.com/ikey4u/zebkit/blob/main/docs/LICENSING.md).

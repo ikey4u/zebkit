@@ -46,6 +46,11 @@ scripts/engine-test.sh slim     # every layer of the API, from programs built ag
   with its Vulkan loader, and `include/`, every binary stripped
   (`PACKAGE_STRIP=0` keeps the symbols).
 
+Before redistributing a package, check that `LICENSE`, `NOTICE` and
+`THIRD_PARTY_NOTICES.txt` are present and match the build. Keep them with
+the binaries. See [Licensing](LICENSING.md) for the Apache-2.0 terms on
+original zebkit code and the separate requirements for bundled libraries.
+
 A package needs nothing on the target machine but what
 `docs/reports/slim.md` lists: glibc 2.17 or newer and the libraries every
 desktop has (X11, GLib, NSS, ALSA, D-Bus). `scripts/package.sh` refuses a

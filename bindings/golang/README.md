@@ -262,4 +262,10 @@ the pages beside it (`tests/engine/pages`) itself.
 builds it into the macOS and Windows test bundles (`--build-only`), where it
 runs from the package.
 
-The binding is under the Apache License 2.0 (`LICENSE`).
+## License
+
+The Go binding in this revision uses the
+[Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+If you ship the engine with your application, keep the notices from the
+engine package you use. See the
+[distribution guide](https://github.com/ikey4u/zebkit/blob/main/docs/LICENSING.md).
