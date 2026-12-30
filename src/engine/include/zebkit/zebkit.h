@@ -541,6 +541,11 @@ typedef enum {
 
 typedef void (*zebkit_load_func)(zebkit_view *view, zebkit_load_event event, const char *url, void *data);
 typedef void (*zebkit_view_func)(zebkit_view *view, void *data);
+
+/* Install scripts and policy on every new view, including popups and
+ * automation pages. Called on the engine thread before the initial URL is
+ * loaded, or after a popup inherits its opener's policy. NULL stops. */
+ZEBKIT_API void zebkit_on_view_created(zebkit_view_func func, void *data);
 typedef void (*zebkit_title_func)(zebkit_view *view, const char *title, void *data);
 
 /* One callback of each kind per view; a new one replaces the old, NULL removes it. */

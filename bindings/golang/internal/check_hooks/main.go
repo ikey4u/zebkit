@@ -160,7 +160,11 @@ func main() {
 		fail("InitWithSettings: " + err.Error())
 	}
 	check(zebkit.SetWakeup(func(time.Duration) {}) != nil, "SetWakeup after starting is refused")
+	var observed *zebkit.View
+	zebkit.OnViewCreated(func(v *zebkit.View) { observed = v })
 	view := mustView(zebkit.NewView("", 640, 480))
+	zebkit.OnViewCreated(nil)
+	check(observed == view, "OnViewCreated and NewView share the view")
 	check(load(view, base+"/"), "a page loads")
 	check(wakeups.Load() > 0, "the engine asked for pumps (SetWakeup)", wakeups.Load())
 	check(view.TargetID() != "", "TargetID")

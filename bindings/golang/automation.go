@@ -170,3 +170,14 @@ func ListenAutomation(port int, done func(url string, err error)) {
 	})
 	C.zebkit_automation_listen(C.int(port), C.zebkit_automation_listen_func(C.zk_listen), data(h))
 }
+
+// ReloadHooks reloads registered browser plugins for future views.
+func ReloadHooks() (int, error) {
+	onEngineThread()
+	var message *C.char
+	version := C.zebkit_hooks_reload(&message)
+	if version == 0 {
+		return 0, takeError(message, "cannot reload hooks")
+	}
+	return int(version), nil
+}

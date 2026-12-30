@@ -863,10 +863,17 @@ fn new_api() {
     });
     returned.set(true);
     check(nul, "set_user_agent_override(): options with a NUL are taken (true)", nul);
+    let observed = Rc::new(RefCell::new(None));
+    let received = observed.clone();
+    zebkit::on_view_created(Some(move |view: View| *received.borrow_mut() = Some(view)));
     let closed = View::new(None, 20, 20);
+    zebkit::on_view_created(None::<fn(View)>);
+    let adopted = observed.borrow_mut().take().expect("creation callback");
+    check(adopted.target_id() == closed.target_id(), "observer and constructor share the target", ());
     closed.close();
     let closing = closed.clone();
     poll(move || closing.is_closed(), 200, move || {
+        check(adopted.is_closed(), "adopted handle closes with the original", ());
         let refused = closed.set_user_agent_override(r#"{"userAgent":"x"}"#, |_| check(false, "set_user_agent_override(): a closed view calls done", ()));
         check(!refused, "set_user_agent_override(): a closed view is false", refused);
     });

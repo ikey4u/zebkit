@@ -145,23 +145,12 @@ static int ignore_playwright_switch(const char *flag, int ignore_all,
     return 0;
 }
 
-int main(int argc, char **argv) {
-#if defined(_WIN32) && defined(ZEBKIT_WIN_SANDBOX)
-    int child_code;
-    if (zebkit_win_startup(&child_code))
-        return child_code;
-#endif
-    /* Every argument may be a URL: as many places as arguments. */
-    char **found = malloc(sizeof(char *) * (size_t)(argc > 0 ? argc : 1));
+static int launch(int argc, char **argv) {
+    char **found = urls;
     int headless = 0;
     int after_separator = 0;
     int ignore_all_defaults = 0;
     const char *ignore_defaults_list = NULL;
-    if (!found) {
-        fprintf(stderr, "zebkit-run: out of memory\n");
-        return 1;
-    }
-    urls = found;
     for (int i = 1; i < argc; ++i) {
         if (after_separator) {
             found[url_count++] = argv[i];
@@ -207,7 +196,9 @@ int main(int argc, char **argv) {
         if (!inserted)
             with[count++] = "--zebkit-quit-on-browser-close";
         with[count] = NULL;
-        return zebkit_main(count, with, ready, NULL);
+        int result = zebkit_main(count, with, ready, NULL);
+        free(with);
+        return result;
     }
     /* The program's name, Playwright's switches, then the caller's. */
     char **with = malloc(sizeof(char *) * (size_t)(argc + COUNT(playwright_switches) +
@@ -229,5 +220,62 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i)
         with[count++] = argv[i];
     with[count] = NULL;
-    return zebkit_main(count, with, ready, NULL);
+    int result = zebkit_main(count, with, ready, NULL);
+    free(with);
+    return result;
+}
+
+int main(int argc, char **argv) {
+#if defined(_WIN32) && defined(ZEBKIT_WIN_SANDBOX)
+    int child_code;
+    if (zebkit_win_startup(&child_code))
+        return child_code;
+#endif
+    static const char *const options[] = {
+        "--settings", "--preload", "--hook", "--hook-log", "--hook-replay", "--hook-native",
+        "--hook-ui", "--dump-idl-catalog", "--hook-idl-all",
+    };
+    /* Track rewritten strings separately because --hook path consumes two arguments. */
+    char **args = calloc((size_t)argc + 1, sizeof(*args));
+    char **owned = calloc((size_t)argc + 1, sizeof(*owned));
+    urls = calloc((size_t)argc + 1, sizeof(*urls));
+    int result = 1, count = 0, parsing = 1;
+    if (!args || !owned || !urls)
+        goto done;
+    for (int i = 0; i < argc; ++i) {
+        const char *arg = argv[i];
+        args[count] = argv[i];
+        if (!strcmp(arg, "--"))
+            parsing = 0;
+        for (int j = 0; parsing && i && j < COUNT(options); ++j) {
+            size_t n = strlen(options[j]);
+            if (strncmp(arg, options[j], n) || (arg[n] && arg[n] != '='))
+                continue;
+            const char *suffix = "";
+            if (!arg[n] && strcmp(arg, "--hook-ui") && strcmp(arg, "--dump-idl-catalog") &&
+                strcmp(arg, "--hook-idl-all")) {
+                if (i + 1 == argc || !strncmp(argv[i + 1], "--", 2)) {
+                    fprintf(stderr, "zebkit-run: %s needs a value\n", arg);
+                    goto done;
+                }
+                suffix = argv[++i];
+            }
+            size_t size = strlen(arg) + strlen(suffix) + sizeof("zebkit-run-=");
+            owned[count] = malloc(size);
+            if (!owned[count])
+                goto done;
+            snprintf(owned[count], size, "--zebkit-run-%s%s%s", arg + 2, *suffix ? "=" : "", suffix);
+            args[count] = owned[count];
+            break;
+        }
+        ++count;
+    }
+    result = launch(count, args);
+done:
+    for (int i = 0; i < count; ++i)
+        free(owned[i]);
+    free(owned);
+    free(args);
+    free(urls);
+    return result;
 }

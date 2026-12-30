@@ -7,6 +7,7 @@
 #endif
 
 #include "zebkit/engine/view.h"
+#include "zebkit/engine/run_hooks.h"
 #include "zebkit/engine/http_auth.h"
 
 #include <stdlib.h>
@@ -78,6 +79,16 @@
 #include "zebkit/engine/webauthn.h"
 
 namespace {
+
+zebkit_view_func view_created = nullptr;
+void* view_created_data = nullptr;
+
+void NotifyCreated(zebkit_view* view) {
+  auto weak = view->GetWeakPtr();
+  zebkit::RunHooksViewCreated(view);
+  if (weak && view_created)
+    view_created(view, view_created_data);
+}
 
 // The page's side of zebkit.*, before any of the page's own script runs:
 // a call goes to the browser through __zebkit_call, a native function each
@@ -882,6 +893,30 @@ void zebkit_view::FlushQueuedNavigation() {
   }
 }
 
+bool zebkit_view::SetupPending() const {
+  return scripts_pending_ || protocol_setups_pending_ ||
+         (devtools_ && !protocol_attach_failed_ && web_contents() &&
+          !protocol_ready_targets_.contains(
+              content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId()));
+}
+
+void zebkit_view::LoadInitialUrl(const GURL& initial) {
+  creating_ = false;
+  // The last navigation requested by a creation observer takes precedence.
+  GURL url = deferred_load_.value_or(initial);
+  deferred_load_.reset();
+  if (!url.is_empty() && !url.IsAboutBlank() && SetupPending()) {
+    quiet_blank_ = initial_blank_pending_ = true;
+    deferred_load_ = url;
+    url = GURL("about:blank");
+  } else {
+    initial_blank_pending_ = url.is_empty();
+    quiet_blank_ = initial_blank_pending_;
+  }
+  ScopedNavigationGuard guard(this);
+  window()->LoadURL(url.is_empty() ? GURL("about:blank") : url);
+}
+
 void zebkit_view::LoadUrl(const GURL& url) {
   if (navigation_reentrancy_depth_ > 0) {
     QueueNavigation(NavigationActionKind::kLoadUrl, url);
@@ -895,9 +930,7 @@ void zebkit_view::LoadUrl(const GURL& url) {
     // that deadlock.
     initial_blank_pending_ = false;
   } else {
-    const bool attaching = devtools_ && !protocol_attach_failed_ && web_contents() &&
-        !protocol_ready_targets_.contains(content::DevToolsAgentHost::GetOrCreateFor(web_contents())->GetId());
-    if (scripts_pending_ > 0 || protocol_setups_pending_ > 0 || attaching || initial_blank_pending_) {
+    if (creating_ || SetupPending() || initial_blank_pending_) {
       deferred_load_ = url;
       return;
     }
@@ -1242,8 +1275,12 @@ void zebkit_view::OnDidAddMessageToConsole(content::RenderFrameHost* frame,
     blink::mojom::ConsoleMessageLevel level, const std::u16string& message,
     int32_t line, const std::u16string& source,
     const std::optional<std::u16string>& stack) {
-  if (!on_console_) return;
-  if (console_pending_ >= 256) { ++console_dropped_; return; }
+  if (!on_console_ && !plugin.console) return;
+  if (console_pending_ >= 256) {
+    if (on_console_) ++console_dropped_;
+    if (plugin.console) ++plugin_console_dropped_;
+    return;
+  }
   const char* name = "info";
   switch (level) {
     case blink::mojom::ConsoleMessageLevel::kVerbose: name = "debug"; break;
@@ -1273,10 +1310,15 @@ void zebkit_view::OnDidAddMessageToConsole(content::RenderFrameHost* frame,
   ++console_pending_;
   content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce(
       [](base::WeakPtr<zebkit_view> view, uint64_t generation, base::DictValue event) {
-        if (!view || view->console_generation_ != generation || !view->on_console_) return;
+        if (!view) return;
         --view->console_pending_;
-        event.Set("dropped", static_cast<double>(view->console_dropped_));
-        view->console_dropped_ = 0;
+        if (view->plugin.console) {
+          event.Set("dropped", static_cast<double>(std::exchange(view->plugin_console_dropped_, 0)));
+          const std::string json = base::WriteJson(event).value_or("{}");
+          view->plugin.console(view.get(), json.c_str(), view->plugin.data);
+        }
+        if (!view || view->console_generation_ != generation || !view->on_console_) return;
+        event.Set("dropped", static_cast<double>(std::exchange(view->console_dropped_, 0)));
         const std::string json = base::WriteJson(event).value_or("{}");
         auto function = view->on_console_; void* data = view->on_console_data_;
         function(view.get(), json.c_str(), data);
@@ -1354,9 +1396,13 @@ void zebkit_view::DidFailLoad(content::RenderFrameHost* frame,
 
 void zebkit_view::TitleWasSet(content::NavigationEntry* entry) {
   ScopedNavigationGuard guard(this);
-  if (on_title_) {
+  if (on_title_ || plugin.title) {
     const std::string title = base::UTF16ToUTF8(web_contents()->GetTitle());
-    on_title_(this, title.c_str(), on_title_data_);
+    auto weak = GetWeakPtr();
+    if (plugin.title)
+      plugin.title(this, title.c_str(), plugin.data);
+    if (weak && on_title_)
+      on_title_(this, title.c_str(), on_title_data_);
   }
 }
 
@@ -1462,7 +1508,10 @@ void zebkit_view::Load(zebkit_load_event event, const GURL& url) {
     if (event == ZEBKIT_LOAD_COMMITTED)
       quiet_blank_ = false;
   }
-  if (on_load_)
+  auto weak = GetWeakPtr();
+  if (plugin.load)
+    plugin.load(this, event, url.spec().c_str(), plugin.data);
+  if (weak && on_load_)
     on_load_(this, event, url.spec().c_str(), on_load_data_);
 }
 
@@ -1533,7 +1582,9 @@ void HandlePopup(content::WebContents* opener,
     hook(nullptr, false);
   SetWindowOpenInfo(view, made, url, disposition, features, user_gesture);
   base::WeakPtr<zebkit_view> weak = made->GetWeakPtr();
-  if (view->on_window_open_)
+  auto opener_weak = view->GetWeakPtr();
+  NotifyCreated(made);
+  if (weak && opener_weak && view->on_window_open_)
     view->on_window_open_(view, made, url.spec().c_str(), view->on_window_open_data_);
   if (held) {
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
@@ -1871,10 +1922,29 @@ zebkit_view* NewView(zebkit_context* context,
   // Without a URL, about:blank: it gives the view a renderer, which the
   // scripts for new documents are registered with, but its loading is not
   // the application's to hear of (a new WebContents has no navigation).
-  view->quiet_blank_ = !(url && *url);
-  view->initial_blank_pending_ = view->quiet_blank_;
-  window->LoadURL(GURL(url && *url ? url : "about:blank"));
-  return view;
+  view->creating_ = true;
+  auto weak = view->GetWeakPtr();
+  NotifyCreated(view);
+  if (!weak)
+    return fail("view closed during creation");
+  view->LoadInitialUrl(GURL(url ? url : ""));
+  return weak.get();
+}
+
+Window* NewDevToolsWindow(content::BrowserContext* profile, const GURL& url, const gfx::Size& size) {
+  if (!view_created && !HookVersion())
+    return Window::Create(profile, url, nullptr, size);
+  Window* window = Window::Create(profile, GURL(), nullptr, size);
+  if (!window)
+    return nullptr;
+  auto* view = new zebkit_view(window);
+  view->creating_ = true;
+  auto weak = view->GetWeakPtr();
+  NotifyCreated(view);
+  if (!weak)
+    return nullptr;
+  view->LoadInitialUrl(url);
+  return weak ? window : nullptr;
 }
 
 bool HasNoDisplay(content::WebContents* contents) {
@@ -2067,6 +2137,13 @@ void zebkit_view_on_drop(zebkit_view* view, zebkit_drop_func func, void* data) {
   ZEBKIT_LIVE_VIEW_OR_RETURN(view);
   view->on_drop_ = func;
   view->on_drop_data_ = data;
+}
+
+void zebkit_on_view_created(zebkit_view_func func, void* data) {
+  if (!zebkit::CurrentlyOnEngineThread())
+    return;
+  view_created = func;
+  view_created_data = data;
 }
 
 void zebkit_view_add_script(zebkit_view* view, const char* source) {
@@ -2479,6 +2556,6 @@ void TellResponsiveness(content::WebContents* contents, bool responsive) {
 extern "C" void zebkit_view_on_console(zebkit_view* view, zebkit_console_func function, void* data) {
   if (!content::BrowserThread::CurrentlyOn(content::BrowserThread::UI) || !zebkit::LiveView(view) || !view->web_contents()) return;
   ++view->console_generation_;
-  view->console_pending_ = 0; view->console_dropped_ = 0;
+  view->console_dropped_ = 0;
   view->on_console_ = function; view->on_console_data_ = data;
 }

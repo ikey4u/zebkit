@@ -31,6 +31,13 @@ func goZkText(text *C.char, h C.uintptr_t) {
 	}
 }
 
+//export goZkViewCreated
+func goZkViewCreated(view *C.zebkit_view, h C.uintptr_t) {
+	if f, ok := lookup[func(*View)](h); ok {
+		f(newView(view))
+	}
+}
+
 //export goZkViewClosed
 func goZkViewClosed(view *C.zebkit_view) { viewClosed(view) }
 

@@ -141,6 +141,106 @@ whitespace-separated tokens; disabled when `--zebkit-ignore-env-args` is
 present, as in `zebkit-mcp`). All optional compatibility customizations stay off
 by default so embedders decide what to expose.
 
+### Browser plugins and diagnostic logs
+
+All hooks are opt-in. Give `zebkit-run` these options before `--`. File arguments accept both `--option=file` and `--option file`. An application
+can pass the corresponding `--zebkit-run-...` options directly in its own
+startup argv. The launcher never loads plugins from `ZEBKIT_ARGS` or the
+`args` array of a settings file. Treat plugins and preload files as trusted
+application code. Browser plugins have access to the host JS API.
+
+| Option | Behavior |
+|---|---|
+| `--settings=file.json` | Apply the startup settings above. |
+| `--preload=file.js` | Register a main-world script before the first page script. Repeat for ordered injection. |
+| `--hook=path` | Load a browser module, WASM binary, JSON manifest or directory containing `hook.json`. Repeat to register several plugins. |
+| `--hook-native=/absolute/path.so` | Load a trusted diagnostic library in the Browser process on Linux x86-64. Requires live logging. |
+| `--hook-log=file.jsonl` or `--hook-log=stderr` | Append structured diagnostics. Entries over 64 KiB become size warnings. The asynchronous writer drops excess events over its 4 MiB buffer and reports the count on stderr. |
+| `--hook-ui` or `--hook-ui=no-open` | Serve a local read-only viewer on a random loopback port. No-open prints a private link. Keep stderr private. |
+| `--hook-replay=file.jsonl` | Run the viewer without opening a target page. The launcher retains up to 5,000 lines or 4 MiB and reports gaps. |
+| `--dump-idl-catalog` | Print the build's IDL definitions and resolved member records as JSON and exit. Host JS can call `zebkit.idl.list()`. Fast path flags come from IDL annotations. Runtime interception coverage is measured separately. |
+
+The [browser example](../examples/hooks/browser/monitor.mjs) registers a
+synchronous function per view. Modules can instead use `zebkit.onViewCreated`
+or export an object with `onViewCreated`. The host accepts relative imports.
+Registration cannot use top-level await. WASM plugins can export `init()`
+or `on_view_created(view_id)` and import `zebkit.now_us` and `zebkit.log`. A WASM log
+uses two UTF-8 pointer/length pairs in the exported memory for topic and JSON.
+
+`zebkit_on_view_created` runs on the engine thread. Register the application
+observer before creating views. An explicit navigation in this callback
+takes precedence over the initial URL. Browser plugin observers coexist with
+application callbacks for load, title, console, window opening and navigation
+results. The application retains control of single-handler decisions. Pass NULL to unsubscribe. A single observer
+covers initial views, popups and automation-created pages. The bindings use
+`on_view_created` in Python and Rust, `OnViewCreated` in Go and
+`zebkit.onViewCreated` in JS.
+
+`zebkit_hooks_reload` and `zebkit.reloadHooks()` reread the original paths.
+Reload and static import resolution wait synchronously for file reads on a
+worker thread. They do not pump the engine event loop while waiting. Use
+local files, since slow storage can delay the caller. Each file is limited
+to 16 MiB, with a smaller limit for renderer modules.
+A successful browser registration replaces the observers and preloads for
+future views. Existing views keep their installed callbacks. Failed browser
+registration keeps the previous list and version. Top-level code runs in the
+same trusted JS host, so keep registration free of side effects. The version
+is sent to existing renderers asynchronously. Each renderer reports its PID,
+version and registration counts (`loaded`, `failed`) in `renderer.configured`.
+The renderer flushes the previous version's samples before acknowledging a
+new configuration. While a renderer has an update in flight, further reloads
+coalesce into the latest configuration. Intermediate versions may be skipped.
+With live logging enabled, remove the `renderer` field from a combined manifest
+and reload to retire its observer. Wait for that renderer's acknowledgement
+before relying on the change. Adding or removing the browser runtime requires
+a restart.
+
+A [renderer observer](../examples/hooks/diagnostics/metrics.mjs) receives
+`onContext(event, id)` in a separate V8 context on the renderer main thread.
+The manifest specifies `renderer.script` as a relative `.mjs` path and can
+set `renderer.includeWorkers` to receive worker lifecycle events. Each of
+up to eight modules (256 KiB each) runs synchronously without imports, DOM
+or host bindings. Modules may use built-in WebAssembly. A signed 32-bit
+return value produces an `observer.sample` record. An exception disables
+that module until the next configuration. The first affected event produces
+one `observer.error` with a summary in `payload.error` (up to 256 UTF-8 bytes).
+
+Each renderer shares a diagnostic isolate across its modules, with a 64 MiB
+V8 heap budget. Heap exhaustion disables sampling for that configuration.
+The watchdog requests interruption after 500 ms per module at registration
+and 100 ms per callback. These limits are best effort. External allocations
+can exceed the heap budget and a slow callback can delay the renderer.
+Use trusted modules only.
+
+Native libraries run with the application's privileges. Only pass an explicit
+path to a library and dependencies you trust. Constructors run before ABI
+negotiation. The [experimental header](../src/engine/include/zebkit/plugin.h)
+defines `zebkit_plugin_query_v1` and the browser's `ZKP_DIAGNOSTICS` extension.
+Open the log successfully before loading any libraries. During start, call
+`zkp_get_diagnostics` and subscribe once. A failed event callback disables the
+subscription and records `plugin.error` with the status code and event name.
+Callbacks receive event names, PID, local ID and
+configuration version on the engine thread. Instances stop in reverse order.
+Libraries remain loaded until process exit. See the [native example](../examples/hooks/native/README.md).
+
+Live logging also enables main-frame, subframe and worker context diagnostics.
+Pair `worker.created` with `worker.released` by PID and worker ID. The latter
+records thread shutdown, which can follow context destruction.
+The renderer sends batches of up to 32 records every 20 ms or at frame
+release. These events contain process-local IDs and configuration versions.
+A renderer that exits abruptly can lose the tail of a batch.
+
+For an independent source check, save the catalog and run
+`python3 scripts/check-idl-catalog.py catalog.json upstream/chromium/src/out/slim/gen/third_party/blink/renderer/bindings --strict`.
+The check reads the current Ninja graph and compares the names in Blink's
+generated attribute, operation and constant tables. Repeated names from
+overloads count once. Test interfaces carry `forTesting`. Pass `--report=path`
+for the constructor, legacy factory, interceptor and callback matches.
+Blink can generate additional fallback handlers and share callback classes.
+These are static checks. They do not exercise dispatch or conversion at runtime.
+
+### Embedded startup
+
 The embedded entry skips Chromium's process-wide signal-handler, locale,
 thread-name, process-title, crash-handler and environment setup. DBus session
 connections require an explicit address rather than altering the host's

@@ -702,7 +702,7 @@ if [[ -n "$build_only" ]]; then
     sandbox_helper=()
     [[ "$ZEBKIT_TARGET" == linux ]] && sandbox_helper=(scripts/sandbox-helper-test.sh tools/zebkit-run/zebkit-run.c)
     tar -C "$ZEBKIT_ROOT" --exclude=__pycache__ -cf - scripts/engine-test.sh scripts/lib.sh upstream.lock profiles tests/serve.py \
-        tests/engine bindings/python examples/pdf-plugin examples/native-host/sample.pdf examples/ui/todo.mjs \
+        tests/engine bindings/python examples/hooks src/engine/include/zebkit/plugin.h examples/pdf-plugin examples/native-host/sample.pdf examples/ui/todo.mjs \
         tools/js-bundle.mjs examples/js-libraries "$ahem_relative" \
         ${nss_headers[@]+"${nss_headers[@]}"} ${sandbox_helper[@]+"${sandbox_helper[@]}"} | tar -C "$build_only" -xf -
     if [[ -f "$real_pdf" ]]; then
@@ -1225,13 +1225,18 @@ for family in http_auth certificate user_agent console; do
     run "${family//_/-}-javascript" "${python_run[@]}" "$tests/$family.py" javascript "$bin/tools/zebkit-js" \
         "$tests/script/$family.mjs"
 done
+run reload-hooks env ZEBKIT_DIR="$package" python3 "$tests/reload_hooks.py"
+run diagnostics-hooks "${python_run[@]}" "$tests/diagnostics.py" "$bin/tools/zebkit-run"
+run run-hooks "${python_run[@]}" "$tests/run_hooks.py" "$bin/tools/zebkit-run"
 run user-agent-cdp "${python_run[@]}" "$tests/user_agent.py" cdp "$bin/tools/zebkit-run"
 run_limit=
 if npm_has "$CACHE_DIR/playwright-tools" "playwright-core@$PLAYWRIGHT_CORE_VERSION" && "$engine_test_node_ready"; then
+    run hook-viewer "${pw_node[@]}" "$tests/hook_viewer.cjs" "$CACHE_DIR/playwright-tools/node_modules/playwright-core" \
+        "$bin/tools/zebkit-run" "$work/hook-viewer" "$ZEBKIT_ROOT/examples/hooks/browser"
     run playwright-connect "${pw_node[@]}" "$tests/playwright_connect.mjs" "$CACHE_DIR/playwright-tools/node_modules/playwright-core" \
         "$bin/tools/zebkit-run" --no-sandbox --headless --user-data-dir="$work/profile-connect"
 else
-    skip "no Node.js or playwright-core $PLAYWRIGHT_CORE_VERSION: engine-test.sh --fetch" playwright-connect
+    skip "no Node.js or playwright-core $PLAYWRIGHT_CORE_VERSION: engine-test.sh --fetch" hook-viewer playwright-connect
 fi
 # Real CDP clients, Chrome's results as the reference (tests/engine/cdp_clients.mjs).
 if selected cdp-clients && "$engine_test_node_ready" && [[ "$ZEBKIT_HOST" == linux ]]; then

@@ -49,10 +49,12 @@ zebkit_view* WindowViewForTarget(std::string_view target_id) {
   return nullptr;
 }
 void NotifyWindowOpenEvent(zebkit_view* view, base::DictValue event) {
-  if (!view || !view->on_window_open_event_) return;
+  if (!view || (!view->on_window_open_event_ && !view->plugin.window_open)) return;
   auto json = base::WriteJson(event).value_or("{}");
   base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(FROM_HERE,
       base::BindOnce([](base::WeakPtr<zebkit_view> target, uint64_t generation, std::string json) {
+        if (target && target->plugin.window_open)
+          target->plugin.window_open(target.get(), json.c_str(), target->plugin.data);
         if (target && target->window_open_event_generation_ == generation &&
             target->on_window_open_event_) {
           auto function = target->on_window_open_event_; void* data = target->on_window_open_event_data_;

@@ -67,6 +67,7 @@
 #include "zebkit/engine/library_page.h"
 #include "zebkit/engine/automation.h"
 #include "zebkit/engine/automation.mojom.h"
+#include "zebkit/engine/renderer_hooks.h"
 #include "zebkit/engine/call.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/page_call.mojom.h"
@@ -237,6 +238,7 @@ void BrowserClient::ExposeInterfacesToRenderer(
     service_manager::BinderRegistry* registry,
     blink::AssociatedInterfaceRegistry* associated_registry,
     content::RenderProcessHost* render_process_host) {
+  RegisterHookHost(registry, render_process_host);
   PerformanceManagerRegistry::GetInstance()->CreateProcessNode(render_process_host);
   PerformanceManagerRegistry::GetInstance()
       ->GetBinders()
@@ -510,10 +512,12 @@ std::unique_ptr<blink::WebPrescientNetworking> RendererClient::CreatePrescientNe
 
 void RendererClient::DidInitializeWorkerContextOnWorkerThread(
     v8::Local<v8::Context> context) {
+  ObserveHookWorker();
   AutomationWorkerStarted(context);
 }
 
 void RendererClient::RenderFrameCreated(content::RenderFrame* render_frame) {
+  ObserveHookContexts(render_frame);
   InstallPrintAgent(render_frame);
   InstallChromeObject(render_frame);
   InstallMediaCaptureAgent(render_frame);

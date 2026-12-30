@@ -29,6 +29,9 @@
 #endif
 #include "zebkit/engine/host_loop.h"
 #include "zebkit/engine/startup_settings.h"
+#include "zebkit/engine/run_hooks.h"
+#include "zebkit/engine/renderer_hooks.h"
+#include "zebkit/engine/hook_log.h"
 #include "zebkit/engine/settings.h"
 #include "zebkit/engine/permissions.h"
 #include "zebkit/engine/navigation_hooks.h"
@@ -260,18 +263,13 @@ std::string SwitchValue(const std::vector<std::string>& args,
 // ZEBKIT_ARGS, and what the engine needs that the application did not say
 // (respecting ignoreDefaultArgs / --zebkit-ignore-default-args).
 std::vector<std::string> EngineArguments(
-    int argc, char** argv,
-    const DefaultArgsPolicy& initial_policy = DefaultArgsPolicy{}) {
-  std::vector<std::string> args;
+    std::vector<std::string> args, const DefaultArgsPolicy& initial_policy) {
   std::vector<std::string> positional;
-  for (int i = 0; i < argc; ++i) {
-    if (i > 0 && (!positional.empty() || strcmp(argv[i], "--") == 0))
-      positional.emplace_back(argv[i]);
-    else
-      args.emplace_back(argv[i]);
-  }
   if (args.empty())
     args.push_back("zebkit");
+  auto separator = std::find(args.begin() + 1, args.end(), "--");
+  positional.assign(separator, args.end());
+  args.erase(separator, args.end());
 
   if (!HasSwitch(args, "zebkit-ignore-env-args")) {
     if (const char* env_args = getenv("ZEBKIT_ARGS"); env_args && *env_args) {
@@ -783,6 +781,7 @@ void ContentClient::AddPlugins(std::vector<content::WebPluginInfo>* plugins) {
 void RendererClient::RenderThreadStarted() {
   // The page's locale is the system's, from base's first default ICU locale
   // (patches/1083), as Chrome's from l10n_util.
+  StartRendererHooks();
   RegisterSchemesInRenderer();
   // navigator.share(), served by the browser's ShareService (share.h).
   blink::WebRuntimeFeatures::EnableWebShare(true);
@@ -881,6 +880,8 @@ void BrowserClient::AppendExtraCommandLineSwitches(
     if (process.HasSwitch(flag))
       command_line->AppendSwitchNative(flag, process.GetSwitchValueNative(flag));
   }
+  if (LiveHookLog())
+    command_line->AppendSwitch("zebkit-log-contexts");
   AppendSchemeSwitch(command_line);
   AppendMediaSwitch(command_line);
   // A library's renderer: its heap limit (library_page.cc).
@@ -1049,7 +1050,7 @@ bool BrowserClient::CanCreateWindow(
           }));
     }
   }
-  if (opens_window && view && view->on_window_open_event_) {
+  if (opens_window && view && (view->on_window_open_event_ || view->plugin.window_open)) {
     base::DictValue event;
     event.Set("phase", "decision"); event.Set("allowed", allowed);
     event.Set("url", target_url.spec()); event.Set("frameName", frame_name);
@@ -1588,6 +1589,10 @@ int BrowserMainParts::PreMainMessageLoopRun() {
   // what the system's scheme is either way.
   StartSystemAppearance();
   net::NetModule::SetResourceProvider(&NetResourceProvider);
+  if (!StartRunHooks()) {
+    StopRunHooks();
+    return 1;
+  }
   StartCdpFromCommandLine();
   return 0;
 }
@@ -1609,7 +1614,10 @@ void BrowserMainParts::PostMainMessageLoopRun() {
   StopDownloadHooks();
   StopClientCertificateHooks();
   StopNetworkHooks();
+  zebkit_on_view_created(nullptr, nullptr);
   CloseAllViews();
+  StopRendererHooks();
+  StopRunHooks();
   Window::Shutdown();
   DCHECK(Window::windows().empty());
   // Closed contexts' profiles still waiting for their processes.
@@ -1745,8 +1753,31 @@ int zebkit_main(int argc, char** argv, zebkit_task_func ready, void* data) {
 #if BUILDFLAG(IS_LINUX)
   zebkit::PrefetchEngineFiles(argc, argv);
 #endif
-  std::vector<std::string> args = zebkit::EngineArguments(argc, argv);
+  // Parse only switches the embedder actually passed. Settings and the
+  // environment are merged later and never interpreted as plugin sources.
+  std::vector<std::string> input;
+  int end = 0;
+  for (; end < argc && (end == 0 || strcmp(argv[end], "--") != 0); ++end)
+    input.emplace_back(argv[end]);
+  if (std::ranges::find(input, "--zebkit-run-dump-idl-catalog") != input.end()) {
+    const auto catalog = zebkit::IdlCatalog();
+    if (catalog.empty()) {
+      fprintf(stderr, "zebkit: hook tools disabled at build time\n");
+      return 1;
+    }
+    return puts(catalog.c_str()) < 0 || fflush(stdout) != 0;
+  }
+  zebkit::DefaultArgsPolicy defaults;
+  bool replay = false;
   std::string problem;
+  if (!zebkit::PrepareRunHooks(&input, &defaults, &replay, &zebkit::g_application_integration, &problem)) {
+    fprintf(stderr, "zebkit: %s\n", problem.c_str());
+    return 1;
+  }
+  base::ScopedClosureRunner hooks(base::BindOnce(&zebkit::StopRunHooks));
+  auto args = zebkit::EngineArguments(std::move(input), defaults);
+  for (; end < argc; ++end)
+    args.emplace_back(argv[end]);
   if (!zebkit::PrepareUserDataDirectory(&args, &problem)) {
     fprintf(stderr, "zebkit: %s\n", problem.c_str());
     return 1;
@@ -1762,7 +1793,7 @@ int zebkit_main(int argc, char** argv, zebkit_task_func ready, void* data) {
   for (std::string& arg : args)
     engine_argv.push_back(arg.data());
   engine_argv.push_back(nullptr);
-  static base::NoDestructor<zebkit::MainDelegate> delegate(ready, data);
+  static base::NoDestructor<zebkit::MainDelegate> delegate(replay ? nullptr : ready, data);
   const int result = zebkit::RunContent(static_cast<int>(args.size()), engine_argv.data(),
                                         delegate.get());
   zebkit::DeleteTemporaryUserData();
@@ -1811,7 +1842,19 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   bool application_integration = false;
   zebkit::DefaultArgsPolicy default_args;
   std::string problem;
-  if (!zebkit::ApplyStartupSettings(settings_json, &input,
+  // Only the host's own argv can register plugins. Never inspect settings.args
+  // or ZEBKIT_ARGS for plugin sources.
+  bool replay = false;
+  if (settings_json && std::ranges::any_of(input, [](std::string_view arg) {
+        return arg.starts_with("--zebkit-run-settings=");
+      }))
+    return fail("provide settings through either argv or the settings argument");
+  if (!zebkit::PrepareRunHooks(&input, &default_args, &replay, &application_integration, &problem))
+    return fail(problem);
+  base::ScopedClosureRunner hooks(base::BindOnce(&zebkit::StopRunHooks));
+  if (replay)
+    return fail("log replay requires zebkit-run");
+  if (settings_json && !zebkit::ApplyStartupSettings(settings_json, &input,
                                     &application_integration, &default_args,
                                     &problem)) {
     return fail(problem);
@@ -1831,16 +1874,11 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
   if (!sigaction(SIGPIPE, nullptr, &current) && current.sa_handler == SIG_DFL)
     signal(SIGPIPE, SIG_IGN);
 #endif
-  std::vector<char*> input_argv;
-  for (auto& arg : input)
-    input_argv.push_back(arg.data());
-  input_argv.push_back(nullptr);
 #if BUILDFLAG(IS_MAC)
   zebkit::SetUpBundle(zebkit::LibraryDirectory());
 #endif
   auto engine = std::make_unique<EmbeddedEngine>();
-  engine->args = zebkit::EngineArguments(static_cast<int>(input.size()),
-                                         input_argv.data(), default_args);
+  engine->args = zebkit::EngineArguments(std::move(input), default_args);
   engine->args.insert(engine->args.end(), positional.begin(), positional.end());
   if (!zebkit::PrepareUserDataDirectory(&engine->args, &problem))
     return fail(problem);
@@ -1881,6 +1919,8 @@ int zebkit_init_with_settings(int argc, char** argv, const char* settings_json, 
       *error = strdup(("Engine initialization failed with exit code " + std::to_string(result)).c_str());
     return result;
   }
+  // BrowserMainParts owns the session until PostMainMessageLoopRun.
+  std::ignore = hooks.Release();
   engine->ready = true;
   g_embedded = engine.release();
   g_embedded_thread = true;
@@ -1906,6 +1946,7 @@ bool zebkit_pump(void) {
 
 bool zebkit_shutdown(void) {
   if (!g_embedded_thread || !g_embedded || !g_embedded->ready || g_embedded->pumping ||
+      zebkit::UpdatingHooks() ||
       g_embedded->thread != base::PlatformThread::CurrentRef())
     return false;
   std::unique_ptr<EmbeddedEngine> engine(g_embedded);

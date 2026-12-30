@@ -348,6 +348,7 @@ extern "C" {
     pub fn zebkit_view_get_title(view: *mut zebkit_view) -> *mut c_char;
     pub fn zebkit_view_on_load(view: *mut zebkit_view, func: Option<zebkit_load_func>, data: *mut c_void);
     pub fn zebkit_view_on_title(view: *mut zebkit_view, func: Option<zebkit_title_func>, data: *mut c_void);
+    pub fn zebkit_on_view_created(func: Option<zebkit_view_func>, data: *mut c_void);
     pub fn zebkit_view_on_close(view: *mut zebkit_view, func: Option<zebkit_view_func>, data: *mut c_void);
     pub fn zebkit_view_evaluate(
         view: *mut zebkit_view,
@@ -1395,6 +1396,7 @@ extern "C" {
     pub fn zebkit_view_stop_finding(view: *mut zebkit_view, action: zebkit_find_stop_action);
     pub fn zebkit_view_on_find(view: *mut zebkit_view, func: Option<zebkit_find_func>, data: *mut c_void);
     pub fn zebkit_view_find_result(view: *mut zebkit_view) -> *mut c_char;
+    pub fn zebkit_hooks_reload(error: *mut *mut c_char) -> c_int;
     pub fn zebkit_automation_call(
         view: *mut zebkit_view,
         method: *const c_char,

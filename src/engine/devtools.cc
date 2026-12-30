@@ -110,7 +110,7 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
       const GURL& url,
       TargetType target_type,
       bool new_window) override {
-    Window* window = Window::Create(browser_context_, url, nullptr, Window::DefaultSize());
+    Window* window = NewDevToolsWindow(browser_context_, url, Window::DefaultSize());
     // None while the engine stops: CDP's callers answer that it failed.
     if (!window || !window->web_contents())
       return nullptr;
@@ -389,9 +389,9 @@ class DevToolsManagerDelegate : public content::DevToolsManagerDelegate {
       url = GURL(url::kAboutBlankURL);
     const int width = dict.FindInt("width").value_or(0);
     const int height = dict.FindInt("height").value_or(0);
-    Window* shell = Window::Create(profile, url, nullptr,
-                                   width > 0 && height > 0 ? gfx::Size(width, height)
-                                                           : Window::DefaultSize());
+    Window* shell = NewDevToolsWindow(profile, url, width > 0 && height > 0
+                                                      ? gfx::Size(width, height)
+                                                      : Window::DefaultSize());
     if (!shell) {
       ReplyError(channel, dispatchable.CallId(), -32000, "Not supported");
       return true;

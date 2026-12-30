@@ -54,7 +54,7 @@ __all__ = [
     "app_set_menu", "app_update_menu_item", "app_menu", "app_set_badge", "app_set_progress",
     "app_request_attention", "app_set_dock_menu", "app_on_open_files", "app_on_reopen", "app_on_quit_request",
     "Tray", "DeviceChooserRequest", "EyeDropperRequest", "ShareRequest", "UNDEFINED",
-    "environment", "on_environment_changed", "capabilities", "displays", "on_displays_changed",
+    "reload_hooks", "on_view_created", "environment", "on_environment_changed", "capabilities", "displays", "on_displays_changed",
     "on_notification", "notification_clicked", "notification_closed", "on_power_event",
     "prevent_sleep", "allow_sleep", "open_external", "show_in_folder", "open_external_async", "show_in_folder_async",
 ]
@@ -270,6 +270,7 @@ _view_get_url = _declare("zebkit_view_get_url", _P, _V)
 _view_get_title = _declare("zebkit_view_get_title", _P, _V)
 _view_on_load = _declare("zebkit_view_on_load", None, _V, _LOAD, _P)
 _view_on_title = _declare("zebkit_view_on_title", None, _V, _TITLE, _P)
+_on_view_created = _declare("zebkit_on_view_created", None, _VIEW, _P)
 _view_on_close = _declare("zebkit_view_on_close", None, _V, _VIEW, _P)
 _POPUP_BLOCKED = ctypes.CFUNCTYPE(None, _V, _S, _P)
 _WINDOW_OPEN = ctypes.CFUNCTYPE(None, _V, _V, _S, _P)
@@ -748,6 +749,7 @@ class PermissionRequest:
 _view_popup_policy = _declare("zebkit_view_set_popup_policy", _B, _V, _I)
 _view_get_popup_policy = _declare("zebkit_view_get_popup_policy", _I, _V)
 _view_on_popup_blocked = _declare("zebkit_view_on_popup_blocked", None, _V, _POPUP_BLOCKED, _P)
+_hooks_reload = _declare("zebkit_hooks_reload", ctypes.c_int, ctypes.POINTER(_P))
 _view_evaluate = _declare("zebkit_view_evaluate", None, _V, _S, _RESULT, _P)
 _view_grant = _declare("zebkit_view_grant", None, _V, _S, _U, _S)
 _view_bind = _declare("zebkit_view_bind", None, _V, _S, _BIND, _P)
@@ -874,6 +876,30 @@ def environment():
     _require_thread("environment()")
     value = _string(_get_environment())
     return json.loads(value) if value else None
+
+
+_view_created_callback = None
+_created_views = {}
+
+
+def reload_hooks():
+    """Reload registered browser plugins for future views."""
+    _require_thread("reload_hooks()")
+    error = _P()
+    version = _hooks_reload(ctypes.byref(error))
+    if not version:
+        _raise(error, "cannot reload hooks")
+    return version
+
+
+def on_view_created(function):
+    """Call function(view) when each view is created, including popups. None stops."""
+    global _view_created_callback
+    _require_thread("on_view_created()")
+    previous = _view_created_callback
+    _view_created_callback = _VIEW(_guard(lambda handle, _: function(View._adopt(handle)))) if function else None
+    _on_view_created(_view_created_callback or _VIEW(), None)
+    _retire(previous)
 
 
 def on_environment_changed(function):
@@ -2849,10 +2875,7 @@ class _ViewOffscreen:
                                         scale, ctypes.byref(error))
         if not handle:
             _raise(error, "cannot create an off-screen view")
-        view = cls.__new__(cls)
-        view._handle = handle
-        view._initialize_callbacks()
-        return view
+        return cls._adopt(handle)
 
     @property
     def is_offscreen(self):
@@ -3562,17 +3585,19 @@ class Pdf(_PdfMore, _PdfRest):
 class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
     """A page, in a window when the machine has a display."""
 
-    def __init__(self, url=None, width=0, height=0, options=None, context=None):
-        """A view loading url. options (<zebkit/window.h>): the window's, before
-        it is made, such as {"frame": "overlay", "show": False}; width and
-        height go into them. context: a Context of its own cookies and
-        storage, else the default one."""
+    def __new__(cls, url=None, width=0, height=0, options=None, context=None):
+        """Create a view and reuse the wrapper a creation observer may have adopted."""
         _require_thread("View()")
+        handle = cls._create(url, width, height, options, context)
+        return cls._adopt(handle)
+
+    @staticmethod
+    def _create(url, width, height, options, context):
         context_handle = context._check() if context is not None else None
         if options is None and context_handle:
-            self._handle = _view_new_in(context_handle, url.encode() if url else None, width, height)
+            handle = _view_new_in(context_handle, url.encode() if url else None, width, height)
         elif options is None:
-            self._handle = _view_new(url.encode() if url else None, width, height)
+            handle = _view_new(url.encode() if url else None, width, height)
         else:
             given = dict(options)
             if width:
@@ -3580,13 +3605,13 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
             if height:
                 given.setdefault("height", height)
             error = _P()
-            self._handle = _view_new_with_options(context_handle, url.encode() if url else None,
+            handle = _view_new_with_options(context_handle, url.encode() if url else None,
                                                   json.dumps(given).encode(), ctypes.byref(error))
-            if not self._handle:
+            if not handle:
                 _raise(error, "cannot create a view with these window options")
-        if not self._handle:
+        if not handle:
             raise Error("cannot create a view")
-        self._initialize_callbacks()
+        return handle
 
     @property
     def window(self):
@@ -3631,13 +3656,16 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
 
     @classmethod
     def _adopt(cls, handle):
-        """Wrap a newly created native popup exactly once, from its creation callback."""
-        view = cls.__new__(cls)
+        """Reuse the wrapper installed by an earlier creation notification."""
+        if handle in _created_views:
+            return _created_views[handle]
+        view = object.__new__(cls)
         view._handle = handle
         view._initialize_callbacks()
         return view
 
     def _initialize_callbacks(self):
+        _created_views[self._handle] = self
         self._callbacks = {}
         self._on_close_user = None
         self._close_hooks = []
@@ -3658,6 +3686,7 @@ class View(_ViewCore, _ViewEmbed, _ViewOffscreen, _ViewPage, _ViewMedia):
         _retire(previous)
 
     def _closed_by_engine(self, handle, data):
+        _created_views.pop(handle, None)
         self._closed = True
         _alive.discard(self)
         try:

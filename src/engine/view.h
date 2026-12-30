@@ -106,6 +106,10 @@ void ClosePdfsOfGoneDocuments(const zebkit_view* view,
 // Those an application's script opened, when it ends.
 void ClosePdfsOfScript(const void* script);
 
+// CDP targets usually need only a Window. Adopt them before navigation when
+// a host observes creation or the launcher has preloads or plugins.
+Window* NewDevToolsWindow(content::BrowserContext* profile, const GURL& url, const gfx::Size& size);
+
 // The view of a page, or null.
 zebkit_view* ViewOf(content::WebContents* contents);
 // Closes @view as a task, when it is still open then: for a view closed by
@@ -187,6 +191,7 @@ struct zebkit_view : public content::WebContentsObserver,
   // Loads @url, once the scripts for new documents that were just asked
   // for (zebkit.*, zebkit_view_add_script()) are in place.
   void LoadUrl(const GURL& url);
+  void LoadInitialUrl(const GURL& url);
   void Reload();
   void GoBack();
   void GoForward();
@@ -281,6 +286,17 @@ struct zebkit_view : public content::WebContentsObserver,
   // after the fact, as a task.
   void TellProcess(bool responsiveness, base::DictValue event);
 
+  // The browser plugin host fans these observations out to its subscribers.
+  // It never owns an application's decision or event slots.
+  struct PluginObserver {
+    zebkit_load_func load = nullptr;
+    zebkit_title_func title = nullptr;
+    zebkit_console_func console = nullptr;
+    zebkit_window_open_event_func window_open = nullptr;
+    zebkit_navigation_result_func navigation = nullptr;
+    void* data = nullptr;
+  } plugin;
+  bool creating_ = false;
   zebkit_load_func on_load_ = nullptr;
   // Made without a URL: the about:blank it starts on is not reported.
   bool quiet_blank_ = false;
@@ -337,6 +353,7 @@ struct zebkit_view : public content::WebContentsObserver,
   uint64_t console_generation_ = 0;
   size_t console_pending_ = 0;
   uint64_t console_dropped_ = 0;
+  uint64_t plugin_console_dropped_ = 0;
   zebkit_certificate_func on_certificate_ = nullptr;
   void* on_certificate_data_ = nullptr;
   zebkit_certificate_result_func on_certificate_result_ = nullptr;
@@ -553,6 +570,7 @@ struct zebkit_view : public content::WebContentsObserver,
   // Until the browser has the scripts for new documents (zebkit.*, and the
   // application's), a load waits: a document committed first would be
   // without them.
+  bool SetupPending() const;
   int scripts_pending_ = 0;
   std::optional<GURL> deferred_load_;
   bool deferred_load_posted_ = false;

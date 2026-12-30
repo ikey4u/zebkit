@@ -299,7 +299,7 @@ fn parse(args: &[String], bounds: &mut Bounds) -> Options {
             // Code the engine would load or programs it would start.
             "load-extension", "disable-extensions-except", "renderer-cmd-prefix", "utility-cmd-prefix", "gpu-launcher", "zygote-cmd-prefix", "browser-subprocess-path",
             // Startup-argument overrides that could bypass zebkit-mcp's own flags.
-            "zebkit-ignore-default-args", "zebkit-ignore-env-args",
+            "zebkit-ignore-default-args", "zebkit-ignore-env-args", "zebkit-run-", "zebkit-log-contexts",
         ];
         let name = switch.trim_start_matches('-').to_ascii_lowercase();
         if !switch.starts_with('-') || refused.iter().any(|refused| name.starts_with(refused)) {

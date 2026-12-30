@@ -26,6 +26,7 @@ static uintptr_t handle(void *data) { return (uintptr_t)data; }
 void zk_task(void *data) { goZkTask(handle(data)); }
 void zk_text(const char *text, void *data) { goZkText((char *)text, handle(data)); }
 void zk_view_text(zebkit_view *view, const char *text, void *data) { goZkText((char *)text, handle(data)); }
+void zk_view_created(zebkit_view *view, void *data) { goZkViewCreated(view, handle(data)); }
 void zk_view_closed(zebkit_view *view, void *data) { goZkViewClosed(view); }
 void zk_load(zebkit_view *view, zebkit_load_event event, const char *url, void *data) {
     goZkLoad((int)event, (char *)url, handle(data));

@@ -62,6 +62,23 @@ impl BitOr for Allow {
 }
 
 pub(crate) use crate::Slot;
+thread_local! {
+    static CREATED: Slot<dyn FnMut(View)> = const { Slot::new() };
+    static VIEWS: RefCell<HashMap<*mut sys::zebkit_view, std::rc::Weak<Inner>>> = RefCell::new(HashMap::new());
+}
+
+/// Observe new views (including popups) on the engine thread. None stops.
+pub fn on_view_created<F: FnMut(View) + 'static>(function: Option<F>) {
+    require_engine_thread("on_view_created()");
+    let enabled = function.is_some();
+    CREATED.with(|slot| slot.set(function.map(|f| Box::new(f) as Box<dyn FnMut(View)>)));
+    unsafe { sys::zebkit_on_view_created(enabled.then_some(created as _), std::ptr::null_mut()) }
+}
+
+unsafe extern "C" fn created(view: *mut sys::zebkit_view, _: *mut c_void) {
+    CREATED.with(|slot| slot.call(|f| f(View::wrap(view))));
+}
+
 type LoadFunction = dyn FnMut(LoadEvent, &str);
 
 /// The policy for future new windows of one view.
@@ -282,7 +299,11 @@ impl View {
 
     /// The view the engine made, with the callbacks every view has.
     pub(crate) fn wrap(raw: *mut sys::zebkit_view) -> View {
+        if let Some(inner) = VIEWS.with(|views| views.borrow().get(&raw).and_then(std::rc::Weak::upgrade)) {
+            return View { inner };
+        }
         let inner = Rc::new(Inner::new(raw));
+        VIEWS.with(|views| views.borrow_mut().insert(raw, Rc::downgrade(&inner)));
         // The engine holds one reference until the view closes.
         let data = Rc::into_raw(inner.clone()).cast_mut().cast::<c_void>();
         unsafe {
@@ -884,7 +905,8 @@ unsafe extern "C" fn on_title(_view: *mut sys::zebkit_view, title: *const c_char
     inner.on_title.call(|function| function(&title));
 }
 
-unsafe extern "C" fn on_close(_view: *mut sys::zebkit_view, data: *mut c_void) {
+unsafe extern "C" fn on_close(view: *mut sys::zebkit_view, data: *mut c_void) {
+    VIEWS.with(|views| views.borrow_mut().remove(&view));
     // The engine's reference, which this is the last use of.
     let inner = Rc::from_raw(data.cast_const().cast::<Inner>());
     inner.raw.set(std::ptr::null_mut());

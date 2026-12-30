@@ -64,6 +64,20 @@ type View struct {
 	binds   map[string]*slot
 }
 
+var createdSlot slot
+
+// OnViewCreated calls function for every new view, including popups. Nil stops.
+func OnViewCreated(function func(*View)) {
+	onEngineThread()
+	if function == nil {
+		C.zebkit_on_view_created(nil, nil)
+		createdSlot.clear()
+		return
+	}
+	h := createdSlot.set(function)
+	C.zebkit_on_view_created(C.zebkit_view_func(C.zk_view_created), data(h))
+}
+
 // views are the engine's views that have a View, on the engine's thread.
 var views = map[*C.zebkit_view]*View{}
 

@@ -38,6 +38,14 @@ use std::collections::{HashMap, VecDeque};
 use std::os::raw::{c_char, c_int, c_void};
 use std::rc::Rc;
 
+/// Reload registered browser plugins for future views.
+pub fn reload_hooks() -> Result<i32, Error> {
+    crate::engine::require_engine_thread("reload_hooks()");
+    let mut error = std::ptr::null_mut();
+    let version = unsafe { sys::zebkit_hooks_reload(&mut error) };
+    if version == 0 { Err(unsafe { crate::take_error(error, "cannot reload hooks") }) } else { Ok(version) }
+}
+
 /// The commands the engine has, by their protocol names.
 pub fn commands() -> Vec<String> {
     let text = unsafe { take_string(sys::zebkit_automation_commands()) }.unwrap_or_default();

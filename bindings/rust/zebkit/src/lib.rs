@@ -111,7 +111,7 @@ pub fn win_startup() -> Option<i32> {
     unsafe { zebkit_rs::zebkit_win_startup(&mut code) }.then_some(code)
 }
 
-pub use view::{Allow, Call, LoadEvent, NativeWindow, NavigationAction, PermissionState, PopupPolicy, View};
+pub use view::{on_view_created, Allow, Call, LoadEvent, NativeWindow, NavigationAction, PermissionState, PopupPolicy, View};
 
 /// The raw bindings this crate is built on.
 pub use zebkit_rs as sys;

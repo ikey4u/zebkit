@@ -253,6 +253,15 @@ class HookRequests {
   static void Report(base::WeakPtr<zebkit_view> view, base::DictValue event) {
     if (!view)
       return;
+    if constexpr (requires { Traits::kObservation; }) {
+      if (view->plugin.*(Traits::kObservation)) {
+        base::SingleThreadTaskRunner::GetCurrentDefault()->PostTask(
+            FROM_HERE, base::BindOnce([](base::WeakPtr<zebkit_view> page, std::string json) {
+              if (page && page->plugin.*(Traits::kObservation))
+                (page->plugin.*(Traits::kObservation))(page.get(), json.c_str(), page->plugin.data);
+            }, view, base::WriteJson(event).value_or("{}")));
+      }
+    }
     zebkit_view* teller = view->Decider(Traits::kResult);
     if (!teller || !(teller->*(Traits::kResult)))
       return;

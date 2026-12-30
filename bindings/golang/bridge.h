@@ -35,6 +35,7 @@ bool zk_on_engine_thread(void);
 void zk_task(void *data);
 void zk_text(const char *text, void *data);
 void zk_view_text(zebkit_view *view, const char *text, void *data);
+void zk_view_created(zebkit_view *view, void *data);
 void zk_view_closed(zebkit_view *view, void *data);
 void zk_load(zebkit_view *view, zebkit_load_event event, const char *url, void *data);
 void zk_result(zebkit_view *view, const char *json, const char *error, void *data);

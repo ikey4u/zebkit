@@ -35,6 +35,7 @@
 namespace zebkit {
 namespace {
 struct Traits {
+  static constexpr auto kObservation = &zebkit_view::PluginObserver::navigation;
   struct Decision {
     zebkit_navigation_action action = ZEBKIT_NAVIGATION_CONTINUE;
     std::optional<GURL> replacement;

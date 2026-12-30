@@ -55,6 +55,8 @@
 #include "v8/include/v8-script.h"
 #include "v8/include/v8-typed-array.h"
 #include "zebkit/engine/path_utf8.h"
+#include "zebkit/engine/run_hooks.h"
+#include "zebkit/engine/hook_log.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/include/zebkit/automation.h"
 #include "zebkit/engine/include/zebkit/embed.h"
@@ -231,6 +233,8 @@ constexpr char kBootstrap[] = R"js((function (native) {
       this.#id = adoption?.key === VIEW_ADOPT ? adoption.id
           : context ? native.more('view-new-in', contextId(context), String(url), width, height, options)
           : native.viewNew(String(url), width, height, options);
+      // A synchronous creation callback can already have adopted this view.
+      if (views.has(this.#id)) return views.get(this.#id);
       viewIds.set(this, this.#id);
       views.set(this.#id, this);
       // One function per name: a second 'close' would replace the first.
@@ -242,7 +246,18 @@ constexpr char kBootstrap[] = R"js((function (native) {
     #emit(name, ...args) { for (const fn of this.#handlers[name]) fn(...args); }
     on(name, fn) {
       if (!this.#handlers[name]) throw new Error(`a view has no event "${name}"`);
-      this.#handlers[name].push(fn);
+      if (native.pluginHost && LAZY_EVENTS.has(name) && name !== 'console' && name !== 'navigation-result')
+        throw new Error('Browser plugins cannot own the host event ' + name);
+      if (native.pluginHost) {
+        const owner = pluginName;
+        this.#handlers[name].push((...args) => {
+          const previous = pluginName;
+          pluginName = owner;
+          try { fn(...args); }
+          catch (error) { log('plugin.error', {message: String(error)}); }
+          finally { pluginName = previous; }
+        });
+      } else this.#handlers[name].push(fn);
       if (LAZY_EVENTS.has(name)) this.#listen(name);
       return this;
     }
@@ -582,6 +597,26 @@ constexpr char kBootstrap[] = R"js((function (native) {
   });
 
   const pdf = (__ZEBKIT_PDF__)(call);
+  let observers = [], registering = null;
+  let disposers = [], staged = [];
+  function dispose(batch) {
+    const previous = pluginName;
+    for (const [owner, fn] of batch.reverse()) {
+      pluginName = owner;
+      try { fn(); } catch (err) { log('plugin.error', {message:String(err)}); }
+    }
+    pluginName = previous;
+  }
+  let pluginName = 'host';
+  const log = (topic, payload = null) => native.hookLog(pluginName, String(topic), JSON.stringify(payload));
+  const observe = fn => {
+    if (!native.pluginHost) {
+      native.onViewCreated(fn == null ? null : id => fn(viewFor(id)));
+      return;
+    }
+    if (typeof fn !== 'function') throw new TypeError('Expected a view observer');
+    (registering ?? observers).push([pluginName, fn]);
+  };
   globalThis.zebkit = Object.freeze({
     ui: native.ui,
     version: native.version,
@@ -592,6 +627,10 @@ constexpr char kBootstrap[] = R"js((function (native) {
     capabilities: () => native.capabilities(),
     // What the system says of how things should look; its changes to fn.
     environment: () => native.environment(),
+    idl: Object.freeze({list: () => JSON.parse(native.idlCatalog())}),
+    reloadHooks: () => native.more('reload-hooks'),
+    onViewCreated: observe,
+    log,
     onEnvironmentChanged: (fn) => native.onEnvironmentChanged(typeof fn === 'function' ? fn : null),
     // The system's services for the application (docs/SYSTEM_INTEGRATION.md, 12 to 14).
     displays: () => native.system('displays'),
@@ -715,6 +754,64 @@ constexpr char kBootstrap[] = R"js((function (native) {
     canvas: pdf.canvas,
     text: pdf.text,
   });
+  if (native.pluginHost) {
+    native.onViewCreated(id => {
+      const view = viewFor(id);
+      for (const [name, fn] of observers) {
+        const previous = pluginName;
+        pluginName = name;
+        try { fn(view); }
+        catch (err) { log('plugin.error', {message: String(err)}); }
+        finally { pluginName = previous; }
+      }
+    });
+    return (name, entry) => {
+      // The native loader brackets each batch. Keep the old array alive for
+      // any creation event already iterating it.
+      if (name === null) {
+        if (entry === null) registering = [];
+        else {
+          if (entry) {
+            const retired = disposers;
+            observers = registering;
+            disposers = staged;
+            dispose(retired);
+          } else dispose(staged);
+          staged = [];
+          registering = null;
+          pluginName = 'host';
+        }
+        return;
+      }
+      pluginName = name;
+      if (entry instanceof Uint8Array) {
+        let wasm;
+        const read = (ptr, len) => {
+          const memory = wasm?.exports.memory;
+          if (!(memory instanceof WebAssembly.Memory)) throw new Error('Expected exported memory');
+          if (ptr < 0 || len < 0 || len > 65536 || ptr + len > memory.buffer.byteLength)
+            throw new RangeError('Invalid WASM log range');
+          return new TextDecoder().decode(new Uint8Array(memory.buffer, ptr, len));
+        };
+        wasm = new WebAssembly.Instance(new WebAssembly.Module(entry), {
+          zebkit: {
+            log: (t, n, p, m) => native.hookLog(name, read(t,n), read(p,m)),
+            now_us: () => BigInt(Date.now()) * 1000n,
+          }
+        });
+        const {init, on_view_created} = wasm.exports;
+        if (!init && !on_view_created) throw new Error('Expected init or on_view_created export');
+        if (init) init();
+        if (wasm.exports.dispose) staged.push([name, () => wasm.exports.dispose()]);
+        if (on_view_created) observe(view => on_view_created(viewId(view)));
+      } else if (entry) {
+        const plugin = entry.default ?? entry;
+        if (typeof plugin.dispose === 'function') staged.push([name, () => plugin.dispose()]);
+        if (typeof plugin === 'function') observe(plugin);
+        else if (plugin.onViewCreated) observe(view => plugin.onViewCreated(view));
+      }
+    };
+  }
 }))js";
 
 // The bootstrap with zebkit.pdf's wrapper in it (pdf_script.h).
@@ -901,7 +998,10 @@ class EnteringTaskRunner : public base::SingleThreadTaskRunner {
 }  // namespace
 
 struct zebkit_script {
-  explicit zebkit_script(std::vector<std::string> args);
+  explicit zebkit_script(std::vector<std::string> args, bool plugin_host = false);
+  void ViewCreated(zebkit_view* view);
+  bool InstallPlugins(const std::vector<zebkit::BrowserPlugin>& plugins, std::string* error);
+  bool InstallPlugin(const zebkit::BrowserPlugin& plugin, std::string* error);
   ~zebkit_script();
 
   v8::Isolate* isolate() { return holder_->isolate(); }
@@ -1005,7 +1105,7 @@ struct zebkit_script {
   // An error nothing caught: to stderr, and the program fails as it ends.
   void Uncaught(const std::string& text);
 
-  v8::MaybeLocal<v8::Module> LoadModule(const base::FilePath& path);
+  v8::MaybeLocal<v8::Module> LoadModule(const base::FilePath& path, const std::string* source = nullptr);
   static v8::MaybeLocal<v8::Module> Resolve(
       v8::Local<v8::Context> context,
       v8::Local<v8::String> specifier,
@@ -1036,6 +1136,7 @@ struct zebkit_script {
   static void ViewWindow(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void Capabilities(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void Environment(const v8::FunctionCallbackInfo<v8::Value>& info);
+  static void OnViewCreated(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void OnEnvironmentChanged(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void System(const v8::FunctionCallbackInfo<v8::Value>& info);
   static void OnSystem(const v8::FunctionCallbackInfo<v8::Value>& info);
@@ -1137,6 +1238,8 @@ struct zebkit_script {
   std::unique_ptr<gin::IsolateHolder> holder_;
   v8::Global<v8::Context> context_;
   v8::Global<v8::Function> view_factory_;
+  v8::Global<v8::Function> install_plugin_;
+  bool plugin_host_ = false;
   std::vector<std::string> args_;
 
   std::map<std::string, v8::Global<v8::Module>> modules_;
@@ -1194,8 +1297,9 @@ MenuTarget& MenuOwner(bool dock) {
 
 }  // namespace zebkit
 
-zebkit_script::zebkit_script(std::vector<std::string> args)
+zebkit_script::zebkit_script(std::vector<std::string> args, bool plugin_host)
     : args_(std::move(args)) {
+  plugin_host_ = plugin_host;
   static bool initialized = false;
   if (!initialized) {
     // --js-flags are the host script's V8's too, as Electron's main
@@ -1242,6 +1346,8 @@ zebkit_script::zebkit_script(std::vector<std::string> args)
 
 zebkit_script::~zebkit_script() {
   // The engine's function for the environment holds this script.
+  if (!plugin_host_ && system_functions_.contains("view-created"))
+    zebkit_on_view_created(nullptr, nullptr);
   if (!environment_function_.IsEmpty())
     zebkit_on_environment_changed(nullptr, nullptr);
   // What the system would tell this script, and its trays.
@@ -1284,7 +1390,7 @@ zebkit_script::~zebkit_script() {
   // navigation would stall until its deadline. A setter can close a view.
   std::vector<std::pair<base::WeakPtr<zebkit_view>, std::set<std::string>>> kept;
   for (const auto& [id, entry] : views_)
-    if (entry.view) kept.emplace_back(entry.view->GetWeakPtr(), entry.bound);
+    if (!plugin_host_ && entry.view) kept.emplace_back(entry.view->GetWeakPtr(), entry.bound);
   weak_factory_.InvalidateWeakPtrs();
   for (const auto& [view, bound] : kept) {
     for (const std::string& name : bound)
@@ -1320,6 +1426,7 @@ zebkit_script::~zebkit_script() {
     // this would release theirs into an isolate that is gone.
     ui_listener_.Reset();
     view_factory_.Reset();
+    install_plugin_.Reset();
     system_functions_.clear();
     environment_function_.Reset();
     unhandled_.clear();
@@ -1352,6 +1459,15 @@ void zebkit_script::Install() {
   v8::Local<v8::Object> native = v8::Object::New(isolate());
   SetMethod(native, "call", &Call);
   SetMethod(native, "print", &Print);
+  std::ignore = native->Set(context, String8(isolate(), "pluginHost"),
+                            v8::Boolean::New(isolate(), plugin_host_));
+  SetMethod(native, "idlCatalog", [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    info.GetReturnValue().Set(String8(info.GetIsolate(), zebkit::IdlCatalog()));
+  });
+  SetMethod(native, "hookLog", [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    auto* isolate = info.GetIsolate();
+    zebkit::HookLog(Utf8(isolate, info[1]), Utf8(isolate, info[2]), Utf8(isolate, info[0]));
+  });
   SetMethod(native, "setTimer", &SetTimer);
   SetMethod(native, "clearTimer", &ClearTimer);
   SetMethod(native, "quit", &Quit);
@@ -1359,6 +1475,7 @@ void zebkit_script::Install() {
   SetMethod(native, "viewWindow", &ViewWindow);
   SetMethod(native, "capabilities", &Capabilities);
   SetMethod(native, "environment", &Environment);
+  SetMethod(native, "onViewCreated", &OnViewCreated);
   SetMethod(native, "onEnvironmentChanged", &OnEnvironmentChanged);
   SetMethod(native, "system", &System);
   SetMethod(native, "onSystem", &OnSystem);
@@ -1369,14 +1486,19 @@ void zebkit_script::Install() {
   SetMethod(native, "viewNativeWindow", &ViewNativeWindow);
   SetMethod(native, "viewExportNativeWindow", &ViewExportNativeWindow);
   SetMethod(native, "viewOn", &ViewOn);
-  SetMethod(native, "viewPermission", &ViewPermission);
+  // Decision handlers are exclusive to the embedder.
+  auto exclusive = [](const v8::FunctionCallbackInfo<v8::Value>& info) {
+    info.GetIsolate()->ThrowException(v8::Exception::Error(
+        String8(info.GetIsolate(), "Only the host can register this handler")));
+  };
+  SetMethod(native, "viewPermission", plugin_host_ ? +exclusive : &ViewPermission);
   SetMethod(native, "permissionRequest", &PermissionRequest);
-  SetMethod(native, "viewNavigation", &ViewNavigation);
-  SetMethod(native, "viewCertificate", &ViewCertificate);
+  SetMethod(native, "viewNavigation", plugin_host_ ? +exclusive : &ViewNavigation);
+  SetMethod(native, "viewCertificate", plugin_host_ ? +exclusive : &ViewCertificate);
   SetMethod(native, "certificateRequest", &CertificateRequest);
-  SetMethod(native, "viewHttpAuth", &ViewHttpAuth);
+  SetMethod(native, "viewHttpAuth", plugin_host_ ? +exclusive : &ViewHttpAuth);
   SetMethod(native, "httpAuthRequest", &HttpAuthRequest);
-  SetMethod(native, "viewHook", &ViewHookFunction);
+  SetMethod(native, "viewHook", plugin_host_ ? +exclusive : &ViewHookFunction);
   SetMethod(native, "viewHookTimeout", &ViewHookTimeout);
   SetMethod(native, "viewHookCall", &ViewHookCall);
   SetMethod(native, "hookRequest", &HookRequest);
@@ -1385,7 +1507,7 @@ void zebkit_script::Install() {
   SetMethod(native, "viewEvaluate", &ViewEvaluate);
   SetMethod(native, "viewUserAgentOverride", &ViewUserAgentOverride);
   SetMethod(native, "viewGrant", &ViewGrant);
-  SetMethod(native, "viewBind", &ViewBind);
+  SetMethod(native, "viewBind", plugin_host_ ? +exclusive : &ViewBind);
   SetMethod(native, "uiCommit", &UiCommit);
   SetMethod(native, "uiDump", &UiDump);
   SetMethod(native, "uiAct", &UiAct);
@@ -1448,11 +1570,11 @@ void zebkit_script::Install() {
           .ToLocalChecked();
   v8::Local<v8::Value> bootstrap = script->Run(context).ToLocalChecked();
   v8::Local<v8::Value> argv[] = {native};
-  if (bootstrap.As<v8::Function>()
-          ->Call(context, v8::Undefined(isolate()), 1, argv)
-          .IsEmpty()) {
+  v8::Local<v8::Value> result;
+  if (!bootstrap.As<v8::Function>()->Call(context, v8::Undefined(isolate()), 1, argv).ToLocal(&result))
     Report(try_catch);
-  }
+  else if (plugin_host_)
+    install_plugin_.Reset(isolate(), result.As<v8::Function>());
 }
 
 void zebkit_script::ReportUnhandledRejections() {
@@ -1771,6 +1893,27 @@ void zebkit_script::Environment(const v8::FunctionCallbackInfo<v8::Value>& info)
   }
   zebkit_free(json);
   info.GetReturnValue().Set(value);
+}
+
+void zebkit_script::OnViewCreated(const v8::FunctionCallbackInfo<v8::Value>& info) {
+  auto* self = From(info);
+  if (!info[0]->IsFunction()) {
+    self->system_functions_.erase("view-created");
+    zebkit_on_view_created(nullptr, nullptr);
+    return;
+  }
+  self->system_functions_["view-created"].Reset(info.GetIsolate(), info[0].As<v8::Function>());
+  if (!self->plugin_host_)
+    zebkit_on_view_created([](zebkit_view* view, void* data) {
+      static_cast<zebkit_script*>(data)->ViewCreated(view);
+    }, self);
+}
+
+void zebkit_script::ViewCreated(zebkit_view* view) {
+  Scope scope(this);
+  const int id = WrapView(view);
+  CallFunction(system_functions_.at("view-created").Get(isolate()),
+               {v8::Integer::New(isolate(), id)});
 }
 
 void zebkit_script::OnEnvironmentChanged(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -2501,6 +2644,12 @@ void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
                              info[4]->IsString() ? headers.c_str() : nullptr, bytes.data(), bytes.size());
     }
     info.GetReturnValue().Set(true);
+  } else if (kind == "reload-hooks") {
+    char* error = nullptr;
+    int version = zebkit_hooks_reload(&error);
+    if (!version)
+      return take_error(error, "cannot reload browser hooks");
+    info.GetReturnValue().Set(version);
   } else if (kind == "automation-call" || kind == "automation-pixels") {
     zebkit_view* view = view_at(1);
     if (!view)
@@ -3182,6 +3331,26 @@ void zebkit_script::ViewListen(zebkit_script* self, ViewEntry* entry, const std:
     }
     raw_ptr<ViewHook> hook;
   };
+  if (self->plugin_host_) {
+    if (name == "console" || name == "navigation-result") {
+      // The listener lives on the same view as the plugin wrapper.
+      if (name == "console")
+        view->plugin.console = [](zebkit_view*, const char* json, void* data) {
+          Call call(data);
+          if (!call.script()) return;
+          Scope scope(call.script());
+          call.Event("console", {JsonValueOf(call.isolate(), call.script()->context(), json)});
+        };
+      else
+        view->plugin.navigation = [](zebkit_view*, const char* json, void* data) {
+          Call call(data);
+          if (!call.script()) return;
+          Scope scope(call.script());
+          call.Event("navigation-result", {JsonValueOf(call.isolate(), call.script()->context(), json)});
+        };
+    }
+    return;
+  }
   if (name == "new-window") {
     zebkit_view_on_new_window(view, [](zebkit_view*, const char* url, void* data) {
       Call call(data);
@@ -3431,9 +3600,7 @@ int zebkit_script::WrapView(zebkit_view* view) {
   // The hook lives as long as the view: freed when it closes.
   auto* hook = new ViewHook{this->weak_factory_.GetWeakPtr(), id};
   this->views_[id].hook = hook;
-  zebkit_view_on_load(
-      view,
-      [](zebkit_view*, zebkit_load_event event, const char* url, void* data) {
+  auto load = [](zebkit_view*, zebkit_load_event event, const char* url, void* data) {
         auto* hook = static_cast<ViewHook*>(data);
         if (!hook->script)
           return;
@@ -3444,11 +3611,8 @@ int zebkit_script::WrapView(zebkit_view* view) {
         hook->script->ViewEvent(hook->id, "load",
                                 {String8(isolate, kNames[event]),
                                  String8(isolate, url ? url : "")});
-      },
-      hook);
-  zebkit_view_on_title(
-      view,
-      [](zebkit_view*, const char* title, void* data) {
+      };
+  auto title = [](zebkit_view*, const char* title, void* data) {
         auto* hook = static_cast<ViewHook*>(data);
         if (!hook->script)
           return;
@@ -3456,58 +3620,8 @@ int zebkit_script::WrapView(zebkit_view* view) {
         hook->script->ViewEvent(
             hook->id, "title",
             {String8(hook->script->isolate(), title ? title : "")});
-      },
-      hook);
-  zebkit_view_on_close(
-      view,
-      [](zebkit_view* closing, void* data) {
-        // What ViewListen subscribed to with this hook stops here. The page's
-        // automation outlives the view a little and can still send it events
-        // as its page goes (the Playwright endpoint needs those): the hook is
-        // freed after this task, not now, and finds no view by then.
-        zebkit_view_on_new_window(closing, nullptr, nullptr);
-        zebkit_view_on_drop(closing, nullptr, nullptr);
-        zebkit_view_on_dialog(closing, nullptr, nullptr);
-        zebkit_view_on_dialog_closed(closing, nullptr, nullptr);
-        zebkit_view_on_find(closing, nullptr, nullptr);
-        zebkit_view_on_drag_start(closing, nullptr, nullptr);
-        zebkit_view_on_drag_end(closing, nullptr, nullptr);
-        zebkit_view_on_frame(closing, nullptr, nullptr);
-        zebkit_view_on_caret(closing, nullptr, nullptr);
-        zebkit_view_on_cursor(closing, nullptr, nullptr);
-        zebkit_view_on_popup(closing, nullptr, nullptr);
-        zebkit_view_on_authentication(closing, nullptr, nullptr);
-        zebkit_view_on_popup_blocked(closing, nullptr, nullptr);
-        zebkit_view_on_permission_result(closing, nullptr, nullptr);
-        zebkit_view_on_navigation_result(closing, nullptr, nullptr);
-        zebkit_view_on_console(closing, nullptr, nullptr);
-        zebkit_view_on_window_state(closing, nullptr, nullptr);
-        zebkit_view_on_certificate_result(closing, nullptr, nullptr);
-        zebkit_view_on_http_auth_result(closing, nullptr, nullptr);
-        auto* hook = static_cast<ViewHook*>(data);
-        if (hook->script)
-          hook->script->ViewClosed(hook->id);
-        base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, hook);
-      },
-      hook);
-  zebkit_view_on_window_open(view,
-      [](zebkit_view*, zebkit_view* child, const char*, void* data) {
-        auto* hook = static_cast<ViewHook*>(data);
-        if (!hook->script) return;
-        auto* script = hook->script.get();
-        Scope scope(script);
-        const int id = script->WrapView(child);
-        v8::Local<v8::Value> argument = v8::Integer::New(script->isolate(), id);
-        v8::Local<v8::Value> wrapper;
-        v8::TryCatch caught(script->isolate());
-        if (script->view_factory_.Get(script->isolate())->Call(script->context(),
-            v8::Undefined(script->isolate()), 1, &argument).ToLocal(&wrapper) && wrapper->IsObject()) {
-          auto found = script->views_.find(id);
-          if (found != script->views_.end()) found->second.wrapper.Reset(script->isolate(), wrapper.As<v8::Object>());
-        } else if (caught.HasCaught()) script->Report(caught);
-      }, hook);
-  zebkit_view_on_window_open_event(view,
-      [](zebkit_view*, const char* json, void* data) {
+      };
+  auto opened = [](zebkit_view*, const char* json, void* data) {
         auto* hook = static_cast<ViewHook*>(data);
         if (!hook->script) return;
         auto* script = hook->script.get();
@@ -3527,7 +3641,74 @@ int zebkit_script::WrapView(zebkit_view* view) {
           }
         }
         script->ViewEvent(hook->id, "window-open", {value});
+      };
+  if (plugin_host_) {
+    view->plugin.load = load;
+    view->plugin.title = title;
+    view->plugin.window_open = opened;
+    view->plugin.data = hook;
+    view->AddCancel(base::BindOnce([](zebkit_view* closing, ViewHook* observer) {
+      closing->plugin = {};
+      if (observer->script)
+        observer->script->ViewClosed(observer->id);
+      base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, observer);
+    }, base::Unretained(view), base::Unretained(hook)));
+    return id;
+  }
+  zebkit_view_on_load(view, load, hook);
+  zebkit_view_on_title(view, title, hook);
+  auto closed = [](zebkit_view* closing, void* data) {
+    auto* hook = static_cast<ViewHook*>(data);
+    // What ViewListen subscribed to with this hook stops here. The page's
+    // automation outlives the view a little and can still send it events
+    // as its page goes (the Playwright endpoint needs those): the hook is
+    // freed after this task, not now, and finds no view by then.
+    zebkit_view_on_new_window(closing, nullptr, nullptr);
+    zebkit_view_on_drop(closing, nullptr, nullptr);
+    zebkit_view_on_dialog(closing, nullptr, nullptr);
+    zebkit_view_on_dialog_closed(closing, nullptr, nullptr);
+    zebkit_view_on_find(closing, nullptr, nullptr);
+    zebkit_view_on_drag_start(closing, nullptr, nullptr);
+    zebkit_view_on_drag_end(closing, nullptr, nullptr);
+    zebkit_view_on_frame(closing, nullptr, nullptr);
+    zebkit_view_on_caret(closing, nullptr, nullptr);
+    zebkit_view_on_cursor(closing, nullptr, nullptr);
+    zebkit_view_on_popup(closing, nullptr, nullptr);
+    zebkit_view_on_authentication(closing, nullptr, nullptr);
+    zebkit_view_on_popup_blocked(closing, nullptr, nullptr);
+    zebkit_view_on_permission_result(closing, nullptr, nullptr);
+    zebkit_view_on_navigation_result(closing, nullptr, nullptr);
+    zebkit_view_on_console(closing, nullptr, nullptr);
+    zebkit_view_on_window_state(closing, nullptr, nullptr);
+    zebkit_view_on_certificate_result(closing, nullptr, nullptr);
+    zebkit_view_on_http_auth_result(closing, nullptr, nullptr);
+    if (hook->script)
+      hook->script->ViewClosed(hook->id);
+    base::SingleThreadTaskRunner::GetCurrentDefault()->DeleteSoon(FROM_HERE, hook);
+  };
+  // An observed view may belong to another host. Leave its close slot free.
+  // Views created directly by the JS host use the normal close callback.
+  if (system_functions_.contains("view-created"))
+    view->AddCancel(base::BindOnce(closed, base::Unretained(view), base::Unretained(hook)));
+  else
+    zebkit_view_on_close(view, closed, hook);
+  zebkit_view_on_window_open(view,
+      [](zebkit_view*, zebkit_view* child, const char*, void* data) {
+        auto* hook = static_cast<ViewHook*>(data);
+        if (!hook->script) return;
+        auto* script = hook->script.get();
+        Scope scope(script);
+        const int id = script->WrapView(child);
+        v8::Local<v8::Value> argument = v8::Integer::New(script->isolate(), id);
+        v8::Local<v8::Value> wrapper;
+        v8::TryCatch caught(script->isolate());
+        if (script->view_factory_.Get(script->isolate())->Call(script->context(),
+            v8::Undefined(script->isolate()), 1, &argument).ToLocal(&wrapper) && wrapper->IsObject()) {
+          auto found = script->views_.find(id);
+          if (found != script->views_.end()) found->second.wrapper.Reset(script->isolate(), wrapper.As<v8::Object>());
+        } else if (caught.HasCaught()) script->Report(caught);
       }, hook);
+  zebkit_view_on_window_open_event(view, opened, hook);
   return id;
 }
 
@@ -4808,14 +4989,14 @@ void zebkit_script::UiListen(const v8::FunctionCallbackInfo<v8::Value>& info) {
 // ---- Modules and scripts ----
 
 v8::MaybeLocal<v8::Module> zebkit_script::LoadModule(
-    const base::FilePath& path) {
+    const base::FilePath& path, const std::string* supplied) {
   auto it = modules_.find(zebkit::PathToUTF8(path));
   if (it != modules_.end())
     return it->second.Get(isolate());
   std::string text;
-  {
+  if (!supplied) {
     base::ScopedAllowBlockingForTesting allow_blocking;
-    if (!base::ReadFileToString(path, &text)) {
+    if (!base::ReadFileToStringWithMaxSize(path, &text, 16 * 1024 * 1024)) {
       isolate()->ThrowException(v8::Exception::Error(
           String8(isolate(), "cannot read the module " + zebkit::PathToUTF8(path))));
       return {};
@@ -4824,7 +5005,7 @@ v8::MaybeLocal<v8::Module> zebkit_script::LoadModule(
   v8::ScriptOrigin origin(String8(isolate(), "file://" + zebkit::PathToUTF8(path)), 0, 0,
                           false, -1, v8::Local<v8::Value>(), false, false,
                           /*is_module=*/true);
-  v8::ScriptCompiler::Source source(String8(isolate(), text), origin);
+  v8::ScriptCompiler::Source source(String8(isolate(), supplied ? *supplied : text), origin);
   v8::Local<v8::Module> module;
   if (!v8::ScriptCompiler::CompileModule(isolate(), &source).ToLocal(&module))
     return {};
@@ -4863,7 +5044,14 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
                             ? zebkit::PathFromUTF8(name)
                             : zebkit::PathFromUTF8(*from).DirName().Append(zebkit::PathFromUTF8(name));
   base::FilePath absolute;
-  {
+  std::string source;
+  if (self->plugin_host_) {
+    if (!zebkit::ReadHookImport(path, &absolute, &source)) {
+      isolate->ThrowException(v8::Exception::Error(
+          String8(isolate, "cannot read the module " + zebkit::PathToUTF8(path))));
+      return {};
+    }
+  } else {
     base::ScopedAllowBlockingForTesting allow_blocking;
     absolute = base::MakeAbsoluteFilePath(path);
   }
@@ -4872,12 +5060,8 @@ v8::MaybeLocal<v8::Module> zebkit_script::Resolve(
         String8(isolate, "no module " + zebkit::PathToUTF8(path))));
     return {};
   }
-  return self->LoadModule(absolute);
+  return self->LoadModule(absolute, self->plugin_host_ ? &source : nullptr);
 }
-
-namespace {
-
-}  // namespace
 
 void zebkit_script::Settled(const v8::FunctionCallbackInfo<v8::Value>& info,
                             bool ok) {
@@ -4951,6 +5135,94 @@ void zebkit_script::Finish(zebkit_result_func func,
                         external)
           .ToLocalChecked());
 }
+
+bool zebkit_script::InstallPlugins(const std::vector<zebkit::BrowserPlugin>& plugins,
+                                   std::string* error) {
+  Scope scope(this);
+  modules_.clear();
+  module_paths_.clear();
+  auto batch = [&](v8::Local<v8::Value> state) {
+    v8::Local<v8::Value> args[] = {v8::Null(isolate()), state};
+    return !install_plugin_.Get(isolate())->Call(context(), v8::Undefined(isolate()), 2, args).IsEmpty();
+  };
+  if (!batch(v8::Null(isolate())))
+    return false;
+  const bool ok = std::ranges::all_of(plugins, [&](const auto& plugin) {
+    return InstallPlugin(plugin, error);
+  });
+  return batch(v8::Boolean::New(isolate(), ok)) && ok;
+}
+
+bool zebkit_script::InstallPlugin(const zebkit::BrowserPlugin& plugin, std::string* error) {
+  Scope scope(this);
+  v8::TryCatch caught(isolate());
+  auto fail = [&] {
+    *error = plugin.path + ": " + Describe(isolate(), context(), caught.Exception());
+    return false;
+  };
+  v8::Local<v8::Value> args[] = {String8(isolate(), plugin.name), v8::Undefined(isolate())};
+  auto install = install_plugin_.Get(isolate());
+  if (plugin.path.ends_with(".wasm")) {
+    args[1] = BytesValue(isolate(), reinterpret_cast<const uint8_t*>(plugin.source.data()),
+                         plugin.source.size());
+  } else {
+    if (install->Call(context(), v8::Undefined(isolate()), 1, args).IsEmpty())
+      return fail();
+    v8::Local<v8::Module> module;
+    const auto path = zebkit::PathFromUTF8(plugin.path);
+    if (!LoadModule(path, &plugin.source).ToLocal(&module) ||
+        !module->InstantiateModule(context(), &Resolve).FromMaybe(false))
+      return fail();
+    if (module->IsGraphAsync()) {
+      *error = plugin.path + ": plugin registration must be synchronous";
+      return false;
+    }
+    v8::Local<v8::Promise> result;
+    if (!module->Evaluate(context()).ToLocal(&result))
+      return fail();
+    if (result->State() == v8::Promise::kRejected) {
+      // The caller receives this rejection synchronously. Keep unrelated
+      // promises in the normal unhandled-rejection queue.
+      std::erase_if(unhandled_, [&](const auto& entry) { return entry.first == result; });
+      *error = plugin.path + ": " + Describe(isolate(), context(), result->Result());
+      return false;
+    }
+    args[1] = module->GetModuleNamespace();
+  }
+  if (install->Call(context(), v8::Undefined(isolate()), 2, args).IsEmpty())
+    return fail();
+  return true;
+}
+
+namespace zebkit {
+namespace {
+zebkit_script* browser_script = nullptr;
+}
+
+bool LoadBrowserPlugins(const std::vector<BrowserPlugin>& plugins, std::string* error) {
+  if (browser_script)
+    return browser_script->InstallPlugins(plugins, error);
+  auto script = std::make_unique<zebkit_script>(std::vector<std::string>(), true);
+  if (!script->InstallPlugins(plugins, error))
+    return false;
+  browser_script = script.release();
+  return true;
+}
+
+void BrowserPluginsViewCreated(zebkit_view* view) {
+  if (browser_script)
+    browser_script->ViewCreated(view);
+}
+
+void UnloadBrowserPlugins() {
+  std::unique_ptr<zebkit_script> script(std::exchange(browser_script, nullptr));
+  if (script) {
+    // Committing an empty batch retires the current modules exactly once.
+    std::string ignored;
+    script->InstallPlugins({}, &ignored);
+  }
+}
+}  // namespace zebkit
 
 void zebkit_script::RunModule(const std::string& file,
                               zebkit_result_func func,

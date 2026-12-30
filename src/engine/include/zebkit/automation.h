@@ -106,6 +106,11 @@ ZEBKIT_API char *zebkit_automation_page_id(zebkit_view *view);
 typedef void (*zebkit_automation_listen_func)(const char *url, const char *error, void *data);
 ZEBKIT_API void zebkit_automation_listen(int port, zebkit_automation_listen_func func, void *data);
 
+/* Reread explicitly registered browser plugins. New views use the new
+ * observers only after the entire batch loads. Returns the new configuration
+ * version, or zero on error (free *error with zebkit_free). Engine thread. */
+ZEBKIT_API int zebkit_hooks_reload(char **error);
+
 /* The commands this engine has, as a JSON array of their names. Free with
  * zebkit_free(). */
 ZEBKIT_API char *zebkit_automation_commands(void);
