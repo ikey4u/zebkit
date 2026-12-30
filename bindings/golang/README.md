@@ -262,4 +262,4 @@ the pages beside it (`tests/engine/pages`) itself.
 builds it into the macOS and Windows test bundles (`--build-only`), where it
 runs from the package.
 
-The binding is under the LGPL 2.1 or later, as the rest of zebkit (`LICENSE`).
+The binding is under the Apache License 2.0 (`LICENSE`).

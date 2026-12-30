@@ -6,13 +6,15 @@ licenses themselves are what count.
 
 ## zebkit
 
-zebkit's own code (the engine's embedder in `src/`, the bindings in
-`bindings/`, the tools in `tools/`, the scripts) is under the **GNU Lesser
-General Public License, version 2.1 or later** (`LGPL-2.1-or-later`), in
-`LICENSE`. The Rust crates (`zebkit`, `zebkit-rs`, `zebkit-build`), the
-Python package and the Go module carry the same `LICENSE`, and so does every
-release archive from the release after 0.4.0 on (0.4.0's archives were made
-before `LICENSE` was added).
+Original zebkit code in this revision, including the embedder, bindings,
+tools and build scripts, is licensed under the Apache License, Version 2.0
+(`Apache-2.0`). See [LICENSE](../LICENSE). Earlier versions distributed
+under LGPL-2.1-or-later remain available under those terms.
+
+Third-party sources, upstream portions of patches, generated material
+derived from upstream sources and bundled dependencies retain their
+respective licenses. This includes the Playwright code in
+`src/engine/playwright`. See the applicable files and release notices.
 
 ## What the engine contains
 
@@ -31,7 +33,7 @@ its top:
 
 | File | What it is |
 |---|---|
-| `LICENSE` | zebkit's license, the LGPL 2.1 |
+| `LICENSE` | zebkit's license for that release |
 | `NOTICE` | what the archive is, its license, and where its exact source is: the repository at the tag `v<version>` |
 | `THIRD_PARTY_NOTICES.txt` | every third-party component in the engine with its license text, then the Rust crates compiled into `zebkit-mcp` |
 
@@ -45,33 +47,25 @@ dependencies only. Each system's archive has its own list.
 
 **FFmpeg** is configured with its LGPL parts only: `CONFIG_GPL`,
 `CONFIG_GPLV3` and `CONFIG_NONFREE` are 0 in every configuration
-(`src/ffmpeg/config`), so no part of the engine is under the GPL.
+(`src/ffmpeg/config`).
 
 ## Shipping zebkit with an application
 
-The application's own code can be under any license, open or closed: it
-uses the engine as a library. What the LGPL and the third-party licenses ask
-of it, in short:
+Open and closed source applications can use zebkit. When redistributing
+Apache-licensed code, include the license, mark modified files, preserve
+applicable notices in source distributions and carry forward relevant
+NOTICE attributions as required by section 4. Apache-2.0 does not require
+publishing your changes to zebkit's own code.
 
-1. **Ship the notices.** Put `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.txt`
-   in what you distribute, beside the engine, or show their text in the
-   application (an "About" or "Open source licenses" screen), as Chrome does
-   with `about:credits`.
-2. **Keep the engine replaceable.** Ship it as the shared library it is
-   (`libzebkit.so.1`, `Zebkit.framework`, `zebkit.dll`), so that a user can
-   put another build of the same version in its place. Do not prevent that
-   (by obfuscation or by a check that refuses a rebuilt engine), and allow
-   the reverse engineering needed to debug such a replacement, as the LGPL's
-   section 6 says.
-3. **Say where the source is.** For an unmodified engine, point to the
-   source of the version you ship: `https://github.com/ikey4u/zebkit/tree/v<version>`,
-   which names Chromium's version and carries the patches (the `NOTICE` file
-   does this). If you change zebkit or the engine, you must offer the source of
-   your changes under the LGPL as well.
-4. **Keep the license notices** in the files you received.
-
-The bindings (Rust, Python, Go) and `zebkit-js` are under the same license
-and are compiled or loaded into your program; the same four points apply.
+For the engine binaries, also distribute `NOTICE` and
+`THIRD_PARTY_NOTICES.txt`. Check the terms for each included dependency.
+For LGPL components, provide the corresponding source including changes
+using a method permitted by the applicable license. Keep the shared engine
+replaceable and allow reverse engineering for debugging modifications.
+If libraries are linked statically, assess whether you must also provide
+object files or other material needed to relink. The release tag identifies
+the upstream revision and build instructions. Retain the exact sources
+used for your build.
 
 ## Codecs
 

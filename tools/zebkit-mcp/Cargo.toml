@@ -3,7 +3,7 @@ name = "zebkit-mcp"
 description = "The engine's capabilities as MCP tools for AI agents, over standard input and over HTTP"
 version = "0.8.1"
 edition = "2021"
-license = "LGPL-2.1-or-later"
+license = "Apache-2.0"
 publish = false
 build = "build.rs"
 

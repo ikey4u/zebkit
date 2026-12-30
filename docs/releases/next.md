@@ -6,4 +6,6 @@ release archive, on crates.io or on PyPI.
 
 ## Changes
 
-- Add the `slim-linux-arm64` cross-build profile for Linux ARM64.
+- Original zebkit code now uses Apache-2.0. Third-party licenses are unchanged.
+
+- Linux builders can target AArch64 with `slim-linux-arm64`.

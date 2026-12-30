@@ -787,18 +787,8 @@ Chromium rather than working around it (`docs/BUILD.md`).
 
 ## License
 
-zebkit is free software under the GNU Lesser General Public License, version
-2.1 or (at your option) any later version: [LICENSE](LICENSE). Applications
-of any license, open or closed, can use it as a library.
+zebkit's own code is licensed under the [Apache License 2.0](LICENSE).
+Contributions follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
-The engine contains Chromium and the libraries it uses (Blink, V8, Skia,
-PDFium, FFmpeg in its LGPL configuration, ICU, SQLite, BoringSSL and others),
-each under its own license. From the release after 0.4.0 on, every release
-archive carries `LICENSE`, a `NOTICE` that says where its source is, and
-`THIRD_PARTY_NOTICES.txt` with every third-party license text; 0.4.0's
-archives do not have them yet. [docs/LICENSING.md](docs/LICENSING.md) says
-what an application that ships zebkit has to do.
-
-Contributions are accepted under the same license: by sending a pull request
-you agree that your contribution is licensed under the LGPL 2.1 or later, as
-the rest of zebkit ([CONTRIBUTING.md](CONTRIBUTING.md)).
+Chromium, Blink, FFmpeg and other third-party code retain their own licenses.
+See [Licensing](docs/LICENSING.md) before distributing the engine.

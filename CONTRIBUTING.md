@@ -1,8 +1,9 @@
 # Contributing
 
-Contributions are welcome as pull requests on GitHub. By sending one you
-agree that it is licensed under the GNU LGPL 2.1 or later, as the rest of
-zebkit (`LICENSE`, `docs/LICENSING.md`).
+By submitting a contribution for inclusion in zebkit, you agree to license
+your original work under the [Apache License 2.0](LICENSE) and confirm you
+have the right to do so. Identify third-party material, its source and its
+license in the pull request and preserve its notices.
 
 ## Building
 
