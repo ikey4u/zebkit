@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Hook Viewer · zebkit</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#15243c;--muted:#566781;--line:#dce3ed;--accent:#2559cd}
+body{margin:0;background:#f3f6fa;color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+header,nav,.bar,.brand,.tools{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+header{padding:17px 3vw;background:#122239;color:white;justify-content:space-between}
+.brand{font-size:18px;font-weight:650;letter-spacing:-.5px}
+.brand span{color:#b2c5de;font-weight:400;border-left:1px solid #40506a;padding-left:13px;margin-left:4px}
+svg{color:#68e3ce}
+main{padding:24px 3vw}
+button,input,select{font:inherit;color:inherit;border:1px solid #ced8e6;background:white;border-radius:7px;padding:8px 13px}
+button,select{cursor:pointer}
+button:hover,select:hover{border-color:#6697ee}
+button:disabled{opacity:.5;cursor:default}
+header button{background:#233851;border-color:#405776;color:white}
+#open{background:#fff;color:var(--ink);font-weight:600}
+#status{display:flex;align-items:center;gap:7px;color:#bcd0eb;margin-right:9px}
+#status:before,.kind:before{content:"";width:8px;height:8px;border-radius:50%;background:currentColor;display:inline-block}
+#status.live{color:#62ebc8}
+.bar{justify-content:space-between;margin-bottom:14px;color:var(--muted)}
+h1{font-size:21px;letter-spacing:-.5px;font-weight:650;margin:0;color:var(--ink);overflow-wrap:anywhere}
+nav{margin:0 0 16px}
+input{flex:1;min-width:170px}
+section,aside{background:white;border:1px solid var(--line);border-radius:11px;overflow:hidden;min-width:0}
+.workspace{display:grid;grid-template-columns:minmax(0,1.95fr) minmax(305px,1fr);gap:17px;align-items:start}
+h2{font-size:14px;margin:0;padding:15px 17px;border-bottom:1px solid var(--line)}
+#count{font-weight:500;font-size:12px;color:var(--accent);background:#eaf1ff;border-radius:12px;padding:3px 9px;margin-left:6px}
+.scroll{overflow:auto;max-height:calc(100vh - 334px);min-height:260px}
+table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:left;font-size:13px}
+th,td{padding:12px 15px;border-bottom:1px solid #e7ecf3}
+th{background:#f7f9fc;color:var(--muted);font-weight:500;position:sticky;top:0}
+th:last-child,td:last-child{text-align:right}
+td:first-child,td:last-child{font-variant-numeric:tabular-nums;color:var(--muted)}
+td:nth-child(3){font-family:ui-monospace,monospace;max-width:28vw;overflow:hidden;text-overflow:ellipsis}
+tbody tr{cursor:pointer}
+tbody tr:hover{background:#f2f7ff}
+tr.active{background:#e9f1ff;box-shadow:inset 3px 0 var(--accent)}
+.kind{display:inline-flex;gap:7px;align-items:center;color:#4763bb}
+.kind.worker{color:#996122}.kind.browser{color:#0c7969}
+footer{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:10px 14px;color:var(--muted);font-size:13px}
+footer button{padding:5px 10px}
+#empty{padding:52px 20px;text-align:center;color:var(--muted)}
+#detail{padding:16px;overflow:auto;max-height:calc(100vh - 287px)}
+h3{margin:0 0 12px;overflow-wrap:anywhere;font:600 15px/1.45 ui-monospace,monospace;color:#19489e}
+dl{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;font-size:13px}
+dt{color:var(--muted)}dd{margin:0;overflow-wrap:anywhere}
+pre{margin:13px 0 0;background:#14253c;color:#d3e7ff;border-radius:8px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font:12px/1.65 ui-monospace,monospace}
+#notice{color:#974812;margin:10px 0}
+@media(max-width:950px){.workspace{grid-template-columns:1fr}.scroll,#detail{max-height:45vh}td:nth-child(3){max-width:55vw}}
+</style>
+<header>
+  <div class="brand"><svg width="27" height="26" viewBox="0 0 27 26" aria-hidden="true"><path d="M2 16V10M8 22V4M14 18V8M20 24V2M26 15V11" fill="none" stroke="currentColor" stroke-width="3"/></svg> zebkit <span>Hook Viewer</span></div>
+  <div class="tools"><span id="status" role="status">Sample</span><button id="pause" hidden>Pause</button><button id="open">Open JSONL</button><input hidden type="file" id="file" accept=".jsonl,.ndjson,.log,.json"></div>
+</header>
+<main>
+  <div class="bar"><h1 id="source">Sample session</h1><span id="summary"></span></div>
+  <nav aria-label="Filters">
+    <input type="search" id="search" aria-label="Search events" placeholder="Search topics, plugins, origins or payloads">
+    <select id="process" aria-label="Filter by process"><option value="">All processes</option></select>
+    <button id="reset">Reset filters</button><button id="save">Export matches</button>
+  </nav>
+  <div id="notice" role="alert"></div>
+  <div class="workspace">
+    <section>
+      <h2>Events <span id="count"></span></h2>
+      <div class="scroll">
+        <table><thead><tr><th>Time (UTC)</th><th>Process</th><th>Topic</th><th>Duration</th></tr></thead><tbody id="rows"></tbody></table>
+        <div id="empty" hidden></div>
+      </div>
+      <footer><button id="prev">Newer</button><span id="range"></span><button id="next">Older</button></footer>
+    </section>
+    <aside><h2>Event details</h2><div id="detail"></div></aside>
+  </div>
+</main>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+const pageSize = 100;
+let entries = [], matches = [], selected, page = 0, bytes = 0, skipped = 0, removed = 0;
+let missed = 0;
+let generation = 0, paused = false, decoder, partial, oversized, message = '';
+const processes = new Set();
+const fmt = d => !Number.isFinite(d) ? '—' : d < 1000 ? d + ' µs' : (d/1000).toFixed(2) + ' ms';
+const node = (type, text) => {
+  const n = document.createElement(type);
+  n.textContent = text;
+  return n;
+};
+
+function inspect(row) {
+  selected = row;
+  const panel = el('detail');
+  panel.replaceChildren();
+  if (!row) {
+    panel.textContent = 'Select an event to inspect its fields.';
+    return;
+  }
+  const e = row.event;
+  const list = document.createElement('dl');
+  for (const [label,key] of [['Plugin','plugin'],['Origin','origin'],['Process ID','pid'],
+       ['Frame','frame_id'],['Worker','worker_id'],['Config','config_version'],['Sequence','seq']]) {
+    if (e[key] != null) list.append(node('dt',label),node('dd',JSON.stringify(e[key]).replace(/^"|"$/g,'')));
+  }
+  const pretty = row.raw.length < 16384 ? JSON.stringify(e,null,2) : row.raw;
+  panel.append(node('h3',e.topic),list,node('pre',pretty));
+}
+
+function render() {
+  const query = el('search').value.trim().toLowerCase();
+  const process = el('process').value;
+  matches = entries.filter(r => (!process || r.event.process === process) &&
+    (!query || r.raw.toLowerCase().includes(query))).reverse();
+  if (page * pageSize >= matches.length) page = 0;
+  const start = page * pageSize;
+  const rows = matches.slice(start,start + pageSize);
+  if (!rows.includes(selected)) inspect(rows[0]);
+  el('rows').replaceChildren();
+  for (const r of rows) {
+    const e = r.event;
+    const tr = document.createElement('tr');
+    tr.tabIndex = 0;
+    if (r === selected) tr.className = 'active';
+    const kind = node('span',e.process);
+    kind.className = 'kind ' + (['worker','browser'].includes(e.process) ? e.process : '');
+    const td = document.createElement('td');
+    td.append(kind);
+    tr.append(node('td',r.time),td,node('td',e.topic),node('td',fmt(e.duration_us)));
+    tr.onclick = () => {
+      el('rows').querySelector('.active')?.classList.remove('active');
+      tr.classList.add('active');
+      inspect(r);
+    };
+    tr.onkeydown = ev => { if (ev.key === 'Enter') tr.click(); };
+    el('rows').append(tr);
+  }
+  el('empty').hidden = rows.length > 0;
+  el('empty').textContent = entries.length ? 'No matching events. Try resetting the filters.' : 'Waiting for JSONL events.';
+  el('summary').textContent = entries.length.toLocaleString() + ' retained · ' + skipped + ' invalid · ' + removed + ' evicted · ' + missed + ' missed';
+  el('count').textContent = matches.length.toLocaleString();
+  el('notice').textContent = message;
+  el('prev').disabled = !page;
+  el('next').disabled = start + pageSize >= matches.length;
+  el('save').disabled = !matches.length;
+  el('range').textContent = rows.length ? (start+1) + '–' + (start+rows.length) + ' of ' + matches.length : 'No events';
+}
+
+function accept(line) {
+  if (!line.trim()) return;
+  try {
+    if (line.length > 65536) throw Error();
+    const e = JSON.parse(line);
+    const date = new Date(e.ts_us / 1000);
+    // Extremely deep JSON cannot be formatted safely in the inspector.
+    JSON.stringify(e);
+    if (!Number.isFinite(e.ts_us) || !Number.isFinite(date.getTime()) ||
+        typeof e.topic !== 'string' || !e.topic || typeof e.process !== 'string' ||
+        !e.process || e.process.length > 64) throw Error();
+    if (!processes.has(e.process) && processes.size < 64) {
+      processes.add(e.process);
+      el('process').add(new Option(e.process,e.process));
+    }
+    entries.push({event:e,raw:line,time:date.toISOString().slice(11,23)});
+    bytes += line.length;
+  } catch { skipped++; }
+}
+
+function ingest(chunk, end = false) {
+  const parts = (partial + decoder.decode(chunk,{stream:!end})).split('\n');
+  partial = end ? '' : parts.pop();
+  for (const line of parts) {
+    if (oversized) { skipped++; oversized = false; }
+    else accept(line);
+  }
+  let count = 0;
+  while (entries.length - count > 5000 || bytes > 4194304) {
+    bytes -= entries[count++].raw.length;
+  }
+  if (count) {
+    entries.splice(0, count);
+    removed += count;
+  }
+  if (oversized || partial.length > 65536) { oversized = true; partial = ''; }
+}
+
+function begin(name, status) {
+  generation++;
+  el('source').textContent = name;
+  el('status').textContent = status;
+  el('status').className = status === 'Live' ? 'live' : '';
+  el('pause').hidden = status !== 'Live';
+  el('pause').textContent = 'Pause';
+  decoder = new TextDecoder();
+  partial = message = '';
+  oversized = paused = false;
+  selected = undefined;
+  entries = [];
+  bytes = skipped = removed = missed = page = 0;
+  processes.clear();
+  el('process').length = 1;
+  el('search').value = '';
+  render();
+  return generation;
+}
+
+el('open').onclick = () => el('file').click();
+el('file').onchange = async () => {
+  const file = el('file').files[0];
+  if (!file) return;
+  el('file').value = '';
+  const id = begin(file.name,'Reading');
+  const reader = file.stream().getReader();
+  try {
+    while (id === generation) {
+      const {value,done} = await reader.read();
+      if (id !== generation) return;
+      ingest(value,done);
+      if (done) break;
+    }
+    if (id === generation) el('status').textContent = 'File';
+  } catch { message = 'Could not read this file.'; }
+  finally { reader.releaseLock(); if (id === generation) render(); }
+};
+function filter() { page = 0; render(); }
+el('search').oninput = el('process').onchange = filter;
+el('reset').onclick = () => { el('search').value = el('process').value = ''; filter(); };
+el('prev').onclick = () => { page--; render(); };
+el('next').onclick = () => { page++; render(); };
+el('save').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([...matches].reverse().map(r=>r.raw+'\n'),{type:'application/x-ndjson'}));
+  a.download = 'hook-events.jsonl';
+  a.click();
+  setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+
+async function follow(token) {
+  let id = begin('Live session','Live'), offset = 0;
+  el('pause').onclick = () => {
+    paused = !paused;
+    el('pause').textContent = paused ? 'Resume' : 'Pause';
+    el('status').textContent = paused ? 'Paused' : 'Live';
+  };
+  while (generation === id) {
+    let delay = 500;
+    if (!paused) {
+      try {
+        const res = await fetch('/events?offset='+offset,{headers:{Authorization:'Bearer '+token}});
+        if (!res.ok) throw Error();
+        const chunk = new Uint8Array(await res.arrayBuffer());
+        if (generation !== id) return;
+        if (paused) continue;
+        if (res.headers.has('X-Log-Reset')) {
+          id = begin('Live session','Live');
+          offset = 0;
+        }
+        const gap = Number(res.headers.get('X-Missed-Events'));
+        if (chunk.length || gap || message) {
+          message = '';
+          missed += gap;
+          const cursor = res.headers.get('X-Next-Cursor');
+          offset = cursor === null ? offset + chunk.length : Number(cursor);
+          ingest(chunk);
+          render();
+        }
+        if (chunk.length === 262144) delay = 10;
+      } catch {
+        if (generation !== id) return;
+        message = 'Connection interrupted. Retrying...';
+        render();
+        delay = 2000;
+      }
+    }
+    await new Promise(resolve=>setTimeout(resolve,delay));
+  }
+}
+
+function sample() {
+  begin('Sample session','Sample');
+  const topics = [
+    ['browser','navigation.start',108,{method:'GET'}],
+    ['renderer','v8.compile',2450,{module:true}],
+    ['worker','worker.start',982,{type:'dedicated'}],
+    ['renderer','EventTarget.addEventListener',32,{type:'click'}],
+    ['browser','navigation.result',18670,{state:'continued',reason:'answered'}],
+    ['worker','fetch.complete',13820,{status:200}],
+    ['renderer','JSON.parse',54,{length:312}],
+    ['renderer','webgl.getParameter.out',42,{pname:37446,result:'WebGL 2.0'}]
+  ];
+  topics.forEach(([process,topic,duration_us,payload],i)=>accept(JSON.stringify({
+    ts_us:1798559200123456+i*157000,pid:18204+['browser','renderer','worker'].indexOf(process),
+    plugin:'sample-hooks',config_version:2,process,origin:'https://example.com',topic,duration_us,payload
+  })));
+  render();
+}
+if (location.protocol === 'http:') {
+  const token = location.hash.slice(1);
+  history.replaceState(null,'',location.pathname);
+  if (token) follow(token);
+  else {
+    begin('Disconnected','Offline');
+    el('notice').textContent = 'Reopen the private link or choose a local file.';
+  }
+} else sample();
+</script>
+</html>

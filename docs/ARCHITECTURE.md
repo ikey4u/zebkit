@@ -208,7 +208,7 @@ browser target's WebSocket address (`zebkit_cdp_get_url()`).
 | `src/engine/bridge.cc` | What `zebkit.*` calls do once the browser has checked them |
 | `src/engine/pdf.cc`, `pdf_internal.cc`, `pdf_bridge.cc`, `pdf_script.h` | `<zebkit/pdf.h>`, PDFium's classes, `zebkit.pdf` and its queue |
 | `src/engine/pdf_appearance.cc`, `pdf_interchange.cc`, `pdf_hooks.cc` | Annotations' appearance streams, XFDF and FDF, the PDF hooks |
-| `src/engine/pdf_viewer_renderer.cc`, `pdf_viewer.js`, `pdf_viewer_script.py` | PDF in pages: Chromium's viewer plugin with zebkit's small viewer in place of Chrome's extension |
+| `src/engine/pdf_viewer_renderer.cc`, `pdf_viewer.js`, `embed_resource.py` | PDF in pages: Chromium's viewer plugin with zebkit's small viewer in place of Chrome's extension |
 | `src/engine/canvas.cc`, `text.cc` | `<zebkit/canvas.h>` on Skia (and as PDF operators for appearances), `<zebkit/text.h>` on HarfBuzz |
 | `src/engine/scheme.cc`, `scheme.h` | The application's URL schemes |
 | `src/engine/services.cc` | `<zebkit/services.h>` |

@@ -1,0 +1,1 @@
+{"ts_us":1798559201123456,"pid":18204,"plugin":"my-custom-hooks","config_version":2,"process":"renderer","frame_id":"F1A2B3","origin":"https://example.com","topic":"webgl.getParameter.out","duration_us":42,"payload":{"pname":37446,"result":"..."}}

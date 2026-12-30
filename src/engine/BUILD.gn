@@ -474,9 +474,20 @@ if (zebkit_build_engine) {
     ]
   }
 
+  action("hook_viewer") {
+    script = "embed_resource.py"
+    inputs = [ "resources/hook_viewer.html" ]
+    outputs = [ "$target_gen_dir/hook_viewer.h" ]
+    args = [
+      rebase_path(inputs[0], root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+      "kHookViewer",
+    ]
+  }
+
   # The viewer of a PDF in a page, as an array.
   action("pdf_viewer_script") {
-    script = "pdf_viewer_script.py"
+    script = "embed_resource.py"
     inputs = [ "pdf_viewer.js" ]
     outputs = [ "$target_gen_dir/pdf_viewer_script.h" ]
     args = [
@@ -804,6 +815,7 @@ if (zebkit_build_engine) {
   # WebUSB's filters (device_choosers.cc); the session's lock (system_events.cc).
   if (zebkit_enable_hook_tools) {
     _deps += [
+      ":hook_viewer",
       ":idl_catalog",
       "//third_party/zlib/google:compression_utils",
     ]
