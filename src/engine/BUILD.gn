@@ -31,6 +31,7 @@ declare_args() {
   # it libzebkit has only what needs no engine (docs/MOBILE.md): on Android
   # and iOS, where applications show the web with the system's web view.
   zebkit_build_engine = !is_android && !is_ios
+  zebkit_enable_hook_tools = !is_android && !is_ios
 }
 
 _version = read_file("//zebkit/VERSION", "trim string")
@@ -40,6 +41,9 @@ config("implementation") {
     "ZEBKIT_IMPLEMENTATION",
     "ZEBKIT_VERSION=\"$_version\"",
   ]
+  if (!zebkit_enable_hook_tools) {
+    defines += [ "ZEBKIT_WITHOUT_HOOK_TOOLS" ]
+  }
   if (is_linux && use_dbus) {
     # D-Bus for the engine's services (cookies' key store, the appearance
     # portal, IBus, notifications, the dock and desktop actions).
@@ -457,6 +461,19 @@ if (zebkit_build_engine) {
     ]
   }
 
+  action("idl_catalog") {
+    script = "idl_catalog.py"
+    bindings = "//third_party/blink/renderer/bindings"
+    deps = [ "$bindings:web_idl_database" ]
+    inputs = [ "$root_gen_dir/third_party/blink/renderer/bindings/web_idl_database.pickle" ]
+    outputs = [ "$target_gen_dir/idl_catalog.h" ]
+    args = [
+      rebase_path("$bindings/scripts", root_build_dir),
+      rebase_path(inputs[0], root_build_dir),
+      rebase_path(outputs[0], root_build_dir),
+    ]
+  }
+
   # The viewer of a PDF in a page, as an array.
   action("pdf_viewer_script") {
     script = "pdf_viewer_script.py"
@@ -785,6 +802,12 @@ if (zebkit_build_engine) {
     ]
   }
   # WebUSB's filters (device_choosers.cc); the session's lock (system_events.cc).
+  if (zebkit_enable_hook_tools) {
+    _deps += [
+      ":idl_catalog",
+      "//third_party/zlib/google:compression_utils",
+    ]
+  }
   _deps += [ "//services/device/public/cpp:device_features", "//services/device/public/cpp/hid", "//services/device/public/cpp/usb", "//ui/base/idle" ]
   if (is_mac) {
     # The system's location permission (client_defaults.cc).
