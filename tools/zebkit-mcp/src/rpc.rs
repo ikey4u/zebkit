@@ -138,7 +138,7 @@ pub fn initialize(message: &Value) -> Value {
     })
 }
 
-fn complete(mut result: Value, modern: bool) -> Value {
+pub(crate) fn complete(mut result: Value, modern: bool) -> Value {
     if modern {
         result["resultType"] = json!("complete");
     }

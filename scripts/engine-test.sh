@@ -1226,6 +1226,22 @@ for family in http_auth certificate user_agent console; do
         "$tests/script/$family.mjs"
 done
 run reload-hooks env ZEBKIT_DIR="$package" python3 "$tests/reload_hooks.py"
+if selected exposure-python; then
+    adapter="${ZEBKIT_TEST_ATTACH:-}"
+    if [[ -z "$adapter" && "$ZEBKIT_HOST" == linux && -z "$prebuilt" ]]; then
+        if command -v cargo >/dev/null; then
+            log "building paired MCP adapter"
+            if (cd "$ZEBKIT_ROOT/tools/zebkit-mcp" && ZEBKIT_DIR="$package" cargo build -q --locked --target-dir "$cargo_dir/mcp"); then
+                adapter="$cargo_dir/mcp/debug/zebkit-mcp"
+            else
+                echo "FAIL tools/zebkit-mcp did not build"; failed=1
+            fi
+        else
+            skip "no cargo for paired adapter" exposure-attach
+        fi
+    fi
+    run exposure-python env ZEBKIT_DIR="$package" ZEBKIT_TEST_ATTACH="$adapter" python3 -B "$tests/exposure.py"
+fi
 run exposure-javascript "$bin/tools/zebkit-js" --no-sandbox --headless --user-data-dir="$work/profile-exposure" "$tests/script/exposure.mjs" "http://127.0.0.1:$port/browser.html" "$ZEBKIT_ROOT/examples/hooks/host/assistant.json"
 run diagnostics-hooks "${python_run[@]}" "$tests/diagnostics.py" "$bin/tools/zebkit-run"
 run run-hooks "${python_run[@]}" "$tests/run_hooks.py" "$bin/tools/zebkit-run"

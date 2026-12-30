@@ -6,6 +6,8 @@
 //! that needs the engine is posted to its thread, and any other runs on the
 //! request's thread.
 
+#[cfg(any(unix, windows))]
+mod attach;
 mod bounds;
 mod http;
 mod rpc;
@@ -115,6 +117,7 @@ zebkit-mcp: the engine's capabilities as MCP tools, within the bounds given here
 
 Transports (standard input and output when neither is given):
   --stdio                     Serve on standard input and output.
+  --attach=SOCKET             Use a paired Unix socket or local Windows pipe, with no other switches.
   --http PORT                 Serve Streamable HTTP at /mcp (0 picks a port).
   --http-bind ADDRESS         Default 127.0.0.1. Any other than a loopback address
                               also needs --http-insecure-remote: there is no TLS.
@@ -430,6 +433,21 @@ fn main() {
     if let Some(code) = zebkit::win_startup() {
         std::process::exit(code);
     }
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|s| s == "--attach" || s.starts_with("--attach=")) {
+        let path = match args.as_slice() {
+            [arg] => arg.strip_prefix("--attach="),
+            [flag, path] if flag == "--attach" && !path.starts_with('-') => Some(path.as_str()),
+            _ => None,
+        };
+        let Some(path) = path.filter(|p| !p.is_empty()) else {
+            fail("--attach requires a local socket path and accepts no other switches");
+        };
+        #[cfg(any(unix, windows))]
+        return attach::run(path).unwrap_or_else(|e| fail(&format!("attach: {e}")));
+        #[cfg(not(any(unix, windows)))]
+        fail("local socket attachment is unsupported on this platform");
+    }
     // Before anything could print or start a process.
     let mut streams = {
         let args: Vec<String> = std::env::args().collect();
@@ -438,7 +456,6 @@ fn main() {
         (!informational && (!http || args.iter().any(|arg| arg == "--stdio"))).then(stdio::take_streams)
     };
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
     let mut bounds = Bounds::default();
     let mut options = parse(&args, &mut bounds);
     // The engine's data: the operator's profile, or here. Its own temporary
