@@ -49,10 +49,15 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+// Windows library paths must not contain unresolved parent components.
+fn repo_root() -> &'static Path {
+    Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(3).unwrap()
+}
+
 /// The engine's FFmpeg on a file, with no engine running.
 fn media_tools() {
     use zebkit::media_tools::{self, Completion, VideoOptions};
-    let clip = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/engine/pages/media/clip.webm");
+    let clip = repo_root().join("tests/engine/pages/media/clip.webm");
     let clip = clip.to_string_lossy();
     let probed = media_tools::probe(&clip);
     check(probed.as_ref().is_ok_and(|json| json.contains("\"streams\"") && json.contains("vp9")), "media_tools::probe", &probed);
@@ -185,7 +190,7 @@ fn serve(page: &'static str) -> u16 {
 
 /// tests/engine/pages over HTTP, and `/download.bin` as an attachment.
 fn serve_pages() -> u16 {
-    let pages = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/engine/pages");
+    let pages = repo_root().join("tests/engine/pages");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
@@ -1014,7 +1019,7 @@ fn libraries() {
     use std::sync::{Arc, Mutex};
     use zebkit::js::{Code, Host, Library, Reply};
     use zebkit::json::Value;
-    let here = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/engine");
+    let here = repo_root().join("tests/engine");
     let fixture = here.join("library_fixture");
     let refused = Library::load(here.join("no-such-library"), &Value::Null);
     check(refused.is_err(), "js::Library::load: a bad path is an error", refused.as_ref().err());
@@ -1036,6 +1041,7 @@ fn libraries() {
     let small = Library::load(&fixture, &options(r#"{"queue": 1}"#)).unwrap();
     let doomed = Library::load(&fixture, &Value::Null).unwrap();
     let hungry = Library::load(&fixture, &options(r#"{"heapLimitMB": 32}"#)).unwrap();
+    assert!(fixture.join("index.mjs").is_file(), "the forbidden import must have a real target");
     let forbidden = Library::load(here.join("library_forbidden"), &Value::Null).unwrap();
     let closing = Library::load(&fixture, &Value::Null).unwrap();
     let progress: Arc<Mutex<Vec<f64>>> = Arc::default();
@@ -1058,7 +1064,7 @@ fn libraries() {
         .function_async("never", |_| std::future::pending());
     let hosted = Library::load_with_host(&fixture, &options(r#"{"timeoutMs": 1500}"#), host).unwrap();
     let pool = Library::load(&fixture, &options(r#"{"instances": 4, "codeCache": false}"#)).unwrap();
-    let markdown_dir = here.join("../../.cache/js-libraries/markdown");
+    let markdown_dir = repo_root().join(".cache/js-libraries/markdown");
     let markdown = markdown_dir.join("index.mjs").is_file().then(|| markdown::Markdown::load(&markdown_dir, &Value::Null).unwrap());
     if markdown.is_none() {
         println!("skip js: the markdown-it facade: no bundle in .cache/js-libraries (engine-test.sh --fetch)");
@@ -1121,7 +1127,12 @@ fn libraries() {
         let grown = block_on(hungry.call_with("grow", &Value::Null, &[], Some(Duration::MAX)));
         note(grown.as_ref().is_err_and(|e| e.code == Code::OutOfMemory), "js: heap exhaustion is OUT_OF_MEMORY", format!("{grown:?}"));
         let loaded = block_on(forbidden.ready());
-        note(loaded.as_ref().is_err_and(|e| e.code == Code::LoadFailed && e.message.contains("outside")),
+        // Windows can refuse the parent component during path normalization,
+        // before the loader can compare the resolved path to the library root.
+        note(loaded.as_ref().is_err_and(|e| {
+            e.code == Code::LoadFailed && e.message.contains("../library_fixture/index.mjs")
+                && (e.message.contains("outside") || (cfg!(windows) && e.message.contains("no such file")))
+        }),
              "js: an import outside the folder fails the load", format!("{loaded:?}"));
         block_on(closing.ready()).ok();
         let pending = [closing.call("later", Value::parse("[1, 1000]").unwrap()), closing.call("double", Value::parse("[1]").unwrap())];
@@ -1182,7 +1193,7 @@ fn libraries() {
 fn library_page() {
     use zebkit::js::{Code, Library};
     use zebkit::json::Value;
-    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/engine/library_page_fixture");
+    let fixture = repo_root().join("tests/engine/library_page_fixture");
     let options = Value::parse(r#"{"backend": "page", "width": 500, "height": 400}"#).unwrap();
     let lib = match Library::load(&fixture, &options) {
         Ok(lib) => lib,
@@ -1249,8 +1260,7 @@ fn engine(page_port: u16) {
         } else if request.url() == "rs://test/media.html" {
             request.respond(200, "Content-Type: text/html", b"<video src='clip.webm' muted></video>");
         } else if request.url() == "rs://test/clip.webm" {
-            let clip = Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../../tests/engine/pages/media/clip.webm")
+            let clip = repo_root().join("tests/engine/pages/media/clip.webm")
                 .canonicalize()
                 .unwrap_or_default();
             request.respond_file(&clip, "Content-Type: video/webm");
