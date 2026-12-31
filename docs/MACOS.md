@@ -185,25 +185,26 @@ Chromium's `MacOcclusionForceShutoff` feature for that.
 
 ### Persistent contexts
 
-From an unpacked ARM64 test bundle on a Mac, run
+From an unpacked ARM64 test bundle on a Mac, run:
 
 ```sh
 bash scripts/engine-test.sh slim-macos --prebuilt "$PWD/programs" --only '^persistent-context$'
 ```
 
-This test keeps the Chromium sandbox on. The helper must be able to read
-`Zebkit.framework` inside the host's main bundle. For the command-line Python
-host, macOS uses the directory of the `python3` symlink that launched it.
-The suite copies the framework next to that symlink for this test. In an
-application, embed the framework under `Contents/Frameworks`. A framework
-loaded from a separate directory can fail in the helper even when the host
-can load it and its signature verifies.
+This test runs with Chromium's sandbox enabled, so the helper needs read access
+to `Zebkit.framework` inside the host's main bundle. In a packaged app, embed
+the framework under `Contents/Frameworks`; loading it from an unrelated
+directory can fail inside the helper even when the host loads and verifies its
+signature. For the command-line Python host, `NSBundle` resolves the directory
+containing the `python3` symlink that launched it, so the test harness copies
+`Zebkit.framework` beside that symlink.
 
-On macOS 27.3.1 (arm64 VM), Chromium 157.0.8103.38 passed the file, host and
-private Keychain cases. A separate native host used an isolated file-based
-macOS Keychain through Security.framework. A locked keychain refused the
-open, and unlocking allowed a retry in the same process. This did not
-exercise the login Keychain's interactive consent dialog.
+With Chromium 157.0.8103.38 on macOS 27.3.1 (arm64 VM) and Apple M4 macOS
+27.0.1, `persistent-context` passed across file, host, and private-keychain
+modes. A separate native host also exercised an isolated file-based Keychain
+through `Security.framework` (confirming that a locked keychain refuses the
+open and unlocking permits an in-process retry); the interactive login Keychain
+consent prompt has not been exercised.
 
 ## State
 

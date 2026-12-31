@@ -1,23 +1,41 @@
 # Hook RFC examples
 
-These examples accompany [RFC 261230-01](../../docs/rfc/261230-01-hook.md).
-The [browser](browser/monitor.mjs), [renderer diagnostics](diagnostics/metrics.mjs)
-and [host grants](host/expose.mjs) use the current engine API.
-Combine `--hook=examples/hooks/diagnostics` with `--hook-ui` to inspect
-per-renderer frame and worker counts.
+Examples accompanying [RFC 261230-01](../../docs/rfc/261230-01-hook.md).
 
-Run `zebkit-run --hook=examples/hooks/browser --hook-ui=no-open https://example.com`
-to follow [browser events](browser/monitor.mjs). Use `--hook-log=events.jsonl`
-to save a session and `zebkit-run --hook-replay=events.jsonl` to open it later.
-The [Linux host adapter](host/paired.py) pairs one local MCP child with an
-existing view. The [draft example](host/draft.py) grants one application
-command without granting page access. See the [host protocol](../../docs/MCP.md#attach-to-an-application).
+## Working examples (current engine)
 
-Choose `telemetry` for navigation outcomes and event counts, `interactive`
-for reading and operating a page, or `custom` for an explicit tool list.
-The engine rejects `full` until hook delegation is available.
+- **Browser plugin ([browser/monitor.mjs](browser/monitor.mjs)):** observes
+  view creation and page events. Run with:
+  ```sh
+  zebkit-run --hook=examples/hooks/browser --hook-ui=no-open https://example.com
+  ```
+  Add `--hook-log=events.jsonl` to record a session, then replay it offline
+  with `zebkit-run --hook-replay=events.jsonl`.
+- **Renderer diagnostics ([diagnostics/metrics.mjs](diagnostics/metrics.mjs)):**
+  run with `--hook=examples/hooks/diagnostics --hook-ui` to inspect
+  per-renderer frame and worker lifecycle counts.
+- **Host grants & MCP attach ([host/](host/)):**
+  - [host/expose.mjs](host/expose.mjs) grants the custom policy in
+    [host/assistant.json](host/assistant.json) to one document, with the host
+    supplying click confirmation.
+  - [host/paired.py](host/paired.py) runs a Linux local-socket adapter pairing
+    one `zebkit-mcp --attach` child with an existing view.
+  - [host/draft.py](host/draft.py) exposes a single Python business command
+    (`profile: "custom"`, `tools: []`) without granting page access.
+  - Supported profiles are `telemetry`, `interactive`, and `custom` (`full` is
+    rejected until hook delegation lands). See
+    [Attach to an application](../../docs/MCP.md#attach-to-an-application).
+- **Hook Viewer ([viewer/README.md](viewer/README.md)):** standalone browser UI
+  for opening or tailing JSONL logs locally.
 
-- [Host application](host/expose.mjs) grants the exact [custom policy](host/assistant.json) to one document. The app supplies the confirmation UI. Clicks require approval.
-- [Plugin manifest](extension/hook.json) and [renderer module](extension/renderer.mjs) illustrate the proposed JS callbacks. The optional WASM adapter is not included. [Log record](extension/log.jsonl) shows the internal JSONL format before filtering for subscribers.
-- [Hook Viewer](viewer/README.md) opens JSONL logs locally or follows an existing file in a browser.
-- [Native plugin prototype](native/README.md) includes a Linux x86-64 browser diagnostic module and a standalone test host. Run `sh examples/hooks/native/verify.sh` from the repository root on Linux x86-64 to check the candidate ABI without building Chromium.
+## Prototypes & design illustrations
+
+- **Native diagnostics ABI ([native/README.md](native/README.md)):** includes
+  an experimental Linux x86-64 browser diagnostic module and a standalone ABI
+  test host (`sh examples/hooks/native/verify.sh` runs without building
+  Chromium).
+- **Future renderer hooks ([extension/hook.json](extension/hook.json),
+  [extension/renderer.mjs](extension/renderer.mjs),
+  [extension/log.jsonl](extension/log.jsonl)):** illustrate the planned
+  renderer JS callback shape and raw JSONL record format (the optional WASM
+  adapter is omitted).

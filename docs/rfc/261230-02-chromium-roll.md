@@ -5,9 +5,7 @@
 - 范围：桌面端内置 Chromium（Linux、macOS、Windows）及移动端共用的 Chromium 依赖（Android、iOS）
 - 参考：[upstream.lock](../../upstream.lock)、[patches/README.md](../../patches/README.md)、[docs/BUILD.md](../BUILD.md)、[docs/MOBILE.md](../MOBILE.md)、[SECURITY.md](../../SECURITY.md)
 
-M 是 Milestone（里程碑）的缩写，后面的数字就是 Chromium 的主版本号。例如，`157.0.8103.38` 属于 M157。
-
-Chrome 从 M153 起改成了每两周发布一个大版本的节奏。对 zebkit 来说，跟着每个版本跑一遍补丁移植、跨平台构建和回归测试会严重耗散精力；反过来，如果长期不升，补丁和上游的分歧越积越多，后面每次追赶都会变成大工程。
+Chrome 从 M153（M 即 Milestone，主版本号，如 `157.0.8103.38` 属于 M157）起改成了每两周发布一个大版本的节奏。对 zebkit 来说，跟着每个版本跑一遍补丁移植、跨平台构建和回归测试会严重耗散精力；反过来，如果长期不升，补丁和上游的分歧越积越多，后面每次追赶都会变成大工程。
 
 本文定下 zebkit 的跟进节奏：**双周只读跟进、四周集中升级、尽力交付但不降验收标准**，首轮从 M157 直接升级到 **M160**。
 

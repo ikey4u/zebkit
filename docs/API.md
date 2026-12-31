@@ -51,6 +51,8 @@ this was found and checked: [notes/cookie-persistence.md](notes/cookie-persisten
 ## Contents
 
 - [0. The core](#0-the-core)
+  - [Browser plugins and diagnostic logs](#browser-plugins-and-diagnostic-logs)
+  - [Independent browser contexts](#independent-browser-contexts)
 - [The window: <zebkit/window.h>](#the-window-zebkitwindowh)
   - [Borrowing a view's system window](#borrowing-a-views-system-window)
 - [The desktop, the system and the page's choosers](#the-desktop-the-system-and-the-pages-choosers)
@@ -143,101 +145,119 @@ by default so embedders decide what to expose.
 
 ### Browser plugins and diagnostic logs
 
-All hooks are opt-in. Give `zebkit-run` these options before `--`. File arguments accept both `--option=file` and `--option file`. An application
-can pass the corresponding `--zebkit-run-...` options directly in its own
-startup argv. The launcher never loads plugins from `ZEBKIT_ARGS` or the
-`args` array of a settings file. Treat plugins and preload files as trusted
-application code. Browser plugins have access to the host JS API.
+Hook loading and diagnostic logging are off by default. Pass the flags below to
+`zebkit-run` before `--` (file flags accept both `--flag=path` and `--flag path`),
+or pass the corresponding `--zebkit-run-...` switches in an embedding
+application's `argv`. Neither `ZEBKIT_ARGS` nor `settings.args` can load
+plugins. Because browser plugins execute with full access to the host JS API,
+treat plugins and preload scripts as trusted application code.
 
 | Option | Behavior |
 |---|---|
-| `--settings=file.json` | Apply the startup settings above. |
-| `--preload=file.js` | Register a main-world script before the first page script. Repeat for ordered injection. |
-| `--hook=path` | Load a browser module, WASM binary, JSON manifest or directory containing `hook.json`. Repeat to register several plugins. |
-| `--hook-native=/absolute/path.so` | Load a trusted diagnostic library in the Browser process on Linux x86-64. Requires live logging. |
-| `--hook-log=file.jsonl` or `--hook-log=stderr` | Append structured diagnostics. Entries over 64 KiB become size warnings. The asynchronous writer drops excess events over its 4 MiB buffer and reports the count on stderr. |
-| `--hook-ui` or `--hook-ui=no-open` | Serve a local read-only viewer on a random loopback port. No-open prints a private link. Keep stderr private. |
-| `--hook-replay=file.jsonl` | Run the viewer without opening a target page. The launcher retains up to 5,000 lines or 4 MiB and reports gaps. |
-| `--dump-idl-catalog` | Print the build's IDL definitions and resolved member records as JSON and exit. Host JS can call `zebkit.idl.list()`. Fast path flags come from IDL annotations. Runtime interception coverage is measured separately. |
+| `--settings=file.json` | Load startup settings from JSON (same schema as `zebkit_init_with_settings()`). |
+| `--preload=file.js` | Inject a main-world script before the page's first script; repeatable in load order. |
+| `--hook=path` | Load a `.mjs` module, `.wasm` binary, JSON manifest, or directory containing `hook.json`; repeatable. |
+| `--hook-native=/abs/path.so` | Load an experimental native diagnostic library in the Browser process on Linux x86-64 (requires live logging). |
+| `--hook-log=file.jsonl\|stderr` | Append structured JSONL events. Records over 64 KiB emit a size warning; excess events beyond the 4 MiB async buffer are dropped with a drop count printed to `stderr`. |
+| `--hook-ui[=no-open]` | Serve a local read-only viewer on a random loopback port; `no-open` prints the private URL to `stderr` instead of launching a browser. |
+| `--hook-replay=file.jsonl` | Open the viewer on an existing JSONL file without starting a target page (retains up to 5,000 lines or 4 MiB and reports gaps). |
+| `--dump-idl-catalog` | Print the build's Blink WebIDL catalog as JSON and exit (also available in host JS via `zebkit.idl.list()`). |
 
-The [browser example](../examples/hooks/browser/monitor.mjs) registers a
-synchronous function per view. Modules can instead use `zebkit.onViewCreated`
-or export an object with `onViewCreated`. The host accepts relative imports.
-Registration cannot use top-level await. WASM plugins can export `init()`
-or `on_view_created(view_id)` and import `zebkit.now_us` and `zebkit.log`. A WASM log
-uses two UTF-8 pointer/length pairs in the exported memory for topic and JSON.
+#### Plugin modules and `zebkit_on_view_created`
 
-`zebkit_on_view_created` runs on the engine thread. Register the application
-observer before creating views. An explicit navigation in this callback
-takes precedence over the initial URL. Browser plugin observers coexist with
-application callbacks for load, title, console, window opening and navigation
-results. The application retains control of single-handler decisions. Pass NULL to unsubscribe. A single observer
-covers initial views, popups and automation-created pages. The bindings use
-`on_view_created` in Python and Rust, `OnViewCreated` in Go and
-`zebkit.onViewCreated` in JS.
+A browser JS plugin (see [monitor.mjs](../examples/hooks/browser/monitor.mjs))
+can export a default view callback, export `{ onViewCreated }`, or register
+through `zebkit.onViewCreated`. Relative ES module imports are supported, but
+top-level `await` is disallowed during registration. A WebAssembly plugin can
+export `init()` or `on_view_created(view_id)` and import `zebkit.now_us` and
+`zebkit.log(topic_ptr, topic_len, json_ptr, json_len)` over its exported linear
+memory.
 
-`zebkit_hooks_reload` and `zebkit.reloadHooks()` reread the original paths.
-Reload and static import resolution wait synchronously for file reads on a
-worker thread. They do not pump the engine event loop while waiting. Use
-local files, since slow storage can delay the caller. Each file is limited
-to 16 MiB, with a smaller limit for renderer modules.
-A successful browser registration replaces the observers and preloads for
-future views. Existing views keep their installed callbacks. Failed browser
-registration keeps the previous list and version. Top-level code runs in the
-same trusted JS host, so keep registration free of side effects. The version
-is sent to existing renderers asynchronously. Each renderer reports its PID,
-version and registration counts (`loaded`, `failed`) in `renderer.configured`.
-The renderer flushes the previous version's samples before acknowledging a
-new configuration. While a renderer has an update in flight, further reloads
-coalesce into the latest configuration. Intermediate versions may be skipped.
-With live logging enabled, remove the `renderer` field from a combined manifest
-and reload to retire its observer. Wait for that renderer's acknowledgement
-before relying on the change. Adding or removing the browser runtime requires
-a restart.
+Applications can also observe every new view — initial pages, popups, and
+automation targets — by registering `zebkit_on_view_created()` on the engine
+thread before opening views (pass `NULL` to unsubscribe; bindings expose
+`on_view_created` in Python/Rust, `OnViewCreated` in Go, and
+`zebkit.onViewCreated` in host JS). Navigating inside this callback overrides
+the view's initial URL. Plugin observers coexist with the application's own
+load, title, console, new-window, and navigation-result callbacks, while the
+application keeps sole ownership of single-handler policy decisions.
 
-A [renderer observer](../examples/hooks/diagnostics/metrics.mjs) receives
-`onContext(event, id)` in a separate V8 context on the renderer main thread.
-The manifest specifies `renderer.script` as a relative `.mjs` path and can
-set `renderer.includeWorkers` to receive worker lifecycle events. Each of
-up to eight modules (256 KiB each) runs synchronously without imports, DOM
-or host bindings. Modules may use built-in WebAssembly. A signed 32-bit
-return value produces an `observer.sample` record. An exception disables
-that module until the next configuration. The first affected event produces
-one `observer.error` with a summary in `payload.error` (up to 256 UTF-8 bytes).
+#### Hot reload
 
-Each renderer shares a diagnostic isolate across its modules, with a 64 MiB
-V8 heap budget. Heap exhaustion disables sampling for that configuration.
-The watchdog requests interruption after 500 ms per module at registration
-and 100 ms per callback. These limits are best effort. External allocations
-can exceed the heap budget and a slow callback can delay the renderer.
-Use trusted modules only.
+Calling `zebkit_hooks_reload()` (or `zebkit.reloadHooks()` in host JS) rereads
+the originally registered paths from disk. File reads and static import
+resolution wait synchronously on a worker thread without pumping the engine
+loop, so keep hook files on local storage (maximum 16 MiB per file; renderer
+modules have a tighter cap below).
 
-Native libraries run with the application's privileges. Only pass an explicit
-path to a library and dependencies you trust. Constructors run before ABI
-negotiation. The [experimental header](../src/engine/include/zebkit/plugin.h)
-defines `zebkit_plugin_query_v1` and the browser's `ZKP_DIAGNOSTICS` extension.
-Open the log successfully before loading any libraries. During start, call
-`zkp_get_diagnostics` and subscribe once. A failed event callback disables the
-subscription and records `plugin.error` with the status code and event name.
-Callbacks receive event names, PID, local ID and
-configuration version on the engine thread. Instances stop in reverse order.
-Libraries remain loaded until process exit. See the [native example](../examples/hooks/native/README.md).
+- **Browser side:** a successful reload replaces observers and preloads for
+  newly created views while existing views keep their installed callbacks. If
+  registration fails, the previous set and version stay active. Because
+  top-level module code runs inside the shared host JS runtime, keep module
+  initialization side-effect free.
+- **Renderer side:** updated configurations are pushed to live renderers
+  asynchronously. Each renderer flushes samples from the old version and emits
+  `renderer.configured` with its PID, version, and `loaded`/`failed` counts.
+  Back-to-back reloads coalesce to the newest version while an update is in
+  flight. Removing the `renderer` block from a manifest retires that observer
+  on the next reload (wait for `renderer.configured` before relying on it),
+  whereas adding or removing the browser plugin runtime itself requires a
+  restart.
 
-Live logging also enables main-frame, subframe and worker context diagnostics.
-Pair `worker.created` with `worker.released` by PID and worker ID. The latter
-records thread shutdown, which can follow context destruction.
-The renderer sends batches of up to 32 records every 20 ms or at frame
-release. These events contain process-local IDs and configuration versions.
-A renderer that exits abruptly can lose the tail of a batch.
+#### Renderer and worker diagnostics
 
-For an independent source check, save the catalog and run
-`python3 scripts/check-idl-catalog.py catalog.json upstream/chromium/src/out/slim/gen/third_party/blink/renderer/bindings --strict`.
-The check reads the current Ninja graph and compares the names in Blink's
-generated attribute, operation and constant tables. Repeated names from
-overloads count once. Test interfaces carry `forTesting`. Pass `--report=path`
-for the constructor, legacy factory, interceptor and callback matches.
-Blink can generate additional fallback handlers and share callback classes.
-These are static checks. They do not exercise dispatch or conversion at runtime.
+With live logging enabled, the engine emits main-frame, subframe, and worker
+lifecycle diagnostics in batches of up to 32 records every 20 ms or at frame
+release (an abrupt renderer exit can drop the trailing batch). Pair
+`worker.created` with `worker.released` by PID and worker ID; `worker.released`
+fires on thread shutdown, which may trail script-context destruction.
+
+A manifest can attach up to eight lightweight renderer observer scripts
+(`renderer.script` as a relative `.mjs` path, max 256 KiB each; set
+`renderer.includeWorkers` to include worker events; see
+[metrics.mjs](../examples/hooks/diagnostics/metrics.mjs)). Each module exports
+`onContext(event, id)` and runs synchronously inside a dedicated diagnostic V8
+isolate on the renderer main thread — with built-in WebAssembly available, but
+no imports, DOM, or host bindings. Returning a signed 32-bit integer records an
+`observer.sample` event; throwing disables that module until the next reload
+and logs one `observer.error` (up to 256 UTF-8 bytes in `payload.error`). The
+isolate shares a 64 MiB V8 heap budget (exhaustion disables sampling for that
+configuration) and a best-effort watchdog of 500 ms at registration and 100 ms
+per callback. External allocations can still exceed the heap cap and slow
+callbacks can stall the renderer, so load only trusted modules.
+
+#### Native diagnostic libraries (experimental)
+
+On Linux x86-64, `--hook-native=/absolute/path.so` loads a native library
+directly into the Browser process once live logging is open. Libraries run with
+full application privileges, execute static constructors before ABI
+negotiation, and remain loaded until process exit.
+
+The experimental header [plugin.h](../src/engine/include/zebkit/plugin.h)
+defines `zebkit_plugin_query_v1` and the `ZKP_DIAGNOSTICS` table. During
+startup, call `zkp_get_diagnostics` and subscribe once; callbacks run on the
+engine thread with event name, PID, local ID, and configuration version. A
+non-OK return unsubscribes the module and logs `plugin.error`. Instances shut
+down in reverse load order. See the
+[native plugin prototype](../examples/hooks/native/README.md).
+
+#### WebIDL catalog audit
+
+`--dump-idl-catalog` and `zebkit.idl.list()` expose the Blink WebIDL
+definitions compiled into the build, including fast-path annotations. To audit
+the catalog against Blink's generated binding tables from a build tree, save
+the output and run:
+
+```sh
+python3 scripts/check-idl-catalog.py catalog.json \
+  upstream/chromium/src/out/slim/gen/third_party/blink/renderer/bindings --strict
+```
+
+The checker compares attribute, operation, and constant tables (counting
+overloads once and tagging test interfaces with `forTesting`; pass
+`--report=path` for constructor, factory, interceptor, and callback details).
+This is a build-time static check; runtime interception coverage is verified
+separately.
 
 ### Embedded startup
 
@@ -416,73 +436,101 @@ reference:
 
 ### Independent browser contexts
 
-A view made with `zebkit_view_new()` uses the application's default profile.
-To keep accounts apart, make one context per account on the engine thread
-and pass the same handle to every view for that account.
+Views created with `zebkit_view_new()` (equivalent to `zebkit_view_new_in(NULL, ...)`)
+share the engine's default profile. To isolate separate accounts within one
+process, create one `zebkit_context` per account on the engine thread and pass
+that handle to `zebkit_view_new_in()` for every view belonging to that account.
 
 ```c
 char *error = NULL;
 zebkit_context *ctx = zebkit_context_new_with_options(
     "{\"storage\":{\"mode\":\"persistent\",\"name\":\"account-a\"}}", &error);
 if (!ctx) {
-    /* Report the diagnostic before freeing it. A NULL context would
-       open the default profile. */
+    /* Handle error before freeing it; passing NULL to zebkit_view_new_in()
+       would silently open the default profile. */
     zebkit_free(error);
     return;
 }
+
 zebkit_view *page = zebkit_view_new_in(ctx, "https://example.com", 900, 600);
 if (!page) {
     zebkit_context_close(ctx);
     return;
 }
-/* Retain ctx until the account's last view is done. */
+/* Reuse ctx across all views for this account until it is closed. */
 ```
 
-- `zebkit_context_new()`, NULL options, `{}` and `{"storage":{"mode":"memory"}}`
-  all create separate in-memory profiles. A name is invalid in memory mode.
-- Persistent storage requires a permanent user data root and a name of
-  1–64 lowercase ASCII letters, digits, hyphens or underscores. Windows
-  device names are reserved everywhere. Use an internal ID. Unknown keys,
-  paths and wrong types are errors. The host owns the root and should keep
-  it private and on a local filesystem.
-- Zebkit manages `<user-data-dir>/Contexts/<name>/`. Each directory has
-  one writer. `zebkit_context_close(ctx)` invalidates the handle and closes
-  its views asynchronously. A new open can report busy until cleanup
-  completes. Closing keeps the data on disk. For a notification use
-  `zebkit_context_close_async(ctx, done, data)`. A true return transfers
-  the handle and schedules exactly one engine-thread callback after release.
-  False means no callback was accepted. Keep pumping until completion if
-  the application owns the loop. The equivalents are Rust and Python
-  `close_async(done)`, Go `CloseAsync(done)` and JS `await ctx.closeAsync()`.
-- A failed creation reports a stable prefix before the first colon.
-  `invalid:` covers malformed options or unsafe ownership markers,
-  `busy:` covers concurrent opens and pending closes, and `unavailable:`
-  covers storage, key and engine failures. Give each account a single
-  owner. Never pass a failed creation result to a view constructor.
-- Opening a persistent profile is synchronous and can dispatch engine tasks
-  while waiting for encryption and worker-thread filesystem I/O. Avoid
-  opening from another open callback. While opening, a nested pump returns
-  false and a nested open reports `busy:`. A quit request cancels the open
-  with `unavailable:` and runs after the wait. An open from a pump callback
-  can delay the return of that pump.
-- The encryption wait is 60 seconds on macOS for Keychain prompts and
-  10 seconds elsewhere. A timeout leaves a pending key request in flight.
-  After a failed OS key lookup, unlock the key store and try opening again.
-  Keep the original profile and key.
-- Finish application writes (including IndexedDB transactions) before closing.
-  The engine requests cookie, local storage and IndexedDB cleanup and drains
-  outstanding contexts on orderly shutdown, even if the host omitted close.
-  After five seconds of shutdown drain it logs a timeout and forces release.
-  A close callback confirms release only. It cannot certify pending
-  transactions or guarantee recovery of writes interrupted by a crash.
-- Reuse the root, name and engine cookie key across launches. Persistent
-  cookies, localStorage and IndexedDB survive a clean restart. Session
-  cookies and sessionStorage do not. All accounts use the engine's cookie
-  encryption policy. An unavailable encryption key prevents creation.
-  OS keychain access can still fail later. Keep the key available.
-- Rust accepts JSON text in `Context::new_with_options`. Go accepts
-  `NewContextWithOptions(options)`, Python `Context(options=...)` and
-  host JS `new zebkit.Context(options)`. See the [two-account example](../examples/persistent_context.py).
+#### Storage options and bindings
+
+`zebkit_context_new()`, `NULL` options, `{}`, and
+`{"storage":{"mode":"memory"}}` all create isolated in-memory profiles whose
+data disappears on exit (`storage.name` is rejected in memory mode).
+
+For disk persistence, pass `{"storage":{"mode":"persistent","name":"<id>"}}`.
+zebkit stores the profile under `<user-data-dir>/Contexts/<id>/` and requires:
+
+- a permanent `--user-data-dir` (or `profileDirectory`) on a private local
+  filesystem — temporary roots are refused;
+- an internal account ID of 1–64 lowercase ASCII letters, digits, `-`, or `_`
+  (Windows reserved device names, path separators, symlinks, and unknown JSON
+  keys are rejected before any file I/O).
+
+| Language | Create with options | Asynchronous close |
+|---|---|---|
+| C | `zebkit_context_new_with_options(json, &error)` | `zebkit_context_close_async(ctx, done, data)` |
+| Rust | `Context::new_with_options(json)` | `context.close_async(done)` |
+| Go | `NewContextWithOptions(options)` | `context.CloseAsync(done)` |
+| Python | `Context(options=...)` | `context.close_async(done)` |
+| Host JS | `new zebkit.Context(options)` | `await context.closeAsync()` |
+
+See [examples/persistent_context.py](../examples/persistent_context.py) for a
+complete two-account restart example.
+
+#### Lifecycle, flushing, and shutdown
+
+Each persistent directory allows only one active writer across processes.
+`zebkit_context_close(ctx)` invalidates the handle, closes its views
+asynchronously, and keeps all on-disk data intact. While cleanup is in flight,
+opening the same name again returns a `busy:` error.
+
+When an application needs to know that the directory lock has been released
+(for example, before reopening the same account), call
+`zebkit_context_close_async(ctx, done, data)`. A `true` return takes ownership
+of the handle and schedules `done` once on the engine thread after release (if
+the host owns the event loop, keep pumping until `done` fires); `false` means
+the handle was invalid or already closed and no callback will run.
+
+Before releasing a persistent context, the engine flushes cookies, requests
+local-storage cleanup, and closes IndexedDB buckets. On orderly shutdown, any
+contexts still open or closing are drained automatically for up to five seconds
+before forced release (with a timeout logged). Applications should still wait
+for their own writes — especially IndexedDB transactions — to commit before
+closing: the release callback signals that the directory lock is free, not that
+uncommitted or crash-interrupted writes survived.
+
+#### Errors, reentrancy, and cookie encryption
+
+Failed opens return `NULL` with a stable prefix before the first colon:
+
+- `invalid:` — malformed JSON, unknown keys, bad name, or unsafe ownership marker;
+- `busy:` — directory already open, still closing, or another context open is in progress;
+- `unavailable:` — missing permanent root, filesystem failure, engine shutting down, or unavailable cookie encryption key.
+
+Opening a persistent context is synchronous and pumps engine tasks while
+waiting on key lookup and worker-thread disk I/O (so avoid calling it from a
+reentrant open callback; calling it inside a `zebkit_pump()` callback can delay
+that pump's return). While an open is in flight, a nested `zebkit_pump()`
+returns `false`, a nested open fails with `busy:`, and `zebkit_quit()` cancels
+the open with `unavailable:` and runs once the wait unwinds.
+
+All persistent contexts share the engine's configured cookie encryption policy
+(OS key store, private key file, or host-supplied key); reuse the same root,
+name, and key across restarts to recover persistent cookies, `localStorage`,
+and `IndexedDB` (session cookies and `sessionStorage` remain session-scoped).
+Key availability waits up to 60 seconds on macOS (to allow Keychain prompts)
+and 10 seconds elsewhere. If an OS key lookup fails, unlock the key store and
+retry opening in the same process — never delete the profile to work around a
+locked or missing key.
 
 ## The window: `<zebkit/window.h>`
 

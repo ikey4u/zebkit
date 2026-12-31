@@ -12,60 +12,84 @@ without an interpreter to install.
 
 ## Attach to an application
 
-On Unix, `zebkit-mcp --attach=/path/to/socket` connects its standard streams to
-an existing host. The Windows adapter accepts a local `\\.\pipe\name`.
-This mode accepts no other options and starts no engine.
-The application creates a document grant with `zebkit_view_expose` in
-`<zebkit/automation.h>`. The [Linux example](../examples/hooks/host/paired.py)
-starts an adapter in a private directory and verifies the connecting child's
-PID and UID. Keep pumping the application's event loop while the client runs.
+Instead of launching its own headless browser, `zebkit-mcp` can attach to an
+already running host application over a local transport:
 
-The host must pair the client before answering requests. Each UTF-8 JSON line
-contains only `name` and `arguments`. The host replies with `result` or an
-`error` string. Calls are serialized. `list` returns tool names and confirmation
-requirements. The application passes its own per-call approval decision to
-`zebkit_exposure_call`. Never accept an approval value from the client.
+- **Unix:** `zebkit-mcp --attach=/path/to/socket`
+- **Windows:** `zebkit-mcp --attach=\\.\pipe\name`
 
-Version 1 grants apply to the current main document. `telemetry` exposes
-only `navigation_result` and `event_counts`. The latter counts
-same-document commits and uncommitted main-frame navigations since the grant
-started. No URLs or page text are included. `interactive` adds
-`page_read`, `page_click`, `page_type` and `page_scroll`. `custom` requires
-an explicit `tools` list. An explicit list can also narrow `interactive`.
-`full` is reserved for hook delegation. This build rejects it at creation. `origins`
-can restrict the current origin and `ttlSeconds` defaults to 600.
-`confirm` adds required approvals. Click and text input always need approval.
-Unsupported policies fail during creation. Engine-thread calls deliver results
-asynchronously, including validation errors. A queued `list` reflects the tools
-available at delivery. Narrowing a grant preserves replies for retained tools.
-Removed tools return `tool not granted`. Closing a grant cancels outstanding
-successes. An earlier refusal keeps its original reason in either case.
-Keep the event loop running until the callbacks complete.
+In attach mode `zebkit-mcp` starts no engine, rejects all other CLI options,
+and bridges its stdio stream directly to the host. On the host side, create a
+document-scoped grant with `zebkit_view_expose()` in `<zebkit/automation.h>`
+and keep pumping the engine loop while the client is connected. See
+[examples/hooks/host/paired.py](../examples/hooks/host/paired.py) for a Linux
+adapter that listens inside a private directory and verifies the connecting
+child's PID and UID before pairing.
 
-Python hosts can pass `commands` to `view.expose` or `paired_client`. Each
-`app.name` maps to a synchronous `zebkit.AppCommand(inputs, outputs, handler)`.
-The field maps use required `str`, `int` and `bool` values. The adapter advertises
-both schemas. Each command requires explicit host approval. Use a `custom`
-policy with `tools: []` to expose [only business commands](../examples/hooks/host/draft.py).
-The handler runs on the engine thread. Keep it short. Revoking a grant can
-suppress a reply but cannot undo a completed action.
+Once paired, requests arrive as serialized UTF-8 JSON lines containing only
+`name` and `arguments`, and the host replies with `result` or `error`. A `list`
+request returns the currently granted tool names and confirmation requirements.
+The host must supply its own per-call approval decision to
+`zebkit_exposure_call()` and never trust an approval flag from the client.
 
-A grant can set `callsPerSecond` (1–10,000) and `maxResultBytes` (1–131,072).
-Native tools and Python commands each have a separate one-second window.
-Rate limiting is off by default. Results default to a 128 KiB limit. Listing
-tools uses neither budget.
+### Profiles, limits, and narrowing
 
-The host can narrow an idle grant with `zebkit_exposure_restrict`, passing
-a JSON array of previously granted tools. Re-adding a removed tool requires
-a new grant. In the JS and Python bindings use `session.restrict(tools)`.
+Version 1 grants apply only to the view's current main document; unsupported
+policies are rejected at creation time.
 
-The read tool returns untrusted visible text and up to 100 element references
-from the main document. Each new read invalidates earlier references.
-Actions use these DOM references, with no arbitrary selector or script input.
-Clicks are DOM clicks and typing sets a text field and sends an input event.
-These operations do not simulate trusted hardware events. The host closes
-the grant on disconnect. Navigation to a new document and expiry revoke it
-automatically. Close the C handle once even after revocation.
+| Profile | Granted tools |
+|---|---|
+| `telemetry` | `navigation_result` and `event_counts` (same-document commits and uncommitted main-frame navigations since the grant started; no URLs or page text) |
+| `interactive` | Everything in `telemetry`, plus `page_read`, `page_click`, `page_type`, and `page_scroll` (may be narrowed with an explicit `tools` array) |
+| `custom` | Only the tools explicitly listed in `tools` |
+| `full` | Reserved for future hook delegation; rejected in this build |
+
+Optional policy fields tighten a grant further:
+
+- `origins` restricts the grant to matching origins; `ttlSeconds` sets its
+  lifetime (default `600`).
+- `confirm` adds tools that require host confirmation (clicks and text input
+  always require confirmation).
+- `callsPerSecond` (`1`–`10,000`, off by default) enforces separate 1-second
+  windows for native tools and Python application commands; `maxResultBytes`
+  (`1`–`131,072`, default `128 KiB`) caps result payloads. `list` does not
+  consume either budget.
+
+To shrink an active grant without recreating it, call
+`zebkit_exposure_restrict()` (or `session.restrict(tools)` in Python/JS) with a
+JSON array of previously granted tools. Narrowing is one-way — re-adding a
+removed tool requires a new grant.
+
+### Application commands (Python)
+
+Python hosts can register synchronous business commands by passing `commands`
+to `view.expose()` or `paired_client()`. Each `app.<name>` entry maps to a
+`zebkit.AppCommand(inputs, outputs, handler)` whose field maps declare required
+`str`, `int`, or `bool` types (both schemas are advertised to the MCP client).
+Every command requires explicit host approval and runs on the engine thread, so
+keep handlers short. To expose application commands without granting page
+access, combine `profile: "custom"` with `tools: []` (see
+[examples/hooks/host/draft.py](../examples/hooks/host/draft.py)). Revoking a
+grant can suppress an in-flight reply, but cannot undo side effects already
+performed by the handler.
+
+### Page tools and lifecycle
+
+`page_read` returns untrusted visible text alongside up to 100 DOM element
+references from the main document; each new read invalidates earlier
+references. `page_click` and `page_type` act only on those references (no
+arbitrary CSS selectors or script injection) by dispatching DOM clicks or
+setting field values with an `input` event rather than synthesizing trusted
+hardware input.
+
+Engine-thread calls complete asynchronously (including validation errors), so
+keep the event loop running until callbacks settle. A queued `list` reflects
+the tools still granted at delivery time; narrowing preserves replies for
+retained tools and rejects removed ones with `tool not granted`, while closing
+a grant cancels pending successes without overwriting an earlier refusal
+reason. Grants are revoked automatically on client disconnect, expiry, or
+navigation to a new document, though the host must still close the C handle
+once.
 
 ## Running it
 

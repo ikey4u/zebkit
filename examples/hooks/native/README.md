@@ -1,41 +1,57 @@
-# zebkit native plugin ABI prototype
+# Native plugin ABI prototype
 
-This standalone host models the C ABI proposed in RFC 261230-01, section 6.3.
-It runs without a Chromium build. The SDK header is experimental.
+Standalone prototype and test harness for the experimental C ABI proposed in
+[RFC 261230-01](../../../docs/rfc/261230-01-hook.md) (section 6.3). The
+standalone suite runs without building Chromium.
 
 ## Browser diagnostics on Linux x86-64
 
-Build [diagnostics.c](diagnostics.c) with `cc -shared -fPIC diagnostics.c -o contexts.so`.
-Run `zebkit-run --hook-native="$PWD/contexts.so" --hook-ui=no-open about:blank`.
-The module logs view, frame and worker events. The engine accepts only an
-explicit absolute path. Use trusted libraries and dependencies. They execute
-inside the application process and remain loaded until exit.
+Compile [diagnostics.c](diagnostics.c) and load it into `zebkit-run` with live
+logging enabled:
 
-During start, call `zkp_get_diagnostics` to obtain the table and subscribe
-once. Return `ZKP_OK` to keep receiving events. A failure disables the
-subscription and records the event name and numeric status in `plugin.error`.
-The host log function accepts plain UTF-8 text, including an empty
-`{NULL, 0}` slice. The JSONL payload is a string.
+```sh
+cc -shared -fPIC diagnostics.c -o contexts.so
+zebkit-run --hook-native="$PWD/contexts.so" --hook-ui=no-open about:blank
+```
 
-The browser provides the diagnostic table and logging. The compiler example
-requires the standalone host. The Rust example uses only the root table.
+`--hook-native` accepts only an explicit absolute path. Load only trusted
+libraries: they execute inside the application process with full privileges
+(including static constructors before ABI negotiation) and remain loaded until
+process exit.
 
-## Run the checks
+During startup, the module calls `zkp_get_diagnostics` and subscribes once to
+view, frame, and worker events. Returning `ZKP_OK` keeps the subscription
+active; any other status unsubscribes it and records `plugin.error` with the
+event name and status code. The host log helper accepts plain UTF-8 slices
+(including `{NULL, 0}`) and stores the payload as a JSONL string.
 
-On Linux x86-64, run `sh verify.sh` from this directory. Install GCC, G++,
-libasan, UBSan, binutils, Rust and Clang first. To select a specific Clang
-binary, run `CLANG=/path/to/clang sh verify.sh`.
+## Standalone ABI checks
 
-- The [candidate header](zebkit/plugin.h) forwards to the SDK definition of the root table and extensions.
-- The [C and C++ example](example.c) queries the compiler extension, replaces sample input and releases instance state.
-- The [Rust example](rust.rs) uses the base API to log a message. A production SDK should generate bindings from the same header and verify their layout.
-- The [test host](host.c) implements the base API and the compiler extension for the three included plugins.
-- The [layout checks](layout.c) verify structure sizes and field offsets on 64-bit targets.
-- The [test script](verify.sh) prints two `PASS 65` lines and six `layout OK` lines. Each run also exercises 1,000 instance lifetimes per plugin on four threads. The second run enables ASan and UBSan on the standalone host and both C and C++ plugins. The Rust binary is unchanged.
+From this directory on Linux x86-64 (requires GCC, G++, ASan/UBSan, binutils,
+Rust, and Clang; override Clang with `CLANG=/path/to/clang`):
 
-## Limits
+```sh
+sh verify.sh
+```
 
-The tests simulate older and newer tables using one candidate header.
-They do not cover compatibility between released binaries, engine CFI and
-sandbox policies, engine worker teardown, Blink members, value handles or
-runtime loading on other platforms.
+What the directory contains:
+
+- [zebkit/plugin.h](zebkit/plugin.h) — forwards to the experimental SDK header
+  in `src/engine/include/zebkit/plugin.h`.
+- [example.c](example.c) — C/C++ plugin exercising the compiler extension
+  (standalone host only).
+- [rust.rs](rust.rs) — minimal Rust plugin using only the root table.
+- [host.c](host.c) — standalone host implementing the root table and compiler
+  extension for all three plugins.
+- [layout.c](layout.c) — struct size and field-offset checks across 64-bit
+  targets.
+- [verify.sh](verify.sh) — runs layout checks and two 65-check passes (each
+  exercising 1,000 instance lifetimes per plugin across 4 threads), enabling
+  ASan/UBSan on the C/C++ host and plugins in the second pass.
+
+## Scope limits
+
+These checks simulate older and newer tables against a single candidate header.
+They do not verify cross-release binary compatibility, engine CFI or sandbox
+interactions, worker teardown, Blink member dispatch, JS value handles, or
+non-Linux platforms.

@@ -131,23 +131,22 @@ ENGINE_TEST_WINDOWS=1 DIR/scripts/engine-test.sh slim-windows --prebuilt DIR/pro
 takes the mouse and the keyboard. Python comes from the machine; nothing is installed.
 A sandboxed child has no PATH of the parent's: `zebkit.dll` has to be beside the executable.
 
-To run just the two persistent context tests on NTFS, use Git Bash in the
-unpacked test directory.
+To run only the persistent-context checks on NTFS from Git Bash in the unpacked
+test directory:
 
 ```sh
 bash scripts/engine-test.sh slim-windows --prebuilt "$PWD/programs" --only '^(win-context-sandbox|persistent-context)$'
 ```
 
-`win-context-sandbox` launches a host linked with `zebkit_sandbox.lib` twice.
-The second process checks the persistent cookie, localStorage and IndexedDB
-written by the first. The Python test uses `--no-sandbox` with the helper
-because Python cannot run as the sandbox target. It covers all three cookie
-key sources, contention and recovery after an abrupt exit.
+`win-context-sandbox` launches a native host linked against `zebkit_sandbox.lib`
+twice to verify persistent cookies, `localStorage`, and `IndexedDB` across a
+restart under the default Windows sandbox. Because `python.exe` cannot serve as
+Chromium's sandbox target, `persistent-context` runs with `--no-sandbox` and
+covers all three cookie-key modes, lock contention, and abrupt-exit recovery.
 
-Windows Security prompts can dim the desktop and take focus during the
-screen and keyboard checks. Keep the desktop clear for the run. If a prompt
-interrupted it, rerun `--only '^win-(host|native-parent)(-sandbox)?$'`
-once the desktop is available.
+Windows Security prompts can dim the desktop and steal focus during windowed
+screen and keyboard tests; if a prompt interrupts a run, rerun
+`--only '^win-(host|native-parent)(-sandbox)?$'` once the desktop is clear.
 
 The windowed tests need a desktop that is drawn. In a disconnected Remote Desktop
 session nothing is: a capture waits for a frame that never comes and the screen
@@ -158,14 +157,12 @@ then differ from the one Remote Desktop had, which the tests take from the page
 
 ## State
 
-On 2026-12-30 UTC the slim-windows build of Chromium 157.0.8103.38 ran
-203 test groups on Windows 11 x64 (26200, NTFS) with no failures. The
-prebuilt suite listed six skips. Two clipboard checks and a HID device
-selection were left out. The Rust engine test passed separately (217 checks).
-The GPUI and winit examples passed cross-compilation checks only.
-
-`win-webauthn` exercised the system dialog and cancellation with
-webauthn.dll API version 7. It did not complete a sign-in with a credential.
+On 2026-12-30 UTC, `slim-windows` (Chromium 157.0.8103.38) passed all 203 test
+groups on Windows 11 x64 (build 26200, NTFS), with 6 prebuilt-suite skips
+(including two clipboard checks and HID device selection); the Rust engine test
+passed separately (217/217), while the GPUI and winit examples were verified by
+cross-compilation only. `win-webauthn` exercised the system dialog and
+cancellation on `webauthn.dll` API v7 without completing a credential sign-in.
 
 ### Earlier Windows 10 results
 
