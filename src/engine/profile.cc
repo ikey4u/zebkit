@@ -6,14 +6,39 @@
 #include "zebkit/engine/file_system_access.h"
 #include "zebkit/engine/notifications.h"
 
+#if BUILDFLAG(IS_WIN)
+#include <windows.h>
+#include <sddl.h>
+#else
+#include <fcntl.h>
+#include <sys/file.h>
+#include "base/files/scoped_file.h"
+#include "base/posix/eintr_wrapper.h"
+#include <sys/stat.h>
+#include <unistd.h>
+#if BUILDFLAG(IS_MAC)
+#include <stdio.h>
+#else
+#include <sys/syscall.h>
+#include <linux/fs.h>
+#endif
+#endif
+
 #include <algorithm>
+#include <set>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
 #include "base/command_line.h"
+#include "base/run_loop.h"
+#include "base/uuid.h"
+#include "base/json/json_reader.h"
+#include "zebkit/engine/cookies.h"
 #include "base/environment.h"
+#include "base/files/file_enumerator.h"
 #include "base/files/file_util.h"
 #include "base/functional/bind.h"
 #include "base/functional/callback_helpers.h"
@@ -50,11 +75,21 @@ namespace zebkit {
 
 using namespace content;
 
-Profile::Profile(bool off_the_record) : off_the_record_(off_the_record) {
+namespace {
+std::set<base::FilePath>& OpenDirectories() {
+  static base::NoDestructor<std::set<base::FilePath>> paths;
+  return *paths;
+}
+}  // namespace
+
+Profile::Profile(bool off_the_record, base::FilePath path, base::File directory_lock)
+    : directory_lock_(std::move(directory_lock)),
+      off_the_record_(off_the_record), path_(std::move(path)) {
   // As Chrome's Profile: a context closed before may have had this address, which
   // the dependency manager remembers as dead.
   BrowserContextDependencyManager::GetInstance()->MarkBrowserContextLive(this);
-  CHECK(base::PathService::Get(kUserDataPath, &path_));
+  if (path_.empty())
+    CHECK(base::PathService::Get(kUserDataPath, &path_));
   key_ = std::make_unique<SimpleFactoryKey>(path_, off_the_record_);
   SimpleDependencyManager::GetInstance()->MarkContextLive(key_.get());
   SimpleKeyMap::GetInstance()->Associate(this, key_.get());
@@ -78,6 +113,8 @@ Profile::~Profile() {
   SimpleKeyMap::GetInstance()->Dissociate(this);
 
   ShutdownStoragePartitions();
+  if (directory_lock_.IsValid())
+    OpenDirectories().erase(path_);
 }
 
 std::unique_ptr<ZoomLevelDelegate> Profile::CreateZoomLevelDelegate(
@@ -186,6 +223,8 @@ Profile::GetReduceAcceptLanguageControllerDelegate() {
 
 OriginTrialsControllerDelegate*
 Profile::GetOriginTrialsControllerDelegate() {
+  if (IsOffTheRecord())
+    return nullptr;  // No persistent origin trials in a private context.
   if (!origin_trials_controller_delegate_) {
     origin_trials_controller_delegate_ =
         std::make_unique<origin_trials::OriginTrials>(
@@ -209,7 +248,282 @@ base::FilePath& TemporaryUserData() {
   return *path;
 }
 
+bool ValidContextName(const std::string& name) {
+  if (name.empty() || name.size() > 64 ||
+      name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
+    return false;
+  if (name == "con" || name == "aux" || name == "prn" || name == "nul")
+    return false;
+  return !(name.size() == 4 && (name.starts_with("com") || name.starts_with("lpt")) &&
+           name[3] >= '1' && name[3] <= '9');
+}
+
+bool IsContextLink(const base::FilePath& path) {
+#if BUILDFLAG(IS_WIN)
+  const DWORD attrs = ::GetFileAttributesW(path.value().c_str());
+  return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_REPARSE_POINT);
+#else
+  return base::IsLink(path);
+#endif
+}
+
+// Publish only a fully initialized directory. Another process either sees
+// the complete marker or loses the no-replace rename and reports busy.
+bool PublishDirectory(const base::FilePath& from, const base::FilePath& to) {
+#if BUILDFLAG(IS_WIN)
+  return ::MoveFileW(from.value().c_str(), to.value().c_str());
+#else
+#if BUILDFLAG(IS_MAC)
+  if (renamex_np(from.value().c_str(), to.value().c_str(), RENAME_EXCL) == 0)
+    return true;
+#elif defined(SYS_renameat2) && defined(RENAME_NOREPLACE)
+  if (syscall(SYS_renameat2, AT_FDCWD, from.value().c_str(), AT_FDCWD,
+              to.value().c_str(), RENAME_NOREPLACE) == 0)
+    return true;
+#else
+  errno = ENOSYS;
+#endif
+  if (errno != ENOSYS && errno != EINVAL && errno != ENOTSUP && errno != EPERM)
+    return false;
+  // Serialize legacy publishers within the private Contexts root. Plain
+  // rename can replace an empty directory, so reject even a dangling link.
+  base::ScopedFD parent(open(to.DirName().value().c_str(),
+                             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+  // Different names share this brief publication lock. Only the per-account
+  // marker lock is nonblocking and reports a busy context.
+  if (!parent.is_valid() || HANDLE_EINTR(flock(parent.get(), LOCK_EX)) != 0)
+    return false;
+  struct stat st;
+  if (lstat(to.value().c_str(), &st) == 0 || errno != ENOENT)
+    return false;
+  return rename(from.value().c_str(), to.value().c_str()) == 0;
+#endif
+}
+
+struct DirectoryResult {
+  base::File lock;
+  std::string error;
+};
+
+DirectoryResult OpenMarker(const base::FilePath& marker, bool created) {
+  auto fail = [](const char* why) { return DirectoryResult{base::File(), why}; };
+  constexpr const char* busy = "busy: context directory is in use";
+#if BUILDFLAG(IS_WIN)
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:P(A;;FA;;;OW)", SDDL_REVISION_1, &sd, nullptr))
+    return fail("unavailable: cannot prepare private directory permissions");
+  base::ScopedClosureRunner free_sd(base::BindOnce([](void* ptr) { LocalFree(ptr); }, sd));
+  SECURITY_ATTRIBUTES attributes{sizeof(attributes), sd, FALSE};
+  HANDLE handle = CreateFileW(marker.value().c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &attributes,
+      created ? CREATE_NEW : OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (handle == INVALID_HANDLE_VALUE)
+    return fail("unavailable: cannot open context marker");
+  base::File lock(handle);
+  BY_HANDLE_FILE_INFORMATION info;
+  if (!GetFileInformationByHandle(handle, &info) || info.nNumberOfLinks != 1 ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)))
+    return fail("invalid: unsafe context ownership marker");
+  OVERLAPPED offset = {};
+  if (!LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                  0, MAXDWORD, MAXDWORD, &offset))
+    return fail(GetLastError() == ERROR_LOCK_VIOLATION ? busy : "unavailable: file lock failed");
+#else
+  const int fd = open(marker.value().c_str(), O_RDWR | O_NOFOLLOW | O_CLOEXEC |
+                      O_NONBLOCK | (created ? O_CREAT | O_EXCL : 0), 0600);
+  if (fd < 0)
+    return fail("unavailable: cannot open context marker");
+  base::File lock(fd);
+  struct stat st;
+  if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_nlink != 1 || st.st_uid != geteuid())
+    return fail("invalid: unsafe context ownership marker");
+  // fcntl record locks would disappear if any other fd for this inode closed.
+  if (flock(fd, LOCK_EX | LOCK_NB) != 0)
+    return fail(errno == EWOULDBLOCK ? busy : "unavailable: file lock failed");
+#endif
+  return {std::move(lock), {}};
+}
+
+// Never recurse into staging directories or reclaim a live writer. Limit
+// cleanup to old UUIDs generated by this protocol, on new account creation.
+void CleanStagingDirectories(const base::FilePath& parent) {
+  const auto cutoff = base::Time::Now() - base::Days(1);
+  base::FileEnumerator entries(parent, false, base::FileEnumerator::DIRECTORIES,
+                               FILE_PATH_LITERAL(".new-*"));
+  for (auto dir = entries.Next(); !dir.empty(); dir = entries.Next()) {
+    const auto name = dir.BaseName().MaybeAsASCII();
+    if (!name.starts_with(".new-") ||
+        !base::Uuid::ParseLowercase(name.substr(5)).is_valid() ||
+        entries.GetInfo().GetLastModifiedTime() >= cutoff || IsContextLink(dir))
+      continue;
+    const auto marker = dir.AppendASCII(".zebkit-context-v1");
+    base::FileEnumerator files(dir, false, base::FileEnumerator::NAMES_ONLY);
+    const auto first = files.Next();
+    if (!first.empty()) {
+      if (first != marker || !files.Next().empty())
+        continue;
+      auto held = OpenMarker(marker, false);
+      if (!held.lock.IsValid())
+        continue;
+      const auto length = held.lock.GetLength();
+      constexpr std::string_view prefix = "zebkit-context-v1:";
+      if (length != 0) {
+        if (length < 0 || length > static_cast<int64_t>(prefix.size() + 64))
+          continue;
+        std::string data(length, ' ');
+        if (!held.lock.ReadAndCheck(0, base::as_writable_byte_span(data)) ||
+            !data.starts_with(prefix) || !ValidContextName(data.substr(prefix.size())))
+          continue;
+      }
+      base::DeleteFile(marker);
+    }
+    // Only empty directories can be removed.
+    base::DeleteFile(dir);
+  }
+}
+
+DirectoryResult PrepareDirectory(base::FilePath path, std::string name) {
+  const auto parent = path.DirName();
+  auto fail = [](const char* why) { return DirectoryResult{base::File(), why}; };
+  constexpr const char* busy = "busy: context directory is in use";
+#if BUILDFLAG(IS_WIN)
+  // The network and storage sandboxes need inherited access. Only the
+  // browser-owned marker receives a protected DACL.
+  auto make = [](const base::FilePath& dir) {
+    return !!CreateDirectoryW(dir.value().c_str(), nullptr);
+  };
+#else
+  auto make = [](const base::FilePath& dir) {
+    return mkdir(dir.value().c_str(), 0700) == 0;
+  };
+#endif
+  if ((!make(parent) && !base::DirectoryExists(parent)) || IsContextLink(parent))
+    return fail("unavailable: invalid or inaccessible Contexts directory");
+  if (IsContextLink(path))
+    return fail("invalid: context directory must not be a link");
+  const bool created = !base::PathExists(path);
+  auto dir = path;
+  if (created) {
+    CleanStagingDirectories(parent);
+    dir = parent.AppendASCII(".new-" + base::Uuid::GenerateRandomV4().AsLowercaseString());
+    if (!make(dir))
+      return fail("unavailable: cannot create private context directory");
+  }
+  const auto marker = dir.AppendASCII(".zebkit-context-v1");
+  base::ScopedClosureRunner rollback;
+  if (created) {
+    rollback.ReplaceClosure(base::BindOnce([](base::FilePath file) {
+      base::DeleteFile(file);
+      base::DeleteFile(file.DirName());
+    }, marker));
+  }
+  if (!base::DirectoryExists(dir) || IsContextLink(dir) || IsContextLink(marker))
+    return fail("invalid: unsafe context directory or ownership marker");
+  if (!created && !base::PathExists(marker))
+    return fail("invalid: directory is not owned by zebkit");
+  auto result = OpenMarker(marker, created);
+  if (!result.lock.IsValid())
+    return result;
+  const std::string identity = "zebkit-context-v1:" + name;
+  if (created) {
+    if (!result.lock.WriteAtCurrentPosAndCheck(base::as_byte_span(identity)) ||
+        !result.lock.Flush())
+      return fail("unavailable: cannot initialize context marker");
+#if BUILDFLAG(IS_WIN)
+    // An open descendant can prevent renaming its parent on Windows.
+    result.lock.Close();
+#endif
+    if (!PublishDirectory(dir, path))
+      return fail(base::PathExists(path) ? busy : "unavailable: cannot publish context directory");
+    (void)rollback.Release();
+#if BUILDFLAG(IS_WIN)
+    if (IsContextLink(parent) || IsContextLink(path) || !base::DirectoryExists(path))
+      return fail("invalid: unsafe published context directory");
+    result = OpenMarker(path.AppendASCII(".zebkit-context-v1"), false);
+    if (!result.lock.IsValid())
+      return result;
+#else
+    return result;
+#endif
+  }
+  std::string actual(identity.size(), ' ');
+  if (result.lock.GetLength() != static_cast<int64_t>(actual.size()) ||
+      !result.lock.ReadAndCheck(0, base::as_writable_byte_span(actual)) || actual != identity)
+    return fail("invalid: incorrect context ownership marker");
+  return result;
+}
+
 }  // namespace
+
+std::unique_ptr<Profile> Profile::OpenContext(const char* options, std::string* error) {
+  auto fail = [error](const char* message) -> std::unique_ptr<Profile> {
+    *error = message;
+    return nullptr;
+  };
+  if (!options)
+    return std::make_unique<Profile>(true);
+  auto parsed = base::JSONReader::Read(options, base::JSON_PARSE_RFC);
+  if (!parsed || !parsed->is_dict())
+    return fail("invalid: context options must be a JSON object");
+  const auto& root = parsed->GetDict();
+  if (root.empty())
+    return std::make_unique<Profile>(true);
+  const auto* storage = root.FindDict("storage");
+  if (!storage || root.size() != 1)
+    return fail("invalid: expected only a storage object in context options");
+  const auto* mode = storage->FindString("mode");
+  const auto* name = storage->FindString("name");
+  if (storage->size() != static_cast<size_t>(mode != nullptr) + static_cast<size_t>(name != nullptr))
+    return fail("invalid: storage accepts only string mode and name options");
+  if (!mode || *mode == "memory") {
+    if (name)
+      return fail("invalid: storage.name requires persistent mode");
+    return std::make_unique<Profile>(true);
+  }
+  if (*mode != "persistent")
+    return fail("invalid: storage.mode must be memory or persistent");
+  if (!name || !ValidContextName(*name))
+    return fail("invalid: invalid or missing persistent storage.name");
+  if (!TemporaryUserData().empty())
+    return fail("unavailable: persistent contexts require a permanent user-data-dir");
+  base::FilePath data;
+  if (!base::PathService::Get(kUserDataPath, &data))
+    return fail("unavailable: no user-data-dir");
+  const auto path = data.AppendASCII("Contexts").AppendASCII(*name);
+  if (!OpenDirectories().insert(path).second)
+    return fail("busy: context directory is in use");
+  // The reply retains the reservation if the nested loop exits early.
+  auto undo = std::make_shared<base::ScopedClosureRunner>(base::BindOnce([](base::FilePath p) {
+    OpenDirectories().erase(p);
+  }, path));
+  const bool cookies_available = PersistentCookiesAvailable();
+  // The keychain wait can dispatch zebkit_quit(). Do not create a directory
+  // for a context the caller will never receive.
+  if (ContextShutdownRequested())
+    return fail("unavailable: engine is shutting down");
+  if (!cookies_available)
+    return fail("unavailable: persistent cookie encryption is unavailable");
+  auto result = std::make_shared<DirectoryResult>();
+  base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
+  if (!base::ThreadPool::PostTaskAndReplyWithResult(
+          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
+          base::BindOnce(&PrepareDirectory, path, *name),
+          base::BindOnce([](std::shared_ptr<base::ScopedClosureRunner>,
+                            std::shared_ptr<DirectoryResult> out, base::OnceClosure quit,
+                            DirectoryResult value) {
+            *out = std::move(value);
+            std::move(quit).Run();
+          }, undo, result, loop.QuitClosure())))
+    return fail("unavailable: cannot schedule context initialization");
+  loop.Run();
+  if (!result->lock.IsValid()) {
+    *error = result->error.empty() ? "unavailable: context initialization interrupted" : result->error;
+    return nullptr;
+  }
+  (void)undo->Release();
+  return std::make_unique<Profile>(false, path, std::move(result->lock));
+}
 
 bool PrepareUserDataDirectory(std::vector<std::string>* args, std::string* error) {
   // The last --user-data-dir before "--" is the one Chromium takes.

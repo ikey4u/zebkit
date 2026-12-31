@@ -2324,7 +2324,8 @@ class _PdfMore:
 _URL = ctypes.CFUNCTYPE(None, _V, _S, _P)
 _DROP = ctypes.CFUNCTYPE(None, _V, _S, _P)
 _CAPTURE = ctypes.CFUNCTYPE(None, _V, _P, _Z, _S, _P)
-_context_new = _declare("zebkit_context_new", _P)
+_context_close_async = _declare("zebkit_context_close_async", ctypes.c_bool, _P, _TASK, _P)
+_context_new_with_options = _declare("zebkit_context_new_with_options", _P, _S, ctypes.POINTER(_P))
 _context_close = _declare("zebkit_context_close", None, _P)
 _view_new_in = _declare("zebkit_view_new_in", _V, _P, _S, _I, _I)
 _view_set_size_limits = _declare("zebkit_view_set_size_limits", None, _V, _I, _I, _B)
@@ -2347,14 +2348,21 @@ _script_destroy = _declare("zebkit_script_destroy", None, _P)
 
 class Context:
     """Cookies, storage and cache of their own for the views made in it, as a
-    browser's profile or Playwright's BrowserContext; off the record. close()
-    closes its views."""
+    browser's profile. By default in memory. For persistence pass
+    {"storage": {"mode": "persistent", "name": "account-a"}}."""
 
-    def __init__(self):
+    def __init__(self, options=None):
         _require_thread("Context()")
-        self._handle = _context_new()
+        error = _P()
+        encoded = None
+        if options is not None:
+            try:
+                encoded = json.dumps(options, allow_nan=False).encode()
+            except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+                raise Error("invalid: cannot encode context options") from exc
+        self._handle = _context_new_with_options(encoded, ctypes.byref(error))
         if not self._handle:
-            raise Error("cannot create a context")
+            _raise(error, "cannot create a context")
 
     def _check(self):
         _require_thread("a context")
@@ -2367,6 +2375,23 @@ class Context:
         handle, self._handle = self._handle, None
         if handle:
             _context_close(handle)
+
+    def close_async(self, done):
+        """Close now and call done() on the engine thread after directory release."""
+        handle = self._check()
+        if not callable(done):
+            raise Error("invalid: expected a close callback")
+
+        def complete(_):
+            _alive.discard(callback)
+            done()
+
+        callback = _TASK(_guard(complete))
+        _alive.add(callback)
+        if not _context_close_async(handle, callback, None):
+            _alive.discard(callback)
+            raise Error("closed: context is not active")
+        self._handle = None
 
     def __enter__(self):
         return self

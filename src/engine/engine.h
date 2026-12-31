@@ -53,7 +53,7 @@ namespace performance_manager {
 class PerformanceManagerLifetime;
 }
 
-// A context (<zebkit/zebkit.h>): a profile in memory, of its own.
+// A context (<zebkit/zebkit.h>): a private or persistent profile of its own.
 struct zebkit_context {
   std::unique_ptr<zebkit::Profile> profile;
 };
@@ -503,6 +503,10 @@ void ConfigureContext(content::BrowserContext* profile);
 void DestroyProfileWhenUnused(Profile* profile);
 // At the engine's end: the closed profiles still waiting for their processes.
 void DestroyClosedProfiles();
+void ContextWindowClosed(content::BrowserContext* context);
+bool OpeningContext();
+bool ContextShutdownRequested();
+bool DeferQuitForContext();
 // To the engine thread from any thread (zebkit_post_task()); false when the
 // engine has no loop, before it starts or once it stops.
 bool PostEngineTask(base::OnceClosure task, base::TimeDelta delay);

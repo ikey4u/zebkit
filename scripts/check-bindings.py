@@ -40,6 +40,7 @@ ONLY_FOR = {
     "viewer.h": ("rust",),
 }
 SUPERSEDED_BY = {
+    "zebkit_context_new": "zebkit_context_new_with_options",
     "zebkit_view_new_offscreen": "zebkit_view_new_offscreen_ex",
     "zebkit_view_new_offscreen_in": "zebkit_view_new_offscreen_ex",
 }

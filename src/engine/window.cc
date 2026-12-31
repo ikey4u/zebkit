@@ -238,6 +238,8 @@ void Window::RequestMediaAccessPermission(WebContents* contents,
 Window::~Window() {
   platform_->CleanUp(this);
   std::erase(windows_, this);
+  if (web_contents())
+    ContextWindowClosed(web_contents()->GetBrowserContext());
   if (WebContents* contents = web_contents()) {
     contents->RemoveUserData(WindowOfContents::UserDataKey());
     contents->SetDelegate(nullptr);

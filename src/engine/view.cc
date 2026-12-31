@@ -36,6 +36,15 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/json/json_reader.h"
+#include "base/auto_reset.h"
+#include "base/run_loop.h"
+#include "base/timer/timer.h"
+#include "components/services/storage/privileged/mojom/indexed_db_control.mojom.h"
+#include "components/services/storage/privileged/mojom/indexed_db_internals_types.mojom.h"
+#include "components/services/storage/public/mojom/local_storage_control.mojom.h"
+#include "content/public/browser/storage_partition.h"
+#include "mojo/public/cpp/bindings/callback_helpers.h"
+#include "services/network/public/mojom/cookie_manager.mojom.h"
 #include "base/json/json_writer.h"
 #include "base/no_destructor.h"
 #include "base/strings/strcat.h"
@@ -1736,9 +1745,20 @@ namespace {
 // pages and their processes have, which is after they are closed, as content
 // wants it until then. Never under a process still using it; at the engine's
 // end in any case (DestroyClosedProfiles()).
+std::set<zebkit_context*>& ActiveContexts() {
+  static base::NoDestructor<std::set<zebkit_context*>> live;
+  return *live;
+}
+bool opening_context = false;
+bool deferred_quit = false;
+bool draining_contexts = false;
+base::RunLoop* drain_loop = nullptr;
+
 class ClosedProfile : public content::RenderProcessHostObserver {
  public:
-  explicit ClosedProfile(Profile* profile) : profile_(profile) {}
+  explicit ClosedProfile(Profile* profile, base::OnceClosure done = {})
+      : done_(std::move(done)), profile_(profile) {}
+  base::OnceClosure TakeDone() { return std::move(done_); }
   ~ClosedProfile() override {
     for (content::RenderProcessHost* host : hosts_)
       host->RemoveObserver(this);
@@ -1758,7 +1778,10 @@ class ClosedProfile : public content::RenderProcessHostObserver {
         return false;
     }
     // Lets go of the processes' keep-alives and of a spare.
-    profile_->NotifyWillBeDestroyed();
+    if (!notified_) {
+      notified_ = true;
+      profile_->NotifyWillBeDestroyed();
+    }
     bool used = false;
     for (auto hosts = content::RenderProcessHost::AllHostsIterator(); !hosts.IsAtEnd();
          hosts.Advance()) {
@@ -1769,28 +1792,65 @@ class ClosedProfile : public content::RenderProcessHostObserver {
       if (hosts_.insert(host).second)
         host->AddObserver(this);
     }
-    return !used;
+    if (used)
+      return false;
+    // Keep the Profile (and its directory lock) while the network service
+    // commits cookies. No page can enqueue new writes at this point.
+    if (!profile_->IsOffTheRecord() && !flushing_) {
+      flushing_ = true;
+      ++pending_;  // A dropped Mojo callback may complete inline.
+      profile_->ForEachLoadedStoragePartition([this](content::StoragePartition* partition) {
+        partition->Flush();
+        // This request follows Flush on the same storage-service pipe.
+        if (auto* local = partition->GetLocalStorageControl())
+          local->CleanUpStorage(Completion());
+        partition->GetCookieManagerForBrowserProcess()->FlushCookieStore(Completion());
+        auto& idb = partition->GetIndexedDBControl();
+        ++pending_;
+        idb.GetAllBucketsDetails(mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+            base::BindOnce(&ClosedProfile::CloseBuckets, weak_factory_.GetWeakPtr(),
+                           base::Unretained(partition)),
+            false, std::vector<storage::mojom::IdbOriginMetadataPtr>()));
+      });
+      --pending_;
+    }
+    return pending_ == 0;
   }
 
-  // Asked again when one of its processes goes (CheckSoon()), else every
-  // 100 ms while its pages close: one such chain, however many checks come.
-  void CheckLater() {
-    if (check_posted_)
-      return;
-    check_posted_ = true;
-    base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
-        FROM_HERE,
-        base::BindOnce(&ClosedProfile::Check, weak_factory_.GetWeakPtr(), /*polled=*/true),
-        base::Milliseconds(100));
-  }
   void CheckSoon() {
+    if (posted_)
+      return;
+    posted_ = true;
     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
-        FROM_HERE,
-        base::BindOnce(&ClosedProfile::Check, weak_factory_.GetWeakPtr(), /*polled=*/false));
+        FROM_HERE, base::BindOnce(&ClosedProfile::Check, weak_factory_.GetWeakPtr()));
   }
 
  private:
-  void Check(bool polled);
+  void Check();
+  base::OnceClosure Completion() {
+    ++pending_;
+    return mojo::WrapCallbackWithDefaultInvokeIfNotRun(
+        base::BindOnce(&ClosedProfile::Flushed, weak_factory_.GetWeakPtr()));
+  }
+
+  void CloseBuckets(content::StoragePartition* partition, bool,
+                    std::vector<storage::mojom::IdbOriginMetadataPtr> origins) {
+    for (const auto& origin : origins)
+      for (const auto& key : origin->storage_keys)
+        for (const auto& bucket : key->buckets)
+          partition->GetIndexedDBControl().ForceClose(bucket->bucket_locator.id, Completion());
+    Flushed();
+  }
+
+  void Flushed() {
+    if (--pending_ == 0)
+      CheckSoon();
+  }
+
+  base::OnceClosure done_;
+  bool notified_ = false;
+  bool flushing_ = false;
+  size_t pending_ = 0;
 
   // content::RenderProcessHostObserver
   void RenderProcessHostDestroyed(content::RenderProcessHost* host) override {
@@ -1802,7 +1862,7 @@ class ClosedProfile : public content::RenderProcessHostObserver {
 
   raw_ptr<Profile> profile_;
   std::set<raw_ptr<content::RenderProcessHost>> hosts_;
-  bool check_posted_ = false;
+  bool posted_ = false;
   base::WeakPtrFactory<ClosedProfile> weak_factory_{this};
 };
 
@@ -1811,32 +1871,72 @@ std::map<Profile*, std::unique_ptr<ClosedProfile>>& ClosedProfiles() {
   return *profiles;
 }
 
-void CheckClosedProfile(Profile* profile) {
-  auto it = ClosedProfiles().find(profile);
-  if (it == ClosedProfiles().end())
+void ReleaseProfile(Profile* profile) {
+  auto node = ClosedProfiles().extract(profile);
+  if (node.empty())
     return;
-  if (it->second->Unused())
-    ClosedProfiles().erase(it);
-  else
-    it->second->CheckLater();
+  auto done = node.mapped()->TakeDone();
+  node.mapped().reset();
+  if (done)
+    std::move(done).Run();
+  if (drain_loop && ClosedProfiles().empty())
+    drain_loop->Quit();
 }
 
-void ClosedProfile::Check(bool polled) {
-  if (polled)
-    check_posted_ = false;
-  // May delete this.
-  CheckClosedProfile(profile_);
+void ClosedProfile::Check() {
+  posted_ = false;
+  if (Unused())
+    ReleaseProfile(profile_);
 }
 
 }  // namespace
 
+bool OpeningContext() { return opening_context; }
+
+bool ContextShutdownRequested() {
+  return deferred_quit || draining_contexts || Window::IsShutDown();
+}
+
+bool DeferQuitForContext() {
+  if (opening_context)
+    deferred_quit = true;
+  return opening_context;
+}
+
+void ContextWindowClosed(content::BrowserContext* context) {
+  for (auto& [profile, closed] : ClosedProfiles())
+    if (profile == context)
+      closed->CheckSoon();
+}
+
 void DestroyProfileWhenUnused(Profile* profile) {
-  ClosedProfiles()[profile] = std::make_unique<ClosedProfile>(profile);
-  CheckClosedProfile(profile);
+  auto* closed = new ClosedProfile(profile);
+  ClosedProfiles()[profile].reset(closed);
+  closed->CheckSoon();
 }
 
 void DestroyClosedProfiles() {
-  ClosedProfiles().clear();
+  draining_contexts = true;
+  while (!ActiveContexts().empty()) {
+    auto* context = *ActiveContexts().begin();
+    ActiveContexts().erase(context);
+    DestroyProfileWhenUnused(context->profile.release());
+    delete context;
+  }
+  if (ClosedProfiles().empty())
+    return;
+  base::RunLoop loop(base::RunLoop::Type::kNestableTasksAllowed);
+  base::OneShotTimer timeout;
+  timeout.Start(FROM_HERE, base::Seconds(5), loop.QuitClosure());
+  drain_loop = &loop;
+  for (auto& [profile, closed] : ClosedProfiles())
+    closed->CheckSoon();
+  loop.Run();
+  drain_loop = nullptr;
+  if (!ClosedProfiles().empty())
+    LOG(ERROR) << "Timed out draining " << ClosedProfiles().size() << " browser contexts";
+  while (!ClosedProfiles().empty())
+    ReleaseProfile(ClosedProfiles().begin()->first);
 }
 
 }  // namespace zebkit
@@ -1844,18 +1944,53 @@ void DestroyClosedProfiles() {
 extern "C" {
 
 zebkit_context* zebkit_context_new(void) {
-  if (!zebkit::CurrentlyOnEngineThread() || zebkit::Window::IsShutDown())
+  return zebkit_context_new_with_options(nullptr, nullptr);
+}
+
+zebkit_context* zebkit_context_new_with_options(const char* options_json, char** error) {
+  if (error)
+    *error = nullptr;
+  if (!zebkit::CurrentlyOnEngineThread() || zebkit::Window::IsShutDown() ||
+      zebkit::draining_contexts) {
+    zebkit::SetError(error, "unavailable: context creation requires a running engine thread");
     return nullptr;
+  }
+  std::string message;
+  if (zebkit::opening_context) {
+    zebkit::SetError(error, "busy: another context is opening");
+    return nullptr;
+  }
+  auto profile = [&] {
+    base::AutoReset<bool> opening(&zebkit::opening_context, true);
+    return zebkit::Profile::OpenContext(options_json, &message);
+  }();
+  // A nested key or directory wait may have dispatched a quit request.
+  const bool quit = std::exchange(zebkit::deferred_quit, false);
+  if (quit)
+    zebkit_quit();
+  if (quit || zebkit::ContextShutdownRequested()) {
+    zebkit::SetError(error, "unavailable: engine is shutting down");
+    return nullptr;
+  }
+  if (!profile) {
+    zebkit::SetError(error, message);
+    return nullptr;
+  }
   auto* context = new zebkit_context;
-  context->profile =
-      std::make_unique<zebkit::Profile>(/*off_the_record=*/true);
+  context->profile = std::move(profile);
+  zebkit::ActiveContexts().insert(context);
   zebkit::ConfigureContext(context->profile.get());
   return context;
 }
 
 void zebkit_context_close(zebkit_context* context) {
-  if (!zebkit::CurrentlyOnEngineThread() || !context)
-    return;
+  zebkit_context_close_async(context, nullptr, nullptr);
+}
+
+bool zebkit_context_close_async(zebkit_context* context, zebkit_task_func done, void* data) {
+  if (!zebkit::CurrentlyOnEngineThread() || !context ||
+      !zebkit::ActiveContexts().erase(context))
+    return false;
   std::vector<base::WeakPtr<zebkit_view>> views;
   for (zebkit_view* view : zebkit_view::Views()) {
     if (view->web_contents() &&
@@ -1875,8 +2010,13 @@ void zebkit_context_close(zebkit_context* context) {
                      },
                      std::move(views)));
   // Deleted once those have gone, or at the engine's end.
-  zebkit::DestroyProfileWhenUnused(context->profile.release());
+  auto* profile = context->profile.release();
+  auto& closed = zebkit::ClosedProfiles()[profile];
+  closed = std::make_unique<zebkit::ClosedProfile>(
+      profile, done ? base::BindOnce(done, data) : base::OnceClosure());
+  closed->CheckSoon();
   delete context;
+  return true;
 }
 
 zebkit_view* zebkit_view_new(const char* url, int width, int height) {

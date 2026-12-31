@@ -140,7 +140,7 @@ func OnAppQuitRequest(function func()) {
 }
 
 // Context is a browser context of its own: cookies, storage and cache kept
-// apart from the default one's, in memory.
+// apart from the default one's, in memory unless persistence is requested.
 type Context struct{ context *C.zebkit_context }
 
 // NewContext makes a context.
@@ -152,6 +152,42 @@ func NewContext() (*Context, error) {
 	context := C.zebkit_context_new()
 	if context == nil {
 		return nil, refused("no context")
+	}
+	return &Context{context: context}, nil
+}
+
+// NewContextWithOptions accepts JSON storage options, as text or a Go value.
+func NewContextWithOptions(options any) (*Context, error) {
+	if !started.Load() {
+		return nil, ErrNotStarted
+	}
+	onEngineThread()
+	switch v := options.(type) {
+	case []byte:
+		if v == nil {
+			options = nil
+		}
+	case json.RawMessage:
+		if v == nil {
+			options = nil
+		}
+	}
+	var text *C.char
+	if options != nil {
+		raw, err := optionalJSONText(options)
+		if err != nil {
+			return nil, refused("invalid: cannot encode context options")
+		}
+		if bytes.IndexByte(raw, 0) >= 0 {
+			return nil, refused("invalid: NUL in context options")
+		}
+		text = cString(string(raw))
+		defer free(text)
+	}
+	var message *C.char
+	context := C.zebkit_context_new_with_options(text, &message)
+	if context == nil {
+		return nil, takeError(message, "the context options were refused")
 	}
 	return &Context{context: context}, nil
 }
@@ -170,6 +206,24 @@ func (c *Context) Close() {
 		C.zebkit_context_close(raw)
 		c.context = nil
 	}
+}
+
+// CloseAsync invalidates c and calls done on the engine thread after release.
+func (c *Context) CloseAsync(done func()) error {
+	raw, ok := c.raw()
+	if !ok {
+		return ErrClosed
+	}
+	if done == nil {
+		return refused("invalid: expected a close callback")
+	}
+	h := onceHandle(done)
+	if !C.zebkit_context_close_async(raw, C.zebkit_task_func(C.zk_task), data(h)) {
+		release(h)
+		return ErrClosed
+	}
+	c.context = nil
+	return nil
 }
 
 // NewView makes a view in the context.

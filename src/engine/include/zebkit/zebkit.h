@@ -416,7 +416,19 @@ ZEBKIT_API zebkit_view *zebkit_view_new(const char *url, int width, int height);
  */
 typedef struct zebkit_context zebkit_context;
 ZEBKIT_API zebkit_context *zebkit_context_new(void);
+/* NULL or {} creates a private in-memory context, as above. For a disk
+ * profile under <user-data-dir>/Contexts/account-a use
+ * {"storage":{"mode":"persistent","name":"account-a"}}. Reuse the handle
+ * for all its views. The directory stays busy during asynchronous close.
+ * On failure returns NULL; free *error with zebkit_free if requested. */
+ZEBKIT_API zebkit_context *zebkit_context_new_with_options(
+    const char *options_json, char **error);
 ZEBKIT_API void zebkit_context_close(zebkit_context *context);
+/* Invalidate the handle now and call done once on the engine thread after
+ * the profile releases its directory. False means no callback was accepted.
+ * Completion signals release, including forced shutdown, not write success. */
+ZEBKIT_API bool zebkit_context_close_async(zebkit_context *context,
+                                          zebkit_task_func done, void *data);
 
 /* zebkit_view_new() in @context; NULL for the engine's own profile. */
 ZEBKIT_API zebkit_view *zebkit_view_new_in(zebkit_context *context, const char *url, int width, int height);

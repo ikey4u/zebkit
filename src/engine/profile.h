@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "base/files/file.h"
 #include "base/files/file_path.h"
 #include "base/memory/raw_ptr.h"
 #include "content/public/browser/browser_context.h"
@@ -56,7 +57,9 @@ void DeleteTemporaryUserData();
 // A browser context: a profile, on disk or, off the record, in memory.
 class Profile : public content::BrowserContext {
  public:
-  explicit Profile(bool off_the_record);
+  explicit Profile(bool off_the_record, base::FilePath path = {},
+                   base::File directory_lock = {});
+  static std::unique_ptr<Profile> OpenContext(const char* options, std::string* error);
 
   Profile(const Profile&) = delete;
   Profile& operator=(const Profile&) = delete;
@@ -104,6 +107,7 @@ class Profile : public content::BrowserContext {
       origin_trials_controller_delegate_;
 
  private:
+  base::File directory_lock_;
   const bool off_the_record_;
   base::FilePath path_;
   std::unique_ptr<SimpleFactoryKey> key_;

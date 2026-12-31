@@ -174,7 +174,17 @@ constexpr char kBootstrap[] = R"js((function (native) {
   // (zebkit_context_new); close() closes its views.
   const contextIds = new WeakMap();
   class Context {
-    constructor() { contextIds.set(this, native.more('context-new')); }
+    constructor(options) {
+      const json = options == null ? null : JSON.stringify(options);
+      if (json === undefined) throw new TypeError('invalid context options');
+      contextIds.set(this, native.more('context-new', json));
+    }
+    closeAsync() {
+      const id = contextIds.get(this);
+      if (!id) return Promise.reject(new Error('closed: context is already closed'));
+      contextIds.set(this, 0);
+      return native.more('context-close-async', id);
+    }
     close() {
       const id = contextIds.get(this);
       if (id) native.more('context-close', id);
@@ -1383,6 +1393,9 @@ zebkit_script::~zebkit_script() {
   // The menus this script set last, whether or not it gave a function.
   if (zebkit::MenuOwner(false).script.get() == this) zebkit_app_set_menu("[]", nullptr, nullptr, nullptr);
   if (zebkit::MenuOwner(true).script.get() == this) zebkit_app_set_dock_menu("[]", nullptr, nullptr, nullptr);
+  for (const auto& [id, ctx] : contexts_)
+    zebkit_context_close(ctx);
+  contexts_.clear();
   for (const auto& [id, tray] : trays_) zebkit_tray_close(tray);
   trays_.clear();
   tray_targets_.clear();
@@ -2537,12 +2550,27 @@ void zebkit_script::More(const v8::FunctionCallbackInfo<v8::Value>& info) {
     }
     info.GetReturnValue().Set(static_cast<uint32_t>(zebkit_embed_capabilities(*mode)));
   } else if (kind == "context-new") {
-    zebkit_context* made = zebkit_context_new();
+    char* error = nullptr;
+    zebkit_context* made = zebkit_context_new_with_options(
+        info[1]->IsNullOrUndefined() ? nullptr : text(1).c_str(), &error);
     if (!made)
-      return fail("the context was not made");
+      return take_error(error, "the context was not made");
     const int id = self->next_context_++;
     self->contexts_[id] = made;
     info.GetReturnValue().Set(id);
+  } else if (kind == "context-close-async") {
+    auto it = self->contexts_.find(static_cast<int>(number(1)));
+    std::unique_ptr<PendingCall> pending(promise());
+    if (it == self->contexts_.end() || !zebkit_context_close_async(it->second, [](void* data) {
+          std::unique_ptr<PendingCall> call(static_cast<PendingCall*>(data));
+          if (call->script)
+            call->script->Settle(call->id, true, base::Value());
+        }, pending.get())) {
+      self->Settle(pending->id, false, base::Value("closed: context is already closed"));
+      return;
+    }
+    (void)pending.release();
+    self->contexts_.erase(it);
   } else if (kind == "context-close") {
     auto it = self->contexts_.find(static_cast<int>(number(1)));
     if (it != self->contexts_.end()) {

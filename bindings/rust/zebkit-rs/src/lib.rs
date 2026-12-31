@@ -336,7 +336,9 @@ extern "C" {
 
     pub fn zebkit_view_new(url: *const c_char, width: c_int, height: c_int) -> *mut zebkit_view;
     pub fn zebkit_context_new() -> *mut zebkit_context;
+    pub fn zebkit_context_new_with_options(options_json: *const c_char, error: *mut *mut c_char) -> *mut zebkit_context;
     pub fn zebkit_context_close(context: *mut zebkit_context);
+    pub fn zebkit_context_close_async(context: *mut zebkit_context, done: Option<zebkit_task_func>, data: *mut c_void) -> bool;
     pub fn zebkit_view_new_in(context: *mut zebkit_context, url: *const c_char, width: c_int, height: c_int) -> *mut zebkit_view;
     pub fn zebkit_view_load_url(view: *mut zebkit_view, url: *const c_char);
     pub fn zebkit_view_reload(view: *mut zebkit_view);

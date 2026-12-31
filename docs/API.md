@@ -414,6 +414,76 @@ reference:
 | `zebkit_cdp_listen`, `zebkit_cdp_listen_async`, `_get_port`, `_get_url`, `_stop` | The DevTools endpoint; `_async` does not wait for the server's thread and gives the port and the browser target's address. Asking for another address or port while it runs is an error |
 | `zebkit_scheme_register`, `_handle`, `zebkit_request_url`, `_method`, `_headers`, `_body`, `zebkit_request_respond`, `_respond_file` | URL schemes of the application's own |
 
+### Independent browser contexts
+
+A view made with `zebkit_view_new()` uses the application's default profile.
+To keep accounts apart, make one context per account on the engine thread
+and pass the same handle to every view for that account.
+
+```c
+char *error = NULL;
+zebkit_context *ctx = zebkit_context_new_with_options(
+    "{\"storage\":{\"mode\":\"persistent\",\"name\":\"account-a\"}}", &error);
+if (!ctx) {
+    /* Report the diagnostic before freeing it. A NULL context would
+       open the default profile. */
+    zebkit_free(error);
+    return;
+}
+zebkit_view *page = zebkit_view_new_in(ctx, "https://example.com", 900, 600);
+if (!page) {
+    zebkit_context_close(ctx);
+    return;
+}
+/* Retain ctx until the account's last view is done. */
+```
+
+- `zebkit_context_new()`, NULL options, `{}` and `{"storage":{"mode":"memory"}}`
+  all create separate in-memory profiles. A name is invalid in memory mode.
+- Persistent storage requires a permanent user data root and a name of
+  1–64 lowercase ASCII letters, digits, hyphens or underscores. Windows
+  device names are reserved everywhere. Use an internal ID. Unknown keys,
+  paths and wrong types are errors. The host owns the root and should keep
+  it private and on a local filesystem.
+- Zebkit manages `<user-data-dir>/Contexts/<name>/`. Each directory has
+  one writer. `zebkit_context_close(ctx)` invalidates the handle and closes
+  its views asynchronously. A new open can report busy until cleanup
+  completes. Closing keeps the data on disk. For a notification use
+  `zebkit_context_close_async(ctx, done, data)`. A true return transfers
+  the handle and schedules exactly one engine-thread callback after release.
+  False means no callback was accepted. Keep pumping until completion if
+  the application owns the loop. The equivalents are Rust and Python
+  `close_async(done)`, Go `CloseAsync(done)` and JS `await ctx.closeAsync()`.
+- A failed creation reports a stable prefix before the first colon.
+  `invalid:` covers malformed options or unsafe ownership markers,
+  `busy:` covers concurrent opens and pending closes, and `unavailable:`
+  covers storage, key and engine failures. Give each account a single
+  owner. Never pass a failed creation result to a view constructor.
+- Opening a persistent profile is synchronous and can dispatch engine tasks
+  while waiting for encryption and worker-thread filesystem I/O. Avoid
+  opening from another open callback. While opening, a nested pump returns
+  false and a nested open reports `busy:`. A quit request cancels the open
+  with `unavailable:` and runs after the wait. An open from a pump callback
+  can delay the return of that pump.
+- The encryption wait is 60 seconds on macOS for Keychain prompts and
+  10 seconds elsewhere. A timeout leaves a pending key request in flight.
+  After a failed OS key lookup, unlock the key store and try opening again.
+  Keep the original profile and key.
+- Finish application writes (including IndexedDB transactions) before closing.
+  The engine requests cookie, local storage and IndexedDB cleanup and drains
+  outstanding contexts on orderly shutdown, even if the host omitted close.
+  After five seconds of shutdown drain it logs a timeout and forces release.
+  A close callback confirms release only. It cannot certify pending
+  transactions or guarantee recovery of writes interrupted by a crash.
+- Reuse the root, name and engine cookie key across launches. Persistent
+  cookies, localStorage and IndexedDB survive a clean restart. Session
+  cookies and sessionStorage do not. All accounts use the engine's cookie
+  encryption policy. An unavailable encryption key prevents creation.
+  OS keychain access can still fail later. Keep the key available.
+- Rust accepts JSON text in `Context::new_with_options`. Go accepts
+  `NewContextWithOptions(options)`, Python `Context(options=...)` and
+  host JS `new zebkit.Context(options)`. See the [two-account example](../examples/persistent_context.py).
+
 ## The window: `<zebkit/window.h>`
 
 A view's window made with options before the system's window exists, its
@@ -1312,7 +1382,7 @@ const packed = await zebkit.compress('zstd', new TextEncoder().encode('...'), 19
 | `zebkit.fetch`, `fs`, `compress`, `decompress`, `crypto`, `image`, `url`, `pdf` | As in a page (layer 4), with no grant: the script is the application; `fs` takes any path, and `pdf.open` a path as well as bytes |
 | `zebkit.args`, `zebkit.quit()`, `zebkit.version`, `zebkit.engineVersion`, `zebkit.isHeadless()` | |
 | `console`, `setTimeout`, `setInterval`, `TextEncoder`, `TextDecoder` | |
-| `new zebkit.Context()`, `new zebkit.View(url, {context})`, `context.close()` | `zebkit_context_new()`, `zebkit_view_new_in()`, `zebkit_context_close()`: cookies, storage and cache of its own |
+| `new zebkit.Context(options?)`, `new zebkit.View(url, {context})`, `context.close()`, `await context.closeAsync()` | `zebkit_context_new()`, `zebkit_context_new_with_options()`, `zebkit_view_new_in()`, `zebkit_context_close()`, `zebkit_context_close_async()` |
 | `view.targetId`, `setSizeLimits`, `attach(parent, x, y, w, h)` (returns boolean), `embedAttach(target)` (Promise), `embedDetach(restoreWindow)`, `embedUpdate(layout)`, `embedSetHitExclusions(rects)`, `embedBeginBatch()`, `embedEndBatch()`, `embedState`, `setBounds`, `setVisible`, `attachNative(handle, ...)`, `detachNative()`, `setTitle`, `addScript`, `stop()`, `isLoading`, `setUserAgent`, `capture()` (a PNG), `setNavigationFailClosed`, `popupPolicy`, `on('new-window' \| 'drop', fn)`, `zebkit.EMBED`, `zebkit.EMBED_CAP`, `zebkit.EMBED_LAYOUT`, `zebkit.embedCapabilities(mode)` | the rest of `<zebkit/zebkit.h>` and `<zebkit/embed.h>` |
 | `view.on('dialog' \| 'dialog-closed', fn)`, `setDialogPolicy`, `dialogPolicy`, `respondDialog(id, accept, text)`, `dialogs`, `requestClose()`, `printToPdf(options)`, `dragEnter`, `dragOver`, `dragLeave`, `drop`, `dragSourceEnd`, `isDragging`, `on('drag-start' \| 'drag-end', fn)`, `zebkit.DRAG` | `<zebkit/page.h>` |
 | `zebkit.View.offscreen(url, {width, height, scale, context})`, `on('frame', frame => ...)` (`frame.pixels()`, `keep()`, `release()`: released after the handlers unless kept), `setSize`, `setFrameRate`, `setMaxFramesInFlight`, `setFrameBuffers`, `requestFrame`, `sendMouse`, `sendWheel`, `sendKey`, `sendKeyWithCommands`, `imeSetComposition`, `imeCommit`, `imeCancel`, `setFocus`, `on('caret' \| 'cursor' \| 'popup', fn)`, `zebkit.MODIFIERS` | `<zebkit/offscreen.h>` |

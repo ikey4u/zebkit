@@ -1,5 +1,5 @@
 //! A browser context of its own (`zebkit_context_new()`): cookies, storage,
-//! cache and permissions in memory, as an incognito window's, apart from the
+//! cache and permissions, by default in memory, as an incognito window's, apart from the
 //! engine's profile and from every other context. Playwright's BrowserContext.
 
 use std::cell::Cell;
@@ -23,9 +23,22 @@ impl Context {
     /// A new context, on the engine's thread.
     pub fn new() -> Result<Context, Error> {
         require_engine_thread("Context::new()");
-        let raw = unsafe { sys::zebkit_context_new() };
+        Self::create(std::ptr::null())
+    }
+
+    /// An isolated context with JSON storage options. See docs/API.md.
+    pub fn new_with_options(options_json: &str) -> Result<Context, Error> {
+        require_engine_thread("Context::new_with_options()");
+        let options = std::ffi::CString::new(options_json)
+            .map_err(|_| Error::new("invalid: NUL in context options"))?;
+        Self::create(options.as_ptr())
+    }
+
+    fn create(options: *const std::os::raw::c_char) -> Result<Context, Error> {
+        let mut error = std::ptr::null_mut();
+        let raw = unsafe { sys::zebkit_context_new_with_options(options, &mut error) };
         if raw.is_null() {
-            return Err(Error::new("the context was not made"));
+            return Err(unsafe { crate::take_error(error, "the context options were refused") });
         }
         Ok(Context { raw: Cell::new(raw) })
     }
@@ -66,7 +79,23 @@ impl Context {
         View::new_offscreen_in(self.raw(), url, width, height, scale)
     }
 
-    /// Closes the context's views; its data is let go when the engine stops.
+    /// Close now and invoke done after release on the engine thread.
+    pub fn close_async<F: FnOnce() + 'static>(&self, done: F) -> Result<(), Error> {
+        require_engine_thread("Context::close_async()");
+        let raw = self.raw();
+        if raw.is_null() {
+            return Err(Error::new("closed: the context is closed"));
+        }
+        let data = Box::into_raw(Box::new(done));
+        if !unsafe { sys::zebkit_context_close_async(raw, Some(crate::call_once::<F>), data.cast()) } {
+            drop(unsafe { Box::from_raw(data) });
+            return Err(Error::new("closed: the context is not active"));
+        }
+        self.raw.set(std::ptr::null_mut());
+        Ok(())
+    }
+
+    /// Closes the context's views and preserves any persistent data.
     pub fn close(&self) {
         let raw = self.raw.replace(std::ptr::null_mut());
         if !raw.is_null() {

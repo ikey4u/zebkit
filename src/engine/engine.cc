@@ -1936,7 +1936,7 @@ bool zebkit_set_wakeup(zebkit_wakeup_func func, void* data) {
 
 bool zebkit_pump(void) {
   if (!g_embedded_thread || !g_embedded || !g_embedded->ready || g_embedded->pumping ||
-      g_embedded->thread != base::PlatformThread::CurrentRef())
+      zebkit::OpeningContext() || g_embedded->thread != base::PlatformThread::CurrentRef())
     return false;
   g_embedded->pumping = true;
   base::RunLoop().RunUntilIdle();
@@ -1946,7 +1946,7 @@ bool zebkit_pump(void) {
 
 bool zebkit_shutdown(void) {
   if (!g_embedded_thread || !g_embedded || !g_embedded->ready || g_embedded->pumping ||
-      zebkit::UpdatingHooks() ||
+      zebkit::OpeningContext() || zebkit::UpdatingHooks() ||
       g_embedded->thread != base::PlatformThread::CurrentRef())
     return false;
   std::unique_ptr<EmbeddedEngine> engine(g_embedded);
@@ -1975,9 +1975,13 @@ int zebkit_helper_main(int argc, char** argv) {
 void zebkit_quit(void) {
   if (!zebkit::CurrentlyOnEngineThread())
     return;
+  if (zebkit::DeferQuitForContext())
+    return;
   // As a task: the caller may be a callback of a view being destroyed,
   // such as on_close, which the shutdown must not pull out from under it.
   content::GetUIThreadTaskRunner({})->PostTask(FROM_HERE, base::BindOnce([] {
+                                                 if (zebkit::DeferQuitForContext())
+                                                   return;
                                                  zebkit::CloseAllViews();
                                                  // Embedded, the application ends
                                                  // the engine: zebkit_shutdown().
