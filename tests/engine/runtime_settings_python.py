@@ -8,10 +8,15 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from harness import SETTLE, finish, must_wait, part, pump, zebkit  # noqa: E402
+from harness import SETTLE, windows_processes, finish, must_wait, part, pump, zebkit  # noqa: E402
 
 BASE, OTHER = os.environ['RUNTIME_BASE'], os.environ['RUNTIME_OTHER']
-assert zebkit.init(sys.argv, settings={'logging': {'destination': 'none'}}) == 0
+# On Linux a forked renderer can keep --type=zygote in ps. This test
+# identifies the spare by its process type and follows its PID across loads.
+args = sys.argv[:]
+if sys.platform == "linux" and "--no-sandbox" in args:
+    args.append("--no-zygote")
+assert zebkit.init(args, settings={'logging': {'destination': 'none'}}) == 0
 
 
 def wait(condition, what, seconds=15):
@@ -65,13 +70,9 @@ def renderers():
     """This engine's renderers: descendants of this process."""
     parents, kinds = {}, {}
     if os.name == 'nt':
-        rows = subprocess.run(['wmic', 'process', 'get', 'CommandLine,ParentProcessId,ProcessId', '/format:csv'],
-                              stdout=subprocess.PIPE, text=True, errors='replace', check=True).stdout
-        for row in rows.splitlines():
-            fields = row.rsplit(',', 2)
-            if len(fields) == 3 and fields[1].isdigit() and fields[2].isdigit():
-                parents[int(fields[2])] = int(fields[1])
-                kinds[int(fields[2])] = fields[0]
+        for pid, parent, _, flags in windows_processes():
+            parents[pid] = parent
+            kinds[pid] = flags
     else:
         lines = subprocess.run(['ps', '-A', '-o', 'pid=,ppid=,command='], stdout=subprocess.PIPE, text=True, check=True).stdout
         for line in lines.splitlines():

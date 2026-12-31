@@ -49,6 +49,23 @@ if _binding not in sys.path:
     sys.path.insert(0, _binding)
 
 
+def windows_processes():
+    """Process ancestry, RSS in KiB and renderer flags, without requiring WMIC."""
+    query = """
+    $ErrorActionPreference = 'Stop'
+    Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,WorkingSetSize,CommandLine |
+        Where-Object ProcessId -ne $PID | ForEach-Object {
+            $flags = [regex]::Matches($_.CommandLine, '--type=renderer|--pdf-renderer').Value -join ' '
+            "$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize) $flags"
+        }
+    """
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", query],
+                            capture_output=True, text=True, check=True, timeout=30)
+    for line in result.stdout.splitlines():
+        pid, parent, rss, flags = line.split(" ", 3)
+        yield int(pid), int(parent), int(rss) // 1024, flags
+
+
 def _zebkit():
     import zebkit
     return zebkit

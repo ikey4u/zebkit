@@ -44,8 +44,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURE = os.path.join(HERE, "library_page_fixture")
 args = sys.argv[1:]
 bundles = args.pop(0) if args and not args[0].startswith("-") else os.path.join(HERE, "..", "..", ".cache", "js-libraries")
-assert zebkit.init([sys.argv[0]] + (args or ["--headless", "--no-sandbox"]),
-                   settings={"logging": {"destination": "none"}}) == 0
+if not args:
+    args = ["--headless", "--no-sandbox"]
+if sys.platform == "linux" and "--no-sandbox" in args:
+    # The renderer termination check needs an unambiguous PID. Forked children
+    # can retain --type=zygote in /proc even after becoming renderers.
+    args.append("--no-zygote")
+assert zebkit.init([sys.argv[0]] + args, settings={"logging": {"destination": "none"}}) == 0
 
 work = tempfile.mkdtemp(prefix="zebkit-library-page-")
 PAGE = {"backend": "page"}
@@ -461,12 +466,15 @@ with part("cancel: a queued call and a running one are CANCELLED; the next runs 
     assert value_of(lib.call("double", 6)) == 12
 with part("a full queue: QUEUE_FULL"):
     small = L.load(FIXTURE, page({"queue": 1}))
-    first = small.call("later", 1, 300)
-    wait(lambda: False, 0.2)
-    second = small.call("double", 1)
-    third = small.call("double", 2)
-    assert outcome(third)[0] == "QUEUE_FULL" and value_of(first) == 1 and value_of(second) == 2
-    small.close()
+    try:
+        assert settle(small.ready)
+        first = small.call("later", 1, 300)
+        wait(lambda: False, 0.2)
+        second = small.call("double", 1)
+        third = small.call("double", 2)
+        assert outcome(third)[0] == "QUEUE_FULL" and value_of(first) == 1 and value_of(second) == 2
+    finally:
+        small.close()
 with part("close with calls pending: all GONE, exactly once"):
     closing = L.load(FIXTURE, PAGE)
     assert settle(closing.ready)

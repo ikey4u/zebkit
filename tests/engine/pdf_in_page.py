@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from harness import SETTLE, Cdp, check, failures, finish, launch_engine, note, skip  # noqa: E402
+from harness import SETTLE, windows_processes, Cdp, check, failures, finish, launch_engine, note, skip  # noqa: E402
 from pdf_long import long_pdf, real_pdf  # noqa: E402
 
 
@@ -204,13 +204,8 @@ def pdf_renderers(root_pid):
     """Process ids and resident kilobytes of the PDF renderers of this engine."""
     processes = {}
     if os.name == "nt":
-        # CSV's fields are in name order: the node, the command line, then these.
-        out = subprocess.run(["wmic", "process", "get", "CommandLine,ParentProcessId,ProcessId,WorkingSetSize",
-                              "/format:csv"], capture_output=True, text=True, errors="replace").stdout
-        for row in out.splitlines():
-            fields = row.rsplit(",", 3)
-            if len(fields) == 4 and fields[1].isdigit() and fields[2].isdigit():
-                processes[int(fields[2])] = (int(fields[1]), int(fields[3] or 0) // 1024, fields[0])
+        for pid, parent, rss, flags in windows_processes():
+            processes[pid] = (parent, rss, flags)
     else:
         out = subprocess.run(["ps", "-eo", "pid=,ppid=,rss=,command="], capture_output=True, text=True).stdout
         for line in out.splitlines():
