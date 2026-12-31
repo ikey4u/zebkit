@@ -102,7 +102,8 @@ with tempfile.TemporaryDirectory(prefix='hook cases ') as tmp:
 
     def fixture(name, content):
         path = root / name
-        path.write_text(content, encoding='utf-8')
+        # Replay checks compare the original bytes, including the line endings.
+        path.write_bytes(content.encode('utf-8'))
         return path
 
     catalog_run = invoke('--dump-idl-catalog')

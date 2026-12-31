@@ -68,7 +68,8 @@ async function test() {
   const file = path.join(work, 'replay.jsonl');
   const last = {ts_us:1, process:'browser', topic:'after.oversize'};
   fs.writeFileSync(file, 'x'.repeat(80000) + '\n' + JSON.stringify(last));
-  const replay = await start(['--hook-ui=no-open', '--hook-replay=' + file], {viewer:true});
+  const replay = await start(['--no-sandbox', '--headless', '--user-data-dir=' + path.join(work, 'replay'),
+    '--hook-ui=no-open', '--hook-replay=' + file], {viewer:true});
   await page.goto(replay.url);
   await topic('log.oversize');
   await topic('after.oversize');
