@@ -236,6 +236,7 @@ static unsigned Modifiers(NSEvent* event) {
   BOOL _pumping, _finishing;
   int _pumps;
   std::string _smoke;
+  int _framesAtLoad;
 }
 - (void)start;
 - (void)scheduleAt:(HostClock::time_point)due;
@@ -341,11 +342,19 @@ static void Wake(int64_t delay, void* data) {
     }];
   }
   if (!_smoke.empty()) {
+    // The initial blank document can deliver a frame before the page paints.
+    _framesAtLoad = -1;
+    zebkit_view_on_load(_model.view, [](zebkit_view* view, zebkit_load_event event, const char*, void* data) {
+      if (event != ZEBKIT_LOAD_FINISHED) return;
+      HostController* host = (__bridge HostController*)data;
+      host->_framesAtLoad = host->_model.frames;
+      zebkit_view_request_frame(view);
+    }, (__bridge void*)self);
     __weak HostController* weak = self;
     [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(NSTimer* timer) {
       HostController* host = weak;
       if (!host || !host->_started) { [timer invalidate]; return; }
-      if (!host->_model.frames) return;
+      if (host->_framesAtLoad < 0 || host->_model.frames <= host->_framesAtLoad) return;
       NSView* view = host.window.contentView;
       NSBitmapImageRep* image = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
       [view cacheDisplayInRect:view.bounds toBitmapImageRep:image];

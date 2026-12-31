@@ -1590,7 +1590,16 @@ fn handlers() {
     }
     when_true(offscreen.clone(), "document.readyState == 'complete'", 200, move |offscreen| {
         offscreen.request_frame();
-        zebkit::after(Duration::from_millis(500), move || {
+        // The first compositor frame can take longer than a fixed delay on a
+        // virtual display. Still run the assertion and tear down on timeout.
+        fn after_release(dropped: Rc<Cell<bool>>, tries: u32, then: impl FnOnce() + 'static) {
+            if dropped.get() || tries == 0 {
+                then();
+            } else {
+                zebkit::after(Duration::from_millis(50), move || after_release(dropped, tries - 1, then));
+            }
+        }
+        after_release(frame_dropped.clone(), 100, move || {
             check(frames.get() >= 1 && frame_dropped.get(), "a frame function that stops the frames is let go", (frames.get(), frame_dropped.get()));
             offscreen.close();
             check(!state_dropped.get() && !event_dropped.get(), "a view's closures are kept while it is open", ());
