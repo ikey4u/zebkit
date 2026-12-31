@@ -61,6 +61,16 @@ def main():
                 assert cdp.event("Page.loadEventFired", timeout=15)
                 assert evaluate("typeof zebkit.app.authenticationState") == "function"
 
+                def page_result():
+                    # The host can receive the close before the renderer settles
+                    # the request promise. Only wait while the result is pending.
+                    deadline = time.monotonic() + 5
+                    result = evaluate("window.authResult")
+                    while result == "pending" and time.monotonic() < deadline:
+                        time.sleep(.01)
+                        result = evaluate("window.authResult")
+                    return result
+
                 def state():
                     return evaluate("zebkit.app.authenticationState()")
 
@@ -99,7 +109,7 @@ def main():
                 assert not action(first), "a duplicate action must be rejected"
                 closed = wait_state(first["request"], closed=True)
                 assert closed["outcome"] == "cancelled"
-                assert evaluate("window.authResult") == "NotAllowedError"
+                assert page_result() == "NotAllowedError"
 
             with part('AbortSignal closes host state and old request tokens remain invalid', fatal=True):
                 second = start()
@@ -107,12 +117,7 @@ def main():
                 assert not action(first), "old request cannot act on new UI"
                 evaluate("window.authAbort.abort(); true")
                 wait_state(second["request"], closed=True)
-                # The host may hear of the close before the page's promise
-                # settles: the two go to different processes.
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and evaluate("window.authResult") == "pending":
-                    time.sleep(.01)
-                assert evaluate("window.authResult") == "AbortError"
+                assert page_result() == "AbortError"
 
             with part('navigation closes the host request and rejects later replies', fatal=True):
                 third = start()
@@ -127,10 +132,7 @@ def main():
                 fourth = start()
                 assert fourth["request"] != third["request"]
                 assert evaluate("zebkit.app.authenticationDetach()") is True
-                deadline = time.monotonic() + 5
-                while time.monotonic() < deadline and evaluate("window.authResult") == "pending":
-                    time.sleep(.01)
-                assert evaluate("window.authResult") == "NotAllowedError"
+                assert page_result() == "NotAllowedError"
                 assert not action(fourth)
         except Exception:  # noqa: BLE001
             pass  # Said by its part; the rest needs it.
