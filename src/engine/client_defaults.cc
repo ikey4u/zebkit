@@ -18,6 +18,7 @@
 #include "base/logging.h"
 #include "base/metrics/field_trial.h"
 #include "base/no_destructor.h"
+#include "base/path_service.h"
 #include "base/task/sequenced_task_runner.h"
 #include "base/strings/string_number_conversions.h"
 #include "base/strings/string_split.h"
@@ -71,6 +72,7 @@
 #include "zebkit/engine/call.h"
 #include "zebkit/engine/engine.h"
 #include "zebkit/engine/page_call.mojom.h"
+#include "zebkit/engine/profile.h"
 #include "zebkit/engine/share.h"
 #include "zebkit/engine/protocol_handlers.h"
 #include "zebkit/engine/speech_delegate.h"
@@ -103,6 +105,15 @@ namespace {
 using performance_manager::PerformanceManagerRegistry;
 
 BrowserClient* g_browser_client = nullptr;
+
+// Sandbox launchers can request these paths after the UI thread has
+// destroyed the default Profile. Use the same root without touching it.
+std::optional<base::FilePath> UserDataRoot() {
+  base::FilePath root;
+  if (!base::PathService::Get(kUserDataPath, &root))
+    return std::nullopt;
+  return root;
+}
 
 void BindNetworkHintsHandler(
     content::RenderFrameHost* frame,
@@ -325,15 +336,15 @@ base::DictValue BrowserClient::GetNetLogConstants() {
 }
 
 base::FilePath BrowserClient::GetSandboxedStorageServiceDataDirectory() {
-  return browser_context()->GetPath();
+  return UserDataRoot().value_or(base::FilePath());
 }
 
 base::FilePath BrowserClient::GetFirstPartySetsDirectory() {
-  return browser_context()->GetPath();
+  return UserDataRoot().value_or(base::FilePath());
 }
 
 std::optional<base::FilePath> BrowserClient::GetLocalTracesDirectory() {
-  return browser_context()->GetPath();
+  return UserDataRoot();
 }
 
 blink::UserAgentMetadata BrowserClient::GetUserAgentMetadata() {
@@ -380,7 +391,9 @@ void BrowserClient::OnNetworkServiceCreated(network::mojom::NetworkService* netw
 }
 
 std::vector<base::FilePath> BrowserClient::GetNetworkContextsParentDirectory() {
-  return {browser_context()->GetPath()};
+  if (auto root = UserDataRoot())
+    return {*root};
+  return {};
 }
 
 bool BrowserClient::HasErrorPage(int http_status_code) {
