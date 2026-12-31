@@ -379,7 +379,10 @@ if [[ "$ZEBKIT_TARGET" == windows ]]; then
     program target_cxx -std=c++20 -O1 -I"$package/include" "$tests/win_sandbox_stubs.cc" "$package/zebkit_sandbox.lib" \
         "${engine_link[@]}" -Wl,/STACK:0x800000 -o "$bin/win-sandbox-stubs"
 fi
-if [[ "$ZEBKIT_TARGET" == linux ]] && [[ -f /usr/include/X11/Xlib.h ]]; then
+# Probe the compiler's include path, including SDKs outside /usr/include.
+frames_options=()
+if [[ "$ZEBKIT_TARGET" == linux ]] && cc -E -x c -include X11/Xlib.h /dev/null >/dev/null 2>&1; then
+    frames_options=(-DFRAMES_X11 -lX11 -ldl)
     program build_against_package "$package" "$bin/native-parent" "$tests/native_parent.c" -- -lX11 -ldl
     program build_against_package "$package" "$bin/native-window" "$tests/native_window.c" -- -pthread
     program build_against_package "$package" "$bin/mixed-views" "$tests/mixed_views.c" -- -DMIXED_X11 -lX11 -ldl
@@ -395,8 +398,6 @@ program build_against_package "$package" "$bin/scheme" "$tests/scheme.c"
 offscreen_options=()
 [[ "$ZEBKIT_TARGET" == macos ]] && offscreen_options=(-framework IOSurface)
 program build_against_package "$package" "$offscreen_test" "$tests/offscreen.c" -- "${offscreen_options[@]}"
-frames_options=()
-[[ "$ZEBKIT_TARGET" == linux && -f /usr/include/X11/Xlib.h ]] && frames_options=(-DFRAMES_X11 -lX11 -ldl)
 program build_against_package "$package" "$bin/frames-input" "$tests/frames_input.c" -- "${frames_options[@]}"
 program build_against_package "$package" "$bin/page" "$tests/page.c"
 program build_against_package "$package" "$bin/popup" "$tests/popup.c"

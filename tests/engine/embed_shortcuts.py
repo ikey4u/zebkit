@@ -39,7 +39,7 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
-from harness import (Server, check, ev, finish, pump, wait, x11_focused,  # noqa: E402
+from harness import (Server, check, ev, finish, must_wait, pump, wait, x11_focused,  # noqa: E402
                      x11_new_window, x11_window, x11_windows, xdotool, zebkit)
 
 FRAME_PARENT_HTML = b"""<!DOCTYPE html><title>embed-shortcuts-frame-parent</title>
@@ -121,10 +121,8 @@ def win_root_origin(x11, display, win_id):
 
 
 def wait_load(view, url):
-    loads = []
-    view.on_load(lambda phase, u: loads.append((phase, u)))
-    wait(lambda: (zebkit.LOAD_FINISHED, url) in loads, 15)
-    wait(lambda: ev(view, "location.href + ' ' + document.readyState") == url + " complete", 15)
+    # Navigation starts before this helper runs and may have finished already.
+    must_wait(lambda: ev(view, "location.href + ' ' + document.readyState") == url + " complete", url)
 
 
 def test_editing_shortcuts(label, view):
@@ -226,6 +224,10 @@ def main():
         wait_load(parent, srv.base + "/frame-parent")
         pwin = x11_window("embed-shortcuts-frame-parent")
         check(pwin is not None, "frame: parent X11 window mapped", pwin)
+        # Finish the host's initial activation before transferring focus to
+        # the guest. A late activation would otherwise take focus back.
+        parent.focus()
+        must_wait(lambda: ev(parent, "document.hasFocus()") is True, "active frame parent", 5)
 
         guest = zebkit.View(options={"width": 0, "height": 0, "show": False})
         guest.load(srv.base + "/guest")
@@ -234,7 +236,10 @@ def main():
         guest.embed_attach_frame(parent, "slot", lambda ok, err: attached.append((ok, err)))
         wait(lambda: attached, 15)
         check(attached and attached[0][0], "frame: embed_attach_frame succeeded", attached)
-        wait(lambda: ev(guest, "document.visibilityState") == "visible", 5)
+        must_wait(lambda: ev(guest, "document.visibilityState") == "visible", "visible guest", 5)
+        # Let the attached frame reach the compositor before directing input to it.
+        must_wait(lambda: ev(guest, "new Promise(r => requestAnimationFrame(() => r(true)))", 2) is True,
+                  "the attached frame's first paint", 5)
 
         wins_before_focus = x11_windows()
         guest.focus()
@@ -263,7 +268,12 @@ def main():
         wait(lambda: len(menus) == 1, 5)
         plain_ids = [item.get("id") for item in menus[0]["items"]] if menus else []
         check("copy" in plain_ids, "frame: context menu offers Copy on non-editable selection", plain_ids)
+        # Copy on a focused frame is dispatched to the renderer. Changing
+        # focus to the textarea too early clears the selected range. An
+        # unfocused frame can instead copy directly without a DOM event.
+        ev(guest, "addEventListener('copy', () => window.copied = true, {once:true}); 1")
         guest.context_menu_run(menus[0]["menuId"], "copy")
+        wait(lambda: ev(guest, "window.copied || !document.hasFocus()") is True, 5)
 
         # Clear #area and right-click #area (at slot 160,40 + area 20,70 -> 240,130).
         ev(guest, "const a = document.getElementById('area'); a.value = ''; a.focus(); 1")

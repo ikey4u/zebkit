@@ -15,7 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from harness import SETTLE, check, ev, finish, note, pump, skip, wait, x11_focused, x11_window, xdotool, zebkit  # noqa: E402
+from harness import SETTLE, check, ev, finish, must_wait, note, pump, skip, wait, x11_focused, x11_window, xdotool, zebkit  # noqa: E402
 
 MENU = [{"title": "File", "items": [
     {"title": "Save", "id": "save", "key": "s"},
@@ -70,13 +70,22 @@ def main():
         if x11 and shutil.which("xdotool"):
             view = zebkit.View("data:text/html,<title>Menu keys</title><script>window.keys=0;"
                                "addEventListener('keydown',e=>{if(e.key==='s'&&e.ctrlKey)keys++})</script>", 400, 300)
-            wait(lambda: ev(view, "document.readyState") == "complete")
+            must_wait(lambda: ev(view, "window.keys") == 0, "the menu page's key listener")
             view.focus()
             window = x11_window("Menu keys")
             focused = window is not None and x11_focused(window) and \
                 wait(lambda: ev(view, "document.hasFocus()") is True, 5)
             if not check(focused, "the view's X11 window, with the focus, and the page's", window):
                 raise AssertionError("no window to type into")
+            # An X11 window can have focus before Chromium routes keys to
+            # its renderer. Probe with an unrelated key, never retry Ctrl+S.
+            ev(view, "addEventListener('keyup', e => { if (e.code === 'KeyA') window.inputReady = true })")
+
+            def input_ready():
+                xdotool("key", "a")
+                return wait(lambda: ev(view, "window.inputReady") is True, .2)
+
+            must_wait(input_ready, "keyboard input reaching the page", 5)
             # With no --window, xdotool sends XTEST events to the focused window.
             xdotool("key", "ctrl+s")
             wait(lambda: chosen, 3)

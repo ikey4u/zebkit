@@ -15,7 +15,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from harness import (Server, activated, check, ev, finish, held, wait, x11_focused, x11_window,  # noqa: E402
+from harness import (Server, activated, check, ev, finish, held, must_wait, wait, x11_focused, x11_window,  # noqa: E402
                      xdotool, zebkit)
 
 
@@ -37,7 +37,9 @@ def main():
         return 1
     try:
         view = zebkit.View("data:text/html,<title>Dialogs</title>", 500, 300)
-        wait(lambda: ev(view, "document.readyState") == "complete")
+        # The initial about:blank can also be complete before navigation.
+        must_wait(lambda: ev(view, "document.title === 'Dialogs' && document.readyState === 'complete'") is True,
+                  "the dialog test page")
         ev(view, "window.answers = []; 1")
         windowed = not zebkit.is_headless() and shutil.which("xdotool") and os.environ.get("DISPLAY") and \
             not os.environ.get("WAYLAND_DISPLAY") and sys.platform.startswith("linux")
