@@ -27,6 +27,19 @@ LINE = re.compile(r"pdf-pane: position=(\d+) total=(\d+) page=(\d+) pages=(\d+) 
                   r"renders=(\d+) kept=(\d+) bytes=(\d+) checksum=(\w+)")
 
 
+def reports(text):
+    # The host may still be writing the last line. Parse it on the next
+    # poll once the newline arrives. A malformed full report is a failure.
+    result = []
+    for line in text.splitlines(keepends=True):
+        if "pdf-pane:" in line and line.endswith("\n"):
+            match = LINE.search(line)
+            if not match:
+                raise ValueError("malformed PDF pane report: " + line.rstrip())
+            result.append(match)
+    return result
+
+
 def self_driven(host, document, switches):
     """On a Mac: the host wheels itself (--scroll-test); the person's input stays theirs."""
     # Its own private display where one is needed (Linux); on a Mac it is the person's desktop.
@@ -101,7 +114,7 @@ def main():
                     stdout=log, stderr=subprocess.STDOUT)
 
             def lines():
-                return [LINE.search(line) for line in log_path.read_text(errors="replace").splitlines() if "pdf-pane:" in line]
+                return reports(log_path.read_text(errors="replace"))
 
             def still(seconds=5, quiet=.25):
                 """The last line, once the pane has said nothing new for quiet seconds."""
