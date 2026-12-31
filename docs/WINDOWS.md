@@ -131,6 +131,24 @@ ENGINE_TEST_WINDOWS=1 DIR/scripts/engine-test.sh slim-windows --prebuilt DIR/pro
 takes the mouse and the keyboard. Python comes from the machine; nothing is installed.
 A sandboxed child has no PATH of the parent's: `zebkit.dll` has to be beside the executable.
 
+To run just the two persistent context tests on NTFS, use Git Bash in the
+unpacked test directory.
+
+```sh
+bash scripts/engine-test.sh slim-windows --prebuilt "$PWD/programs" --only '^(win-context-sandbox|persistent-context)$'
+```
+
+`win-context-sandbox` launches a host linked with `zebkit_sandbox.lib` twice.
+The second process checks the persistent cookie, localStorage and IndexedDB
+written by the first. The Python test uses `--no-sandbox` with the helper
+because Python cannot run as the sandbox target. It covers all three cookie
+key sources, contention and recovery after an abrupt exit.
+
+Windows Security prompts can dim the desktop and take focus during the
+screen and keyboard checks. Keep the desktop clear for the run. If a prompt
+interrupted it, rerun `--only '^win-(host|native-parent)(-sandbox)?$'`
+once the desktop is available.
+
 The windowed tests need a desktop that is drawn. In a disconnected Remote Desktop
 session nothing is: a capture waits for a frame that never comes and the screen
 reads white. `tscon <session id> /dest:console` (as an administrator) moves the
@@ -140,8 +158,18 @@ then differ from the one Remote Desktop had, which the tests take from the page
 
 ## State
 
-0.4.0's engine tests pass on Windows 10 (x64) (`docs/releases/0.4.0.md`). The run
-below, of 2026-11-02, is the last one described here in detail.
+On 2026-12-30 UTC the slim-windows build of Chromium 157.0.8103.38 ran
+203 test groups on Windows 11 x64 (26200, NTFS) with no failures. The
+prebuilt suite listed six skips. Two clipboard checks and a HID device
+selection were left out. The Rust engine test passed separately (217 checks).
+The GPUI and winit examples passed cross-compilation checks only.
+
+`win-webauthn` exercised the system dialog and cancellation with
+webauthn.dll API version 7. It did not complete a sign-in with a credential.
+
+### Earlier Windows 10 results
+
+0.4.0's engine tests passed on Windows 10 (x64) (`docs/releases/0.4.0.md`).
 
 Run the suite on NTFS. A shared folder has no ACLs, and there file key storage rightly refuses
 to start and copies can arrive with a wrong bit.
@@ -156,8 +184,8 @@ Pass, among others: `win_smoke`, `win_host` and `win_native_parent` (23 checks, 
 Python and Rust, downloads too; cookies across a restart with each key; WebAuthn with the virtual
 authenticator; Rust with the sandbox.
 
-Windows' WebAuthn route (webauthn.dll) has never been tried: the test machine's `WebAuthNGetApiVersionNumber()`
-is 0, so Chromium does not offer it; `win-webauthn` says so and skips.
+On that Windows 10 machine, `WebAuthNGetApiVersionNumber()` returned 0,
+so `win-webauthn` skipped the system dialog.
 
 Copies to a shared folder are not always intact: two copies of `zebkit.dll` had one wrong
 bit each, and one build of the `services` program never arrived intact under any name. Five
@@ -167,8 +195,8 @@ copies to NTFS, all verified, had none. Compare SHA-256 after every copy.
 
 A page that makes an `RTCPeerConnection` makes the network service bind UDP 5353 for WebRTC's
 mDNS, the first time on that path, and Windows asks about the firewall: `zebkit-helper.exe`,
-and without an answer a blocking rule of its own. Nothing else in the suite does (its other
-sockets, WebRTC's on `0.0.0.0`, ask nothing). Chrome's code does the same; its installer adds
+and without an answer a blocking rule of its own. Other test executables that listen on
+sockets can also trigger prompts. Chrome's installer adds
 an inbound rule for UDP 5353 (`firewall_manager_win.cc`), and an application's installer can
 do that for `zebkit-helper.exe` too. `--disable-features=WebRtcHideLocalIpsWithMdns` binds
 nothing, but then a page sees the machine's address in its candidates, not a `.local` name.

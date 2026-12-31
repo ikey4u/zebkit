@@ -183,12 +183,34 @@ and later, as in Chrome (155 left that check off there): on a locked screen ever
 window is. `mixed-views`, which checks what zebkit itself hides, runs with
 Chromium's `MacOcclusionForceShutoff` feature for that.
 
+### Persistent contexts
+
+From an unpacked ARM64 test bundle on a Mac, run
+
+```sh
+bash scripts/engine-test.sh slim-macos --prebuilt "$PWD/programs" --only '^persistent-context$'
+```
+
+This test keeps the Chromium sandbox on. The helper must be able to read
+`Zebkit.framework` inside the host's main bundle. For the command-line Python
+host, macOS uses the directory of the `python3` symlink that launched it.
+The suite copies the framework next to that symlink for this test. In an
+application, embed the framework under `Contents/Frameworks`. A framework
+loaded from a separate directory can fail in the helper even when the host
+can load it and its signature verifies.
+
+On macOS 27.3.1 (arm64 VM), Chromium 157.0.8103.38 passed the file, host and
+private Keychain cases. A separate native host used an isolated file-based
+macOS Keychain through Security.framework. A locked keychain refused the
+open, and unlocking allowed a retry in the same process. This did not
+exercise the login Keychain's interactive consent dialog.
+
 ## State
 
 0.4.0's engine tests pass on macOS (Apple silicon), the package and programs built on
 Linux (`docs/releases/0.4.0.md`). The runs before it are under "History" below.
 
-Not run, or not fully:
+The following limitations refer to those earlier runs:
 
 - **The real Keychain:** `tests/engine/cookies.py` and the off-screen and passkey tests
   ran on the private store above. Passkeys' system interface was not shown.
