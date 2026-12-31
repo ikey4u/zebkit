@@ -16,6 +16,7 @@ use zebkit::{cdp, scheme, Allow, LoadEvent, Script, View, PermissionState, Navig
 
 thread_local! {
     static OFFSCREEN_DONE: Cell<bool> = const { Cell::new(false) };
+    static CONTEXT_RELEASED: Cell<bool> = const { Cell::new(false) };
     static CONTEXTS_DONE: Cell<bool> = const { Cell::new(false) };
     static MEDIA_DONE: Cell<bool> = const { Cell::new(false) };
     static NAVIGATION_DONE: Cell<bool> = const { Cell::new(false) };
@@ -1621,6 +1622,13 @@ fn handlers() {
 // A context's storage is its own: what a page stores there, a page of the
 // same origin in the engine's profile does not see.
 fn contexts() {
+    let nul = zebkit::Context::new_with_options("{}\0").err().expect("embedded NUL");
+    assert!(nul.to_string().starts_with("invalid:"));
+    let invalid = zebkit::Context::new_with_options(r#"{"storage":{"mode":"persistent"}}"#);
+    check(invalid.err().is_some_and(|e| e.to_string().contains("name")), "persistent context requires a name", ());
+    let empty = zebkit::Context::new_with_options("{}").expect("default context options");
+    empty.close_async(|| CONTEXT_RELEASED.with(|flag| flag.set(true))).expect("close notification");
+    check(!CONTEXT_RELEASED.with(Cell::get), "context release is asynchronous", ());
     let context = match zebkit::Context::new() {
         Ok(context) => context,
         Err(error) => {
@@ -1934,7 +1942,7 @@ fn script_and_cdp(view: View) {
         text
     });
     fn wait(client: std::thread::JoinHandle<String>, view: View) {
-        if !client.is_finished() || !OFFSCREEN_DONE.with(Cell::get) || !CONTEXTS_DONE.with(Cell::get) || !MEDIA_DONE.with(Cell::get)
+        if !client.is_finished() || !OFFSCREEN_DONE.with(Cell::get) || !CONTEXTS_DONE.with(Cell::get) || !CONTEXT_RELEASED.with(Cell::get) || !MEDIA_DONE.with(Cell::get)
             || !AUTHENTICATION_DONE.with(Cell::get) || !PERMISSION_DONE.with(Cell::get) || !NAVIGATION_DONE.with(Cell::get) || !CONSOLE_DONE.with(Cell::get) || !WINDOW_DONE.with(Cell::get)
             || !HANDLERS_DONE.with(Cell::get) || !AUTOMATION_DONE.with(Cell::get) || !FIND_DONE.with(Cell::get) || !NEW_API_DONE.with(Cell::get)
             || !LIBRARY_DONE.with(Cell::get) || !LIBRARY_PAGE_DONE.with(Cell::get) {

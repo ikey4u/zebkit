@@ -6,6 +6,7 @@
 import {finish, loaded, sleep, until, verify as check, within} from './helpers.mjs';
 
 const [base] = zebkit.args;
+const settled = (promise) => promise.then(() => 'resolved', () => 'rejected');
 
 // zebkit_call_resolve(call, NULL) is undefined in the page, not null.
 const view = new zebkit.View('', {width: 320, height: 240});
@@ -60,6 +61,20 @@ const reopened = await zebkit.pdf.open(bytes);
 check((await reopened.info()).pages === 1, 'a save before a change does not have the change');
 await Promise.all([doc.close(), reopened.close()]);
 
+// The options constructor reports native errors instead of opening a default view.
+const accountOptions = {storage: {mode: 'persistent', name: 'account-a'}};
+const account = new zebkit.Context(accountOptions);
+for (const options of [accountOptions, {storage: {name: 'account-a'}}, {unknown: true}]) {
+  let rejected = false;
+  try { new zebkit.Context(options); } catch (error) { rejected = !!error.message; }
+  check(rejected, 'context rejects duplicate or invalid storage');
+}
+await within(account.closeAsync(), 15000, 'account released');
+check(await within(settled(account.closeAsync()), 15000, 'second close') === 'rejected',
+      'a second context close rejects asynchronously');
+await new zebkit.Context(accountOptions).closeAsync();
+new zebkit.Context({storage: {mode: 'memory'}}).close();
+
 // A view closed by its context's close(): evaluate() settles, whether asked
 // before the close has landed or after, and never waits for ever.
 const context = new zebkit.Context();
@@ -68,7 +83,6 @@ const contextLoaded = loaded(inContext);
 inContext.load(`${base}/bridge.html`);
 await within(contextLoaded, 15000, 'bridge.html in a context');
 const contextClosed = new Promise((resolve) => inContext.on('close', resolve));
-const settled = (promise) => promise.then(() => 'resolved', () => 'rejected');
 const pending = inContext.evaluate('new Promise(() => {})');
 context.close();
 const early = inContext.evaluate('1 + 1');

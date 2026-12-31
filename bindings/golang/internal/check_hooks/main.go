@@ -534,6 +534,26 @@ func main() {
 
 	// A context of its own: cookies kept apart.
 	evaluate(view, "document.cookie = 'k=main', 1")
+	bad, contextErr := zebkit.NewContextWithOptions(map[string]any{"storage": map[string]string{"mode": "persistent"}})
+	check(bad == nil && contextErr != nil && strings.Contains(contextErr.Error(), "name"), "persistent context requires a name", contextErr)
+	for _, malformed := range []string{"", "{}\x00junk"} {
+		ctx, err := zebkit.NewContextWithOptions(malformed)
+		check(ctx == nil && err != nil, "invalid context JSON rejected", err)
+	}
+	empty, createErr := zebkit.NewContextWithOptions("{}")
+	if createErr != nil {
+		fail("NewContextWithOptions: " + createErr.Error())
+	}
+	empty.Close()
+	for _, nilOptions := range []any{nil, []byte(nil), json.RawMessage(nil)} {
+		ctx, err := zebkit.NewContextWithOptions(nilOptions)
+		if err != nil {
+			fail("nil options: " + err.Error())
+		}
+		released := false
+		err = ctx.CloseAsync(func() { released = true })
+		check(err == nil && !released && wait(func() bool { return released }, 5), "asynchronous context released", err)
+	}
 	context, err := zebkit.NewContext()
 	check(err == nil, "NewContext", err)
 	other := mustView(context.NewView(base+"/", 320, 240))

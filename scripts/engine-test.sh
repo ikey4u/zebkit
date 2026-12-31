@@ -372,6 +372,7 @@ if [[ "$ZEBKIT_TARGET" == windows ]]; then
     program build_against_package "$package" "$bin/win-smoke" "$tests/win_smoke.c"
     program build_against_package "$package" "$bin/win-host" "$tests/win_host.c"
     program build_against_package "$package" "$bin/win-offscreen" "$tests/win_offscreen.c"
+    program build_against_package "$package" "$bin/win-context-sandbox" "$ZEBKIT_ROOT/tools/zebkit-js/zebkit-js.c" -- -DZEBKIT_WIN_SANDBOX "$package/zebkit_sandbox.lib" -Wl,/STACK:0x800000
     program build_against_package "$package" "$bin/win-smoke-sandbox" "$tests/win_smoke.c" -- -DZEBKIT_TEST_SANDBOX "$package/zebkit_sandbox.lib" -Wl,/STACK:0x800000
     program build_against_package "$package" "$bin/win-host-sandbox" "$tests/win_host.c" -- -DZEBKIT_TEST_SANDBOX "$package/zebkit_sandbox.lib" -Wl,/STACK:0x800000
     program build_against_package "$package" "$bin/win-native-parent" "$tests/win_native_parent.c"
@@ -1446,6 +1447,29 @@ if [[ "$ZEBKIT_HOST" == linux ]]; then
         skip "no scripts/sandbox-helper-test.sh in the bundle" sandbox-helper
     fi
 fi
+context_flags=()
+context_package="$package"
+if [[ "$ZEBKIT_HOST" == macos ]] && selected persistent-context; then
+    # Chromium grants sandboxed children read access to the main bundle.
+    # NSBundle uses the directory of the python3 symlink created above.
+    context_package="$work/path"
+    /bin/cp -cR "$package/Zebkit.framework" "$context_package/" 2>/dev/null ||
+        /bin/cp -R "$package/Zebkit.framework" "$context_package/"
+elif [[ "$ZEBKIT_HOST" == windows ]]; then
+    # python.exe cannot serve as Chromium's sandbox target. Exercise the
+    # default sandbox separately in two launches of a linked native host.
+    context_flags=(--no-sandbox)
+    if selected win-context-sandbox; then
+        need "$bin/win-context-sandbox"
+        cp "$bin/win-context-sandbox.exe" "$package/"
+        package_copies+=("$package/win-context-sandbox.exe")
+        run win-context-sandbox "${python_run[@]}" "$tests/persistent_context.py" sandbox \
+            "$package/win-context-sandbox.exe" "$work/profile-win-context" \
+            "$tests/script/persistent_context.mjs" "http://127.0.0.1:$port/bridge.html"
+    fi
+fi
+run persistent-context env ZEBKIT_DIR="$context_package" PYTHONPATH="$ZEBKIT_ROOT/bindings/python" \
+    "${python_run[@]}" "$tests/persistent_context.py" "${context_flags[@]}"
 run cookie-host "${python_run[@]}" "$tests/cookie_host.py" "$bin/cookie-host" --no-sandbox --headless
 run cookie-file "${python_run[@]}" "$tests/cookie_file.py" "$bin/cookie-host" --no-sandbox --headless
 run cookie-file-options "${python_run[@]}" "$tests/cookie_file_options.py" "$bin/cookie-file-runner" --no-sandbox --headless
@@ -1672,7 +1696,7 @@ fi
 # the canvas over pixels; page.h and off-screen views; automation and media.
 js_font=
 [[ -f "$SRC_DIR/third_party/pdfium/testing/resources/fonts/ahem/Ahem.ttf" ]] && js_font="$SRC_DIR/third_party/pdfium/testing/resources/fonts/ahem/Ahem.ttf"
-run lifetimes-javascript "$bin/tools/zebkit-js" --no-sandbox --headless --zebkit-scheme=jsfail,standard,secure,fetch \
+run lifetimes-javascript "$bin/tools/zebkit-js" --no-sandbox --headless --zebkit-cookie-storage=file --zebkit-scheme=jsfail,standard,secure,fetch \
     --user-data-dir="$work/profile-lifetimes-javascript" "$tests/script/lifetimes.mjs" "http://127.0.0.1:$port"
 finished lifetimes-javascript "the lifetimes script"
 run views-more-javascript "$bin/tools/zebkit-js" --no-sandbox --headless --zebkit-scheme=jsapp,standard,secure,fetch \
