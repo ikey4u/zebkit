@@ -1,6 +1,7 @@
 """No sandbox, no start: tests/engine/sandbox_startup.py <zebkit-run>. What the engine says where
 there is no sandbox, and that --no-sandbox is stated, not silent (docs/SANDBOX.md)."""
 import os
+import subprocess
 import sys
 import tempfile
 
@@ -20,8 +21,15 @@ def run(*switches):
     standard error) when it ended first."""
     with tempfile.TemporaryDirectory(prefix='zebkit-sandbox-') as profile:
         engine = Engine([sys.argv[1], '--headless', f'--user-data-dir={profile}', *switches])
-        # Running after the wait without the line is running too.
-        started = engine.url is not None or engine.poll() is None
+        # Engine also wakes on stderr EOF, just before the OS may make the
+        # exit status available. Give a refusing process time to exit on its
+        # own, so stop() cannot turn an early poll into a false success.
+        started = engine.url is not None
+        if not started:
+            try:
+                engine.process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                started = True
         code = engine.stop()
         return (None if started else code), ''.join(engine.lines)
 
