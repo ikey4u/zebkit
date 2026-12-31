@@ -723,6 +723,11 @@ bool Mux(Job& job, Options& o) {
     if (!job.Check(avio_open2(&job.output->pb, where.c_str(), AVIO_FLAG_WRITE, &interrupt, live ? &options : nullptr), "open muxer output"))
       return false;
   }
+#if defined(_WIN32)
+  // Winsock may report WSAECONNABORTED when the publisher closes the TCP
+  // socket after TEARDOWN. End each RTP stream before closing the transport.
+  if (format == "rtsp") av_dict_set(&options, "rtpflags", "send_bye", 0);
+#endif
   // RTSP's muxer connects in its header, with the stream's options.
   if (!job.Check(avformat_write_header(job.output, format == "rtsp" ? &options : nullptr), "write container header")) return false;
   int r;
