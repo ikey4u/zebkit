@@ -1,7 +1,10 @@
 # zebkit-base: slim
-# Neither the Linux profile data nor the relocation loader targets AArch64.
+# Neither the Linux profile data nor the relocation loader targets AArch64,
+# and Chromium's LLVM 24 crashes in AArch64 ThinLTO codegen when combining
+# relative vtables with whole-program vtables.
 chrome_pgo_phase = 0
 use_cfi_icall = false
 is_cfi = false
+use_relative_vtables_abi = false
 zebkit_pack_relocations = false
 target_cpu = "arm64"

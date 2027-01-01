@@ -104,7 +104,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 
 engines="$ZEBKIT_ROOT/bindings/rust/zebkit-rs/engines.txt"
-rust_targets=(x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc)
+rust_targets=(x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc)
 tag="v$version"
 
 # origin_git <ls-remote|push> <arguments...>: that git command at origin; when
@@ -285,6 +285,17 @@ build_tools() {
             link=(-L"$dist" -l:libzebkit.so.1 '-Wl,-rpath,$ORIGIN' -s)
             rust_target=x86_64-unknown-linux-gnu
             ;;
+        linux-arm64)
+            # Chromium's Debian Bullseye arm64 sysroot (libzebkit.so.1 itself is
+            # checked against glibc 2.17 by package.sh; Rust's std for aarch64
+            # uses glibc 2.25's getrandom).
+            local sysroot="$SRC_DIR/build/linux/debian_bullseye_arm64-sysroot"
+            [[ -d "$sysroot" ]] || die "no arm64 sysroot at $sysroot"
+            llvm_bin="$SRC_DIR/third_party/llvm-build/Release+Asserts/bin"
+            cc=("$llvm_bin/clang" --target=aarch64-linux-gnu --sysroot="$sysroot" --gcc-toolchain="$sysroot/usr" -fuse-ld=lld)
+            link=(-L"$dist" -l:libzebkit.so.1 '-Wl,-rpath,$ORIGIN' -Wl,--allow-shlib-undefined -s)
+            rust_target=aarch64-unknown-linux-gnu
+            ;;
         macos)
             set_target_for_profile slim-macos
             cc=("$llvm_bin/clang" --target=arm64-apple-macos13 -isysroot "$macos_sdk" -fuse-ld=lld)
@@ -332,6 +343,7 @@ build_tools() {
             local upper
             upper="$(tr 'a-z-' 'A-Z_' <<< "$rust_target")"
             rust_env+=("CARGO_TARGET_${upper}_LINKER=$rust_linker")
+            [[ "$system" == linux-arm64 ]] && rust_flags+=" -C link-arg=-Wl,--allow-shlib-undefined -C link-arg=-s"
             [[ "$system" == macos* ]] && rust_env+=(SDKROOT="$macos_sdk" MACOSX_DEPLOYMENT_TARGET=13.0)
             ;;
     esac
@@ -355,6 +367,11 @@ build_tools() {
             newest="$(objdump -T "$dist/$tool" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
             [[ "$(printf '%s\n' 2.17 "$newest" | sort -V | tail -1)" == 2.17 ]] \
                 || die "$tool needs glibc $newest, newer than 2.17"
+        elif [[ "$system" == linux-arm64 ]]; then
+            local newest
+            newest="$(readelf -V "$dist/$tool" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+            [[ "$(printf '%s\n' 2.31 "$newest" | sort -V | tail -1)" == 2.31 ]] \
+                || die "$tool needs glibc $newest, newer than 2.31"
         fi
     done
     log "tools for $system: $(cd "$dist" && du -ch zebkit-run$exe zebkit-js$exe zebkit-mcp$exe | tail -1 | cut -f1)"
@@ -367,6 +384,18 @@ if (( ! publish_only )); then
 "$ZEBKIT_ROOT/scripts/dist.sh" release
 build_tools "$ZEBKIT_ROOT/dist/release" linux
 pack "$ZEBKIT_ROOT/dist/release" x86_64-unknown-linux-gnu
+
+# Linux arm64, cross-built here: dist/release-linux-arm64.
+"$ZEBKIT_ROOT/scripts/build.sh" slim-linux-arm64
+"$ZEBKIT_ROOT/scripts/package.sh" slim-linux-arm64
+linux_arm64="$ZEBKIT_ROOT/dist/release-linux-arm64"
+[[ -e "$OUT_DIR/slim-linux-arm64/package/libzebkit.so.1" ]] || die "packaging left no libzebkit.so.1 for Linux arm64"
+mkdir -p "$linux_arm64"
+find "$linux_arm64" -mindepth 1 -delete
+cp -a "$OUT_DIR/slim-linux-arm64/package/." "$linux_arm64/"
+build_tools "$linux_arm64" linux-arm64
+log "release build of zebkit for Linux arm64: $linux_arm64 ($(du -sm "$linux_arm64" | cut -f1) MiB)"
+pack "$linux_arm64" aarch64-unknown-linux-gnu
 
 # macOS on Apple silicon, cross-built here: dist/release-macos.
 "$ZEBKIT_ROOT/scripts/build.sh" slim-macos

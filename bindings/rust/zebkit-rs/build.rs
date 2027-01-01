@@ -69,12 +69,15 @@ fn main() {
         "libzebkit.so.1"
     };
     let intel = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "x86_64");
+    let arm64 = env::var("CARGO_CFG_TARGET_ARCH").is_ok_and(|arch| arch == "aarch64");
     let profile = if macos && intel {
         "slim-macos-intel"
     } else if macos {
         "slim-macos"
     } else if windows {
         "slim-windows"
+    } else if arm64 {
+        "slim-linux-arm64"
     } else {
         "slim"
     };
